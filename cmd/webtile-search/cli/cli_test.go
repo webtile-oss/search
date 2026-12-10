@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -311,7 +312,7 @@ func TestDoctorDuplicateWGKeysNoSecretsAndFreeOnlyHints_M7_D1(t *testing.T) {
 		}
 	}
 
-	const sharedKey = "SHARED_SECRET_WG_KEY_MATERIAL_DO_NOT_PRINT"
+	sharedKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 	wgContent := "[Interface]\nPrivateKey = " + sharedKey + "\n"
 	if err := os.WriteFile(filepath.Join(searchDir, "wg.conf"), []byte(wgContent), 0o600); err != nil {
 		t.Fatal(err)
@@ -431,5 +432,298 @@ func TestUpdateCheckAndDryRun(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "dry run:") {
 		t.Fatalf("update --dry-run output unexpected: %s", out.String())
+	}
+}
+
+func TestPaidBYOKAllowsNonTCPCommandsAndDoctorWarns(t *testing.T) {
+	dir := t.TempDir()
+	cfgBase := filepath.Join(dir, "cfg")
+	searchDir := filepath.Join(cfgBase, "webtile", "search")
+	if err := os.MkdirAll(searchDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", cfgBase)
+	t.Setenv("WEBTILE_SEARCH_EXA_API_KEY", "dummy-exa-key")
+	t.Setenv("WEBTILE_SEARCH_AUTH_TOKEN", "")
+
+	rt := &fakeRuntime{
+		svc: &fakeService{
+			searchFn: func(_ context.Context, q engine.Query) (engine.SearchResult, error) {
+				return engine.SearchResult{Status: engine.VerdictOK, Query: q.Query}, nil
+			},
+			lookupFn: func(_ context.Context, req engine.LookupRequest) (engine.LookupResult, error) {
+				return engine.LookupResult{Status: engine.LookupStatusOK, Kind: req.Kind, Target: req.Target}, nil
+			},
+			enginesFn: func(_ context.Context, _ engine.Vertical) (engine.EnginesResult, error) {
+				return engine.EnginesResult{Version: "0.2.0"}, nil
+			},
+		},
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Run(t.Context(), []string{"engines", "--standalone", "--json"}, nil, &out, &errOut, rt); code != ExitOK {
+		t.Fatalf("engines --standalone = %d: %s", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Run(t.Context(), []string{"search", "--standalone", "--json", "golang"}, nil, &out, &errOut, rt); code != ExitOK {
+		t.Fatalf("search --standalone = %d: %s", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Run(t.Context(), []string{"lookup", "--standalone", "--ecosystem", "npm", "package", "vite"}, nil, &out, &errOut, rt); code != ExitOK {
+		t.Fatalf("lookup --standalone = %d: %s", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Run(t.Context(), []string{"egress", "status", "--json"}, nil, &out, &errOut, rt); code != ExitOK {
+		t.Fatalf("egress status = %d: %s", code, errOut.String())
+	}
+
+	host := doctorHost{
+		userConfigDir: func() (string, error) { return cfgBase, nil },
+		lookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
+		setupEnv: func() setup.Env {
+			return setup.Env{
+				Home:          filepath.Join(dir, "home"),
+				UserConfigDir: func() (string, error) { return cfgBase, nil },
+				UserCacheDir:  func() (string, error) { return filepath.Join(dir, "cache"), nil },
+				LookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
+				Executable:    func() (string, error) { return "/usr/local/bin/webtile-search", nil },
+			}
+		},
+		loadConfig: config.LoadFromEnv,
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := executeDoctor(t.Context(), nil, host, &out, &errOut, rt); code != ExitOK {
+		t.Fatalf("doctor with paid BYOK = %d, want 0; out=%s err=%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "WARN config: TCP serve requires --auth-token") {
+		t.Fatalf("expected WARN config in doctor output, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run(t.Context(), []string{"serve", "--listen", "127.0.0.1:4244"}, nil, &out, &errOut, rt); code != ExitUsage {
+		t.Fatalf("serve without auth token = %d, want ExitUsage (2); err=%s", code, errOut.String())
+	}
+}
+
+func TestDoctorDistinctWGPrivateKeysSharedPeerNoWarningAndSearXNGPinnedIP(t *testing.T) {
+	root := t.TempDir()
+	cfgBase := filepath.Join(root, "cfg")
+	searchDir := filepath.Join(cfgBase, "webtile", "search")
+	scrapeDir := filepath.Join(cfgBase, "webtile", "scrape")
+	for _, d := range []string{searchDir, scrapeDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	privA := base64.StdEncoding.EncodeToString([]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+	privB := base64.StdEncoding.EncodeToString([]byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+	sharedPeerPub := base64.StdEncoding.EncodeToString([]byte("pppppppppppppppppppppppppppppppp"))
+
+	for path, priv := range map[string]string{
+		filepath.Join(searchDir, "wg.conf"): privA,
+		filepath.Join(scrapeDir, "wg.conf"): privB,
+	} {
+		content := "[Interface]\nPrivateKey = " + priv + "\nAddress = 10.0.0.2/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = " + sharedPeerPub + "\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("WEBTILE_SEARCH_SEARXNG_URL", "http://127.0.0.1:8888")
+	t.Setenv("WEBTILE_SEARCH_CREDENTIALS_FILE", filepath.Join(searchDir, "missing-credentials.toml"))
+
+	host := doctorHost{
+		userConfigDir: func() (string, error) { return cfgBase, nil },
+		lookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
+		setupEnv: func() setup.Env {
+			return setup.Env{
+				Home:          filepath.Join(root, "home"),
+				UserConfigDir: func() (string, error) { return cfgBase, nil },
+				UserCacheDir:  func() (string, error) { return filepath.Join(root, "cache"), nil },
+				LookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
+				Executable:    func() (string, error) { return "/usr/local/bin/webtile-search", nil },
+			}
+		},
+		loadConfig: config.LoadFromEnv,
+	}
+
+	var out, errOut bytes.Buffer
+	code := executeDoctor(t.Context(), nil, host, &out, &errOut, &fakeRuntime{})
+	if code != ExitOK {
+		t.Fatalf("doctor text = %d: %s\n%s", code, errOut.String(), out.String())
+	}
+	if strings.Contains(out.String(), "WARN wireguard") {
+		t.Fatalf("unexpected false-positive duplicate WG warning when only Peer PublicKey is shared:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "searxng: host=127.0.0.1 pinned_ips=127.0.0.1") {
+		t.Fatalf("expected SearXNG host and pinned IP in doctor text output:\n%s", out.String())
+	}
+
+	out.Reset()
+	code = executeDoctor(t.Context(), []string{"--json"}, host, &out, &errOut, &fakeRuntime{})
+	if code != ExitOK {
+		t.Fatalf("doctor json = %d: %s", code, errOut.String())
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal doctor JSON: %v", err)
+	}
+	if len(rep.Egress.DuplicateKeyPaths) != 0 || rep.Egress.DuplicateWarning != "" {
+		t.Fatalf("expected 0 duplicate WG keys, got %+v", rep.Egress)
+	}
+	if rep.SearXNG == nil || !rep.SearXNG.Configured || rep.SearXNG.Host != "127.0.0.1" || len(rep.SearXNG.PinnedIPs) != 1 || rep.SearXNG.PinnedIPs[0] != "127.0.0.1" {
+		t.Fatalf("unexpected doctor SearXNG info: %+v", rep.SearXNG)
+	}
+}
+
+func TestSearchStrictPartialBatchAndInterruptedExitCodes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	batchFile := filepath.Join(dir, "q.json")
+	if err := os.WriteFile(batchFile, []byte(`{"queries":[{"query":"one"},{"query":"two"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var batchResp engine.BatchResult
+	rt := &fakeRuntime{
+		svc: &fakeService{
+			searchFn: func(ctx context.Context, q engine.Query) (engine.SearchResult, error) {
+				if err := ctx.Err(); err != nil {
+					return engine.SearchResult{}, err
+				}
+				return engine.SearchResult{Status: engine.VerdictPartial, Query: q.Query}, nil
+			},
+			batchFn: func(_ context.Context, _ engine.BatchRequest) (engine.BatchResult, error) {
+				return batchResp, nil
+			},
+		},
+	}
+
+	var out, errOut bytes.Buffer
+	// Non-strict partial -> ExitOK (0)
+	if code := Run(t.Context(), []string{"search", "hello"}, nil, &out, &errOut, rt); code != ExitOK {
+		t.Fatalf("non-strict partial = %d, want 0", code)
+	}
+	// --strict partial -> ExitPartial (3)
+	if code := Run(t.Context(), []string{"search", "--strict", "hello"}, nil, &out, &errOut, rt); code != ExitPartial {
+		t.Fatalf("strict partial = %d, want 3", code)
+	}
+
+	// Partial batch (some succeeded, some failed) -> ExitPartial (3)
+	batchResp = engine.BatchResult{Succeeded: 1, Failed: 1}
+	if code := Run(t.Context(), []string{"search", "--batch", batchFile}, nil, &out, &errOut, rt); code != ExitPartial {
+		t.Fatalf("partial batch = %d, want 3", code)
+	}
+	// All-failed batch -> ExitFailure (1)
+	batchResp = engine.BatchResult{Failed: 2}
+	if code := Run(t.Context(), []string{"search", "--batch", batchFile}, nil, &out, &errOut, rt); code != ExitFailure {
+		t.Fatalf("all-failed batch = %d, want 1", code)
+	}
+	// --strict batch with Partial > 0 -> ExitPartial (3)
+	batchResp = engine.BatchResult{Succeeded: 1, Partial: 1}
+	if code := Run(t.Context(), []string{"search", "--strict", "--batch", batchFile}, nil, &out, &errOut, rt); code != ExitPartial {
+		t.Fatalf("strict partial batch = %d, want 3", code)
+	}
+
+	// Signal/context cancellation -> ExitInterrupted (130)
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if code := Run(canceledCtx, []string{"search", "hello"}, nil, &out, &errOut, rt); code != ExitInterrupted {
+		t.Fatalf("canceled search = %d, want 130", code)
+	}
+}
+
+func TestEgressDirectAndWireGuardSubcommands(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	wgPath := filepath.Join(dir, "wg.conf")
+	t.Setenv("WEBTILE_SEARCH_CONFIG_FILE", cfgPath)
+	t.Setenv("WEBTILE_SEARCH_WG_CONFIG", wgPath)
+
+	var out, errOut bytes.Buffer
+	rt := &fakeRuntime{}
+
+	// egress direct writes config.toml
+	if code := Run(t.Context(), []string{"egress", "direct"}, nil, &out, &errOut, rt); code != ExitOK {
+		t.Fatalf("egress direct = %d: %s", code, errOut.String())
+	}
+	rawCfg, err := os.ReadFile(cfgPath) //nolint:gosec // test file
+	if err != nil || !strings.Contains(string(rawCfg), `egress = "direct"`) {
+		t.Fatalf("expected egress = direct in %s, err=%v content=%q", cfgPath, err, string(rawCfg))
+	}
+
+	// egress wireguard rejects missing wg.conf
+	errOut.Reset()
+	if code := Run(t.Context(), []string{"egress", "wireguard"}, nil, &out, &errOut, rt); code != ExitFailure {
+		t.Fatalf("egress wireguard missing wg.conf = %d, want ExitFailure (1)", code)
+	}
+
+	// egress wireguard rejects bad wg.conf
+	if err := os.WriteFile(wgPath, []byte("[Interface]\nPrivateKey = bad\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := Run(t.Context(), []string{"egress", "wireguard"}, nil, &out, &errOut, rt); code != ExitFailure {
+		t.Fatalf("egress wireguard bad wg.conf = %d, want ExitFailure (1)", code)
+	}
+
+	// Valid 0600 wg.conf succeeds and writes egress = "wireguard"
+	priv := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	pub := base64.StdEncoding.EncodeToString([]byte("fedcba9876543210fedcba9876543210"))
+	validWG := "[Interface]\nPrivateKey = " + priv + "\nAddress = 10.66.66.2/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = " + pub + "\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0\n"
+	if err := os.WriteFile(wgPath, []byte(validWG), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Run(t.Context(), []string{"egress", "wireguard"}, nil, &out, &errOut, rt); code != ExitOK {
+		t.Fatalf("egress wireguard valid = %d: %s", code, errOut.String())
+	}
+	rawCfg, err = os.ReadFile(cfgPath) //nolint:gosec // test file
+	if err != nil || !strings.Contains(string(rawCfg), `egress = "wireguard"`) {
+		t.Fatalf("expected egress = wireguard in %s, err=%v content=%q", cfgPath, err, string(rawCfg))
+	}
+}
+
+func TestBatchInputTrailingJSONOversizedAndEngineValidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	trailingObj := filepath.Join(dir, "trailing_obj.json")
+	if err := os.WriteFile(trailingObj, []byte(`{"queries":[{"query":"go"}]}{"extra":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBatchInput(trailingObj, nil); err == nil {
+		t.Fatal("expected readBatchInput to reject trailing JSON object")
+	}
+
+	trailingArr := filepath.Join(dir, "trailing_arr.json")
+	if err := os.WriteFile(trailingArr, []byte(`[{"query":"go"}]["extra"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBatchInput(trailingArr, nil); err == nil {
+		t.Fatal("expected readBatchInput to reject trailing JSON array")
+	}
+
+	oversized := filepath.Join(dir, "oversized.txt")
+	if err := os.WriteFile(oversized, bytes.Repeat([]byte("a"), maxBatchInputBytes+10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBatchInput(oversized, nil); err == nil {
+		t.Fatal("expected readBatchInput to reject >1 MiB file")
+	}
+
+	badEngines := filepath.Join(dir, "bad_engines.json")
+	if err := os.WriteFile(badEngines, []byte(`{"queries":[{"query":"go","includeEngines":["ddg"],"excludeEngines":["ddg"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := Run(t.Context(), []string{"search", "--batch", badEngines}, nil, &out, &errOut, &fakeRuntime{}); code != ExitUsage {
+		t.Fatalf("contradictory batch item engines = %d, want ExitUsage (2)", code)
 	}
 }

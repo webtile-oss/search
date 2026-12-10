@@ -325,6 +325,42 @@ func TestCursorPreservesUnrelatedEntriesCreatesBackupAndRefusesSymlink(t *testin
 		t.Fatalf("unexpected cursor mcp.json after undo:\n%s", afterUndo)
 	}
 
+	// Two edits in the same second (or even identical timestamp) must never collide on backup creation.
+	f1, err := loadCursorMCP(cursorPath)
+	if err != nil {
+		t.Fatalf("loadCursorMCP: %v", err)
+	}
+	f1, err = f1.withServer(cursorEntry("/bin/webtile-search"))
+	if err != nil {
+		t.Fatalf("withServer: %v", err)
+	}
+	sameSecond := time.Date(2026, 12, 10, 7, 0, 0, 100, time.UTC)
+	if _, err := f1.save(sameSecond); err != nil {
+		t.Fatalf("first same-second save: %v", err)
+	}
+	f2, err := loadCursorMCP(cursorPath)
+	if err != nil {
+		t.Fatalf("loadCursorMCP 2: %v", err)
+	}
+	f2, err = f2.withServer(nil)
+	if err != nil {
+		t.Fatalf("withServer 2: %v", err)
+	}
+	if _, err := f2.save(sameSecond.Add(500 * time.Nanosecond)); err != nil {
+		t.Fatalf("second same-second save (nanosecond diff): %v", err)
+	}
+	f3, err := loadCursorMCP(cursorPath)
+	if err != nil {
+		t.Fatalf("loadCursorMCP 3: %v", err)
+	}
+	f3, err = f3.withServer(cursorEntry("/bin/webtile-search"))
+	if err != nil {
+		t.Fatalf("withServer 3: %v", err)
+	}
+	if _, err := f3.save(sameSecond); err != nil {
+		t.Fatalf("third save with identical timestamp (counter fallback): %v", err)
+	}
+
 	// Refuses symlink target.
 	if runtime.GOOS != "windows" {
 		target := filepath.Join(h.home, "real.json")

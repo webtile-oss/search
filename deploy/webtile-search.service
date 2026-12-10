@@ -3,7 +3,7 @@ Description=Webtile Search daemon
 Documentation=https://webtile.sh/search/
 
 [Service]
-ExecStart=%h/.local/bin/webtile-search serve
+ExecStart=%h/.local/bin/webtile-search serve --daemon-idle 0
 Restart=on-failure
 MemoryMax=512M
 MemoryHigh=384M

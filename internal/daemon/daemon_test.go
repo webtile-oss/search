@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/webtile-oss/search/internal/client"
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/httpapi"
@@ -296,7 +300,10 @@ func TestLockContentionAndStaleSocketRemoval(t *testing.T) {
 func TestRefusesNonPrivateSocketDir(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
+	dir := shortRunDir(t)
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // Intentionally testing insecure 0755 directory rejection.
+		t.Fatalf("mkdir: %v", err)
+	}
 	if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // Intentionally testing insecure directory rejection.
 		t.Fatalf("chmod: %v", err)
 	}
@@ -416,4 +423,247 @@ func TestAttachOrStartSpawnsDetachedAndScrubsEnv(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("spawned daemon did not exit on idle timeout within 3s")
+}
+
+func TestLivenessDoesNotResetIdleShutdown(t *testing.T) {
+	t.Parallel()
+
+	sockDir := shortRunDir(t)
+	sockPath := filepath.Join(sockDir, "live-idle.sock")
+	cfg := config.Default()
+	cfg.ListenAddr = "off"
+	cfg.SocketPath = sockPath
+	cfg.DaemonIdle = 120 * time.Millisecond
+
+	svc := &fakeService{
+		readiness: engine.ReadinessInfo{
+			Ready:                  true,
+			Version:                version.Version,
+			EgressMode:             string(cfg.Egress),
+			AllowPrivate:           cfg.AllowPrivate,
+			CredentialsFingerprint: cfg.SecurityFingerprint(),
+		},
+	}
+
+	readyCh := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(t.Context(), cfg, httpapi.NewHandler(svc, cfg, nil, nil, nil), func(_ func()) {
+			close(readyCh)
+		})
+	}()
+
+	select {
+	case <-readyCh:
+	case err := <-done:
+		t.Fatalf("Run exited before ready: %v", err)
+	}
+
+	c, err := client.NewUnix(sockPath, "")
+	if err != nil {
+		t.Fatalf("NewUnix: %v", err)
+	}
+	defer c.CloseIdleConnections()
+
+	// Poll /health/liveness repeatedly with keep-alive connections; idle shutdown must still fire.
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		tick := time.NewTicker(25 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+				_ = c.Liveness(t.Context())
+			}
+		}
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("idle shutdown returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("repeated GET /health/liveness kept idle daemon alive")
+	}
+}
+
+func TestAttachOrStartFailsFastOn401Unauthorized(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket test")
+	}
+
+	sockDir := shortRunDir(t)
+	sockPath := filepath.Join(sockDir, "auth.sock")
+
+	serverCfg := config.Default()
+	serverCfg.ListenAddr = "off"
+	serverCfg.SocketPath = sockPath
+	serverCfg.DaemonIdle = 5 * time.Second
+	serverCfg.AuthToken = "server-secret"
+
+	svc := &fakeService{
+		readiness: engine.ReadinessInfo{
+			Ready:                  true,
+			Version:                version.Version,
+			EgressMode:             string(serverCfg.Egress),
+			AllowPrivate:           serverCfg.AllowPrivate,
+			CredentialsFingerprint: serverCfg.SecurityFingerprint(),
+		},
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	readyCh := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, serverCfg, httpapi.NewHandler(svc, serverCfg, nil, nil, nil), func(_ func()) {
+			close(readyCh)
+		})
+	}()
+
+	select {
+	case <-readyCh:
+	case err := <-done:
+		t.Fatalf("Run exited before ready: %v", err)
+	}
+
+	clientCfg := serverCfg
+	clientCfg.AuthToken = "wrong-token"
+
+	start := time.Now()
+	_, err := AttachOrStart(t.Context(), clientCfg, "/nonexistent-should-not-spawn")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected 401 UNAUTHORIZED error")
+	}
+	if code, ok := serr.CodeOf(err); !ok || code != serr.CodeUnauthorized {
+		t.Fatalf("expected CodeUnauthorized, got %v", err)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("AttachOrStart took %v on 401 UNAUTHORIZED, want < 500ms fast-fail", elapsed)
+	}
+
+	cancel()
+	<-done
+}
+
+func TestAttachOrStartRefusesUntrustedUnixSocketWithoutSpawning(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix domain socket permissions test is Unix-only")
+	}
+
+	dir := shortRunDir(t)
+	if err := os.MkdirAll(dir, 0o777); err != nil { //nolint:gosec // Intentional 0777 untrusted dir test.
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil { //nolint:gosec // Intentional 0777 untrusted dir test.
+		t.Fatalf("chmod dir: %v", err)
+	}
+	sockPath := filepath.Join(dir, "bad.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	if err := os.Chmod(sockPath, 0o666); err != nil { //nolint:gosec // Intentional 0666 untrusted socket test.
+		t.Fatalf("chmod sock: %v", err)
+	}
+
+	var received atomic.Int64
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			buf, _ := io.ReadAll(conn)
+			received.Add(int64(len(buf)))
+			_ = conn.Close()
+		}
+	}()
+
+	cfg := config.Default()
+	cfg.ListenAddr = "off"
+	cfg.SocketPath = sockPath
+	cfg.AuthToken = "bearer-secret-never-sent"
+
+	_, err = AttachOrStart(t.Context(), cfg, "/nonexistent-should-not-spawn")
+	if err == nil {
+		t.Fatal("expected AttachOrStart to refuse untrusted socket")
+	}
+	if !client.IsUnreachable(err) {
+		t.Fatalf("expected CodeDaemonUnavailable, got %v", err)
+	}
+	if n := received.Load(); n != 0 {
+		t.Fatalf("untrusted socket received %d bytes, want 0", n)
+	}
+}
+
+func TestScrubbedDaemonEnvDoesNotLeakFileCredentials(t *testing.T) {
+	t.Setenv("WEBTILE_FOREIGN_VAR", "must-be-stripped")
+
+	cfg := config.Default()
+	cfg.CredentialsPath = "/home/user/.config/webtile/search/credentials.toml"
+	cfg.AllowedHosts = []string{"custom.local"}
+	cfg.LogQueries = true
+	cfg.Credentials = config.Credentials{ //nolint:gosec // Intentional synthetic test fixture strings for env scrubbing test.
+		ExaAPIKey:    "file-exa-secret",
+		KagiAPIKey:   "env-kagi-secret",
+		GitHubToken:  "ambient-gh-secret",
+		BraveAPIKey:  "file-brave-secret",
+		StackAppsKey: "env-stackapps-secret",
+		Sources: map[string]string{
+			"exa":           "credentials.toml",
+			"kagi":          "env",
+			"github":        "ambient_env",
+			"brave_api":     "credentials.toml",
+			"stackexchange": "env",
+		},
+	}
+
+	env := scrubbedDaemonEnv(cfg)
+	envMap := make(map[string]string, len(env))
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			envMap[k] = v
+		}
+	}
+
+	if _, ok := envMap["WEBTILE_FOREIGN_VAR"]; ok {
+		t.Fatal("WEBTILE_FOREIGN_VAR was not scrubbed")
+	}
+	if _, ok := envMap["WEBTILE_SEARCH_EXA_API_KEY"]; ok {
+		t.Fatal("credentials.toml secret EXA_API_KEY leaked into daemon env")
+	}
+	if _, ok := envMap["WEBTILE_SEARCH_BRAVE_API_KEY"]; ok {
+		t.Fatal("credentials.toml secret BRAVE_API_KEY leaked into daemon env")
+	}
+	if _, ok := envMap["WEBTILE_SEARCH_GITHUB_TOKEN"]; ok {
+		t.Fatal("ambient_env GITHUB_TOKEN should not be injected as WEBTILE_SEARCH_GITHUB_TOKEN")
+	}
+	if got := envMap["WEBTILE_SEARCH_KAGI_API_KEY"]; got != "env-kagi-secret" {
+		t.Fatalf("WEBTILE_SEARCH_KAGI_API_KEY = %q, want env-kagi-secret", got)
+	}
+	if got := envMap["WEBTILE_SEARCH_STACKAPPS_KEY"]; got != "env-stackapps-secret" {
+		t.Fatalf("WEBTILE_SEARCH_STACKAPPS_KEY = %q, want env-stackapps-secret", got)
+	}
+	if got := envMap["WEBTILE_SEARCH_CREDENTIALS_FILE"]; got != cfg.CredentialsPath {
+		t.Fatalf("WEBTILE_SEARCH_CREDENTIALS_FILE = %q, want %q", got, cfg.CredentialsPath)
+	}
+	if got := envMap["WEBTILE_SEARCH_ALLOWED_HOSTS"]; got != "custom.local" {
+		t.Fatalf("WEBTILE_SEARCH_ALLOWED_HOSTS = %q, want custom.local", got)
+	}
+	if got := envMap["WEBTILE_SEARCH_LOG_QUERIES"]; got != "true" {
+		t.Fatalf("WEBTILE_SEARCH_LOG_QUERIES = %q, want true", got)
+	}
 }

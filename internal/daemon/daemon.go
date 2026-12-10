@@ -46,7 +46,6 @@ const (
 type activity struct {
 	epoch    time.Time
 	inFlight atomic.Int64
-	open     atomic.Int64
 	lastNs   atomic.Int64
 }
 
@@ -58,8 +57,16 @@ func (a *activity) touch() {
 	a.lastNs.Store(int64(time.Since(a.epoch)))
 }
 
+func isLivenessRequest(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.URL != nil && r.URL.Path == "/health/liveness"
+}
+
 func (a *activity) wrap(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isLivenessRequest(r) {
+			h.ServeHTTP(w, r)
+			return
+		}
 		a.inFlight.Add(1)
 		a.touch()
 		defer func() {
@@ -70,20 +77,8 @@ func (a *activity) wrap(h http.Handler) http.Handler {
 	})
 }
 
-func (a *activity) connState(_ net.Conn, state http.ConnState) {
-	switch state {
-	case http.StateNew:
-		a.open.Add(1)
-	case http.StateClosed, http.StateHijacked:
-		a.open.Add(-1)
-	default:
-		return
-	}
-	a.touch()
-}
-
 func (a *activity) idleFor() time.Duration {
-	if a.inFlight.Load() > 0 || a.open.Load() > 0 {
+	if a.inFlight.Load() > 0 {
 		return 0
 	}
 	return time.Since(a.epoch) - time.Duration(a.lastNs.Load())
@@ -274,7 +269,6 @@ func (s *Server) newHTTPServer(handler http.Handler) *http.Server {
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       serverIdleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
-		ConnState:         s.act.connState,
 		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelWarn),
 	}
 }
@@ -366,12 +360,22 @@ func AttachOrStart(ctx context.Context, cfg config.Config, exePath string) (*cli
 		return nil, err
 	}
 
+	if supportsUnixSockets && cfg.SocketPath != "" {
+		if vErr := client.VerifyUnixSocket(cfg.SocketPath); vErr != nil && !errors.Is(vErr, fs.ErrNotExist) {
+			c.CloseIdleConnections()
+			return nil, vErr
+		}
+	}
+
 	if info, probeErr := probeClient(ctx, c); probeErr == nil {
 		if compatErr := CheckCompatibility(cfg, info); compatErr != nil {
 			c.CloseIdleConnections()
 			return nil, compatErr
 		}
 		return c, nil
+	} else if !client.IsUnreachable(probeErr) {
+		c.CloseIdleConnections()
+		return nil, probeErr
 	} else if exePath == "" {
 		c.CloseIdleConnections()
 		return nil, serr.Wrap(serr.CodeDaemonUnavailable, "daemon is not running", probeErr)
@@ -396,6 +400,13 @@ func AttachOrStart(ctx context.Context, cfg config.Config, exePath string) (*cli
 	}
 	defer func() { _ = release() }()
 
+	if supportsUnixSockets && cfg.SocketPath != "" {
+		if vErr := client.VerifyUnixSocket(cfg.SocketPath); vErr != nil && !errors.Is(vErr, fs.ErrNotExist) {
+			c.CloseIdleConnections()
+			return nil, vErr
+		}
+	}
+
 	// Re-probe after acquiring startup lock in case another process finished starting it.
 	if info, probeErr := probeClient(ctx, c); probeErr == nil {
 		if compatErr := CheckCompatibility(cfg, info); compatErr != nil {
@@ -403,6 +414,9 @@ func AttachOrStart(ctx context.Context, cfg config.Config, exePath string) (*cli
 			return nil, compatErr
 		}
 		return c, nil
+	} else if !client.IsUnreachable(probeErr) {
+		c.CloseIdleConnections()
+		return nil, probeErr
 	}
 
 	if err := spawnDetached(ctx, exePath, spawnArgs, scrubbedDaemonEnv(cfg), daemonLogPath(cfg)); err != nil {
@@ -483,6 +497,9 @@ func waitForReady(ctx context.Context, c *client.Client, maxWait time.Duration) 
 		info, err := probeClient(ctx, c)
 		if err == nil {
 			return info, nil
+		}
+		if !client.IsUnreachable(err) {
+			return engine.ReadinessInfo{}, err
 		}
 		lastErr = err
 
@@ -565,6 +582,9 @@ func scrubbedDaemonEnv(cfg config.Config) []string {
 		}
 	}
 	add("AUTH_TOKEN", cfg.AuthToken)
+	if len(cfg.AllowedHosts) > 0 {
+		add("ALLOWED_HOSTS", strings.Join(cfg.AllowedHosts, ","))
+	}
 	add("CACHE_MB", strconv.Itoa(cfg.CacheMB))
 	if cfg.CacheTTLWeb > 0 {
 		add("CACHE_TTL", cfg.CacheTTLWeb.String())
@@ -584,20 +604,28 @@ func scrubbedDaemonEnv(cfg config.Config) []string {
 	add("CONTACT_EMAIL", cfg.ContactEmail)
 	add("GITHUB_TOKEN_SOURCE", string(cfg.GitHubTokenSrc))
 	add("LOG_LEVEL", cfg.LogLevel)
+	add("LOG_QUERIES", strconv.FormatBool(cfg.LogQueries))
 	add("UPDATE_CHECK", cfg.UpdateCheckEnv)
 
-	add("GITHUB_TOKEN", cfg.Credentials.GitHubToken)
-	add("OPENALEX_API_KEY", cfg.Credentials.OpenAlexAPIKey)
-	add("MARGINALIA_API_KEY", cfg.Credentials.MarginaliaAPIKey)
-	add("STACKAPPS_KEY", cfg.Credentials.StackAppsKey)
-	add("SEARXNG_URL", cfg.Credentials.SearXNGURL)
-	add("KAGI_API_KEY", cfg.Credentials.KagiAPIKey)
-	add("EXA_API_KEY", cfg.Credentials.ExaAPIKey)
-	add("TAVILY_API_KEY", cfg.Credentials.TavilyAPIKey)
-	add("BRAVE_API_KEY", cfg.Credentials.BraveAPIKey)
-	add("SERPER_API_KEY", cfg.Credentials.SerperAPIKey)
-	add("PARALLEL_API_KEY", cfg.Credentials.ParallelAPIKey)
-	add("MOJEEK_API_KEY", cfg.Credentials.MojeekAPIKey)
+	// M5: Only forward explicit "env" credentials; secrets from 0600 credentials.toml are
+	// reloaded from disk via WEBTILE_SEARCH_CREDENTIALS_FILE and never leaked into /proc/environ.
+	addCred := func(suffix, sourceKey, val string) {
+		if val != "" && cfg.Credentials.SourceOf(sourceKey) == "env" {
+			add(suffix, val)
+		}
+	}
+	addCred("GITHUB_TOKEN", "github", cfg.Credentials.GitHubToken)
+	addCred("OPENALEX_API_KEY", "openalex", cfg.Credentials.OpenAlexAPIKey)
+	addCred("MARGINALIA_API_KEY", "marginalia", cfg.Credentials.MarginaliaAPIKey)
+	addCred("STACKAPPS_KEY", "stackexchange", cfg.Credentials.StackAppsKey)
+	addCred("SEARXNG_URL", "searxng", cfg.Credentials.SearXNGURL)
+	addCred("KAGI_API_KEY", "kagi", cfg.Credentials.KagiAPIKey)
+	addCred("EXA_API_KEY", "exa", cfg.Credentials.ExaAPIKey)
+	addCred("TAVILY_API_KEY", "tavily", cfg.Credentials.TavilyAPIKey)
+	addCred("BRAVE_API_KEY", "brave_api", cfg.Credentials.BraveAPIKey)
+	addCred("SERPER_API_KEY", "serper", cfg.Credentials.SerperAPIKey)
+	addCred("PARALLEL_API_KEY", "parallel", cfg.Credentials.ParallelAPIKey)
+	addCred("MOJEEK_API_KEY", "mojeek_api", cfg.Credentials.MojeekAPIKey)
 
 	return out
 }

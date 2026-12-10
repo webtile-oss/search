@@ -113,6 +113,9 @@ func TestCompareVersionsAndManaged(t *testing.T) {
 	if mgr, _ := Managed("/opt/homebrew/Cellar/webtile-search/0.1.0/bin/webtile-search", "darwin"); mgr != "homebrew" {
 		t.Fatalf("Managed homebrew = %q", mgr)
 	}
+	if mgr, _ := Managed(`C:\Users\dev\go\bin\webtile-search.exe`, "windows"); mgr != "go install" {
+		t.Fatalf("Managed windows go/bin = %q, want go install", mgr)
+	}
 	if mgr, _ := Managed("/home/user/.local/bin/webtile-search", "linux"); mgr != "" {
 		t.Fatalf("Managed standalone = %q", mgr)
 	}

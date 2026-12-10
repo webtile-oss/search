@@ -3,11 +3,16 @@ package client
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
@@ -167,15 +172,32 @@ func TestClientReadiness503StillDecodesInfo(t *testing.T) {
 	}
 }
 
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ws")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // Socket directory must be 0700.
+		_ = os.RemoveAll(dir)
+		t.Fatalf("Chmod %s: %v", dir, err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestClientUnixSocketRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	sockPath := filepath.Join(t.TempDir(), "daemon.sock")
+	sockPath := filepath.Join(shortSocketDir(t), "daemon.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("net.Listen unix: %v", err)
 	}
 	defer func() { _ = ln.Close() }()
+	if err := os.Chmod(sockPath, 0o600); err != nil { //nolint:gosec // Socket file must be 0600 for VerifyUnixSocket.
+		t.Fatalf("Chmod %s: %v", sockPath, err)
+	}
 
 	svc := &fakeService{readiness: engine.ReadinessInfo{Ready: true, Version: "0.2.0"}}
 	srv := &http.Server{Handler: httpapi.NewHandler(svc, config.Default(), nil, nil, nil)} //nolint:gosec // Test server.
@@ -207,12 +229,72 @@ func TestClientValidationAndUnreachable(t *testing.T) {
 		t.Fatal("expected error for invalid base URL")
 	}
 
-	c, err := NewUnix(filepath.Join(t.TempDir(), "missing.sock"), "")
+	c, err := NewUnix(filepath.Join(shortSocketDir(t), "missing.sock"), "")
 	if err != nil {
 		t.Fatalf("NewUnix: %v", err)
 	}
 	_, err = c.Search(t.Context(), engine.Query{Query: "go"})
 	if !IsUnreachable(err) {
 		t.Fatalf("expected unreachable error, got %v", err)
+	}
+}
+
+func TestClientUnixRefusesPermissiveSocketAndSendsZeroBytes(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix domain socket permissions test is Unix-only")
+	}
+
+	dir := shortSocketDir(t)
+	if err := os.Chmod(dir, 0o777); err != nil { //nolint:gosec // Intentionally testing 0777 untrusted dir rejection.
+		t.Fatalf("Chmod dir: %v", err)
+	}
+	sockPath := filepath.Join(dir, "s.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen unix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	if err := os.Chmod(sockPath, 0o666); err != nil { //nolint:gosec // Intentionally testing 0666 untrusted socket rejection.
+		t.Fatalf("Chmod sock: %v", err)
+	}
+
+	var received atomic.Int64
+	accepted := make(chan struct{})
+	go func() {
+		defer close(accepted)
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			buf, _ := io.ReadAll(conn)
+			received.Add(int64(len(buf)))
+			_ = conn.Close()
+		}
+	}()
+
+	c, err := NewUnix(sockPath, "super-secret-bearer-token")
+	if err != nil {
+		t.Fatalf("NewUnix: %v", err)
+	}
+	defer c.CloseIdleConnections()
+
+	_, err = c.Search(t.Context(), engine.Query{Query: "should not send"})
+	if err == nil {
+		t.Fatal("expected NewUnix to refuse 0777 dir / 0666 socket")
+	}
+	if !IsUnreachable(err) {
+		t.Fatalf("expected CodeDaemonUnavailable, got %v", err)
+	}
+
+	_ = ln.Close()
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("listener accept loop did not exit")
+	}
+	if n := received.Load(); n != 0 {
+		t.Fatalf("untrusted socket listener received %d bytes (Bearer token leak!), want 0", n)
 	}
 }

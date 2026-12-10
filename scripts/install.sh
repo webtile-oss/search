@@ -186,7 +186,7 @@ fetch_to_file "$BASE_URL/$ASSET" "$TMP_DIR/$ASSET" ||
 fetch_to_file "$BASE_URL/checksums.txt" "$TMP_DIR/checksums.txt" ||
   die "download failed: $BASE_URL/checksums.txt"
 
-EXPECTED=$(awk -v name="$ASSET" '$2 == name { count++; sum = $1 } END { if (count == 1) print sum }' \
+EXPECTED=$(awk -v name="$ASSET" '{ f = $2; sub(/^\*/, "", f); if (f == name) { count++; sum = $1 } } END { if (count == 1) print sum }' \
   "$TMP_DIR/checksums.txt")
 [ -n "$EXPECTED" ] || die "checksums.txt has no unique entry for $ASSET"
 
@@ -197,7 +197,7 @@ fi
 
 mkdir -p "$TMP_DIR/extract"
 tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extract" "$BINARY"
-[ -f "$TMP_DIR/extract/$BINARY" ] || die "archive $ASSET does not contain $BINARY"
+[ ! -L "$TMP_DIR/extract/$BINARY" ] && [ -f "$TMP_DIR/extract/$BINARY" ] || die "archive $ASSET does not contain regular $BINARY"
 
 mkdir -p "$INSTALL_DIR"
 DEST="$INSTALL_DIR/$BINARY"

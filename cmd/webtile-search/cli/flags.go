@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -83,7 +84,7 @@ func bindCommonConfigFlags(fs *flag.FlagSet, includeSearchOpts bool) *commonConf
 	return c
 }
 
-func (c *commonConfigFlags) resolve(fs *flag.FlagSet) (config.Config, error) {
+func (c *commonConfigFlags) resolve(fs *flag.FlagSet, standalone bool) (config.Config, error) {
 	cfg, err := loadConfigFromEnv()
 	if err != nil {
 		return config.Config{}, err
@@ -119,6 +120,9 @@ func (c *commonConfigFlags) resolve(fs *flag.FlagSet) (config.Config, error) {
 	}
 	if explicit["contact-email"] {
 		cfg.ContactEmail = strings.TrimSpace(c.contactEmail)
+	}
+	if standalone || runtime.GOOS != "windows" {
+		cfg.ListenAddr = "off"
 	}
 	if err := cfg.Validate(); err != nil {
 		return config.Config{}, err

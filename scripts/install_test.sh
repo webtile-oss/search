@@ -110,8 +110,11 @@ cleanup() {
     "$WORK/bin_u_nonint/webtile-search" \
     "$WORK/bin_u_bad/webtile-search" \
     "$WORK/bin_u_foreign/webtile-search" \
+    "$WORK/bin_u_foreign_exec_flag" \
     "$WORK/bin_u_uninst/webtile-search" \
     "$WORK/bin_u_uninst/webtile-scrape" \
+    "$WORK/bin_u_gobin/go/bin/webtile-search" \
+    "$WORK/bin_u_star/webtile-search" \
     "$WORK/home_setup/.profile" \
     "$WORK/home_setup/.bashrc" \
     "$WORK/home_path/.bashrc" \
@@ -122,6 +125,11 @@ cleanup() {
     "$WORK/home_u_setup/.bash_profile" \
     "$WORK/home_u_uninst/.bashrc" \
     "$WORK/home_u_uninst/.bash_profile" \
+    "$WORK/home_u_sym/.bashrc" \
+    "$WORK/home_u_sym/.bash_profile" \
+    "$WORK/home_u_sym/real_profile" \
+    "$WORK/star_sums/checksums.txt" \
+    "$WORK/star_sums/${SEARCH_ASSET:-none}" \
     "$WORK/home_root/.bashrc" \
     "$WORK/home_root/.bash_profile" \
     "$WORK/home_root/.profile"
@@ -168,11 +176,17 @@ cleanup() {
     "$WORK/bin_u_bad" \
     "$WORK/bin_u_foreign" \
     "$WORK/bin_u_uninst" \
+    "$WORK/bin_u_gobin/go/bin" \
+    "$WORK/bin_u_gobin/go" \
+    "$WORK/bin_u_gobin" \
+    "$WORK/bin_u_star" \
     "$WORK/home_setup" \
     "$WORK/home_path" \
     "$WORK/home_nomod" \
     "$WORK/home_u_setup" \
     "$WORK/home_u_uninst" \
+    "$WORK/home_u_sym" \
+    "$WORK/star_sums" \
     "$WORK/home_root" \
     "$WORK"
   do
@@ -552,5 +566,55 @@ env HOME="$WORK/home_u_uninst" SHELL=/bin/bash \
 if grep -Fqx -- "$UNINST_PATH_LINE" "$WORK/home_u_uninst/$BASH_PROFILE_NAME"; then
   fail "case 19c left PATH line after last Webtile binary removed"
 fi
+
+# Case 20a: --uninstall refuses /go/bin/ package-manager path without FORCE=1
+mkdir -p "$WORK/bin_u_gobin/go/bin"
+make_stub "$WORK/bin_u_gobin/go/bin/webtile-search" "webtile-search" "webtile-oss/search" "$VER"
+if sh "$UNIFIED_SCRIPT" --uninstall search --dir "$WORK/bin_u_gobin/go/bin" --yes > "$WORK/out.log" 2>&1; then
+  fail "case 20a --uninstall removed /go/bin/ without FORCE=1"
+fi
+[ -x "$WORK/bin_u_gobin/go/bin/webtile-search" ] || fail "case 20a removed /go/bin/webtile-search"
+
+# Case 20b: --uninstall with FORCE=1 on unmarked foreign executable deletes WITHOUT executing it
+cat > "$WORK/bin_u_foreign/webtile-search" <<EOF
+#!/bin/sh
+echo executed > "$WORK/bin_u_foreign_exec_flag"
+EOF
+chmod 755 "$WORK/bin_u_foreign/webtile-search"
+if sh "$UNIFIED_SCRIPT" --uninstall search --dir "$WORK/bin_u_foreign" --yes > "$WORK/out.log" 2>&1; then
+  fail "case 20b --uninstall removed unmarked foreign binary without FORCE=1"
+fi
+[ -e "$WORK/bin_u_foreign/webtile-search" ] || fail "case 20b deleted foreign binary without FORCE=1"
+FORCE=1 sh "$UNIFIED_SCRIPT" --uninstall search --dir "$WORK/bin_u_foreign" --yes > "$WORK/out.log" 2>&1 \
+  || fail "case 20b FORCE=1 uninstall failed: $(cat "$WORK/out.log")"
+[ ! -e "$WORK/bin_u_foreign/webtile-search" ] || fail "case 20b FORCE=1 did not delete foreign binary"
+[ ! -e "$WORK/bin_u_foreign_exec_flag" ] || fail "case 20b executed foreign unmarked binary during FORCE=1 uninstall!"
+
+# Case 20c: symlinked shell profile is preserved as a symlink on PATH cleanup
+mkdir -p "$WORK/home_u_sym"
+printf '# existing profile\n' > "$WORK/home_u_sym/real_profile"
+ln -s "$WORK/home_u_sym/real_profile" "$WORK/home_u_sym/$BASH_PROFILE_NAME"
+env VERSION="$VER" BASE_URL="$BASE/multi" HOME="$WORK/home_u_sym" SHELL=/bin/bash \
+  sh "$UNIFIED_SCRIPT" --products search --dir "$WORK/bin_u_uninst" --add-to-path --no-setup > "$WORK/out.log" 2>&1 \
+  || fail "case 20c install for symlink profile failed: $(cat "$WORK/out.log")"
+SYM_PATH_LINE="export PATH=\"$WORK/bin_u_uninst:\$PATH\" # added by webtile install"
+grep -Fqx -- "$SYM_PATH_LINE" "$WORK/home_u_sym/real_profile" || fail "case 20c did not append PATH line to symlink target"
+env HOME="$WORK/home_u_sym" SHELL=/bin/bash \
+  sh "$UNIFIED_SCRIPT" --uninstall search --dir "$WORK/bin_u_uninst" --yes > "$WORK/out.log" 2>&1 \
+  || fail "case 20c uninstall failed: $(cat "$WORK/out.log")"
+[ -L "$WORK/home_u_sym/$BASH_PROFILE_NAME" ] || fail "case 20c clobbered symlinked shell profile!"
+if grep -Fqx -- "$SYM_PATH_LINE" "$WORK/home_u_sym/real_profile"; then
+  fail "case 20c did not remove PATH line from symlinked shell profile"
+fi
+grep -Fqx -- '# existing profile' "$WORK/home_u_sym/real_profile" || fail "case 20c lost existing profile content"
+
+# Case 21: GNU binary-mode '*' prefix in checksums.txt is accepted
+mkdir -p "$WORK/star_sums"
+cp "$WORK/multi/search/$SEARCH_ASSET" "$WORK/star_sums/$SEARCH_ASSET"
+printf '%s *%s\n' "$SEARCH_SUM" "$SEARCH_ASSET" > "$WORK/star_sums/checksums.txt"
+env NO_SETUP=1 VERSION="$VER" BASE_URL="$BASE/star_sums" INSTALL_DIR="$WORK/bin_u_star" \
+  sh "$UNIFIED_SCRIPT" --products search > "$WORK/out.log" 2>&1 \
+  || fail "case 21 '*' checksum prefix failed: $(cat "$WORK/out.log")"
+[ -x "$WORK/bin_u_star/webtile-search" ] || fail "case 21 binary missing"
 
 echo "install_test.sh: ALL CASES PASSED"

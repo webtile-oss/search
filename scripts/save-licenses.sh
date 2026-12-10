@@ -21,6 +21,20 @@ IGNORE_FLAGS="--ignore github.com/bogdanfinn/tls-client --ignore github.com/bogd
 BIN_DIR=$(mktemp -d) || { echo "save-licenses.sh: mktemp -d failed" >&2; exit 1; }
 WIN_DIR=$(mktemp -d) || { echo "save-licenses.sh: mktemp -d failed" >&2; exit 1; }
 
+# shellcheck disable=SC2329 # cleanup runs from the EXIT trap.
+cleanup() {
+  if [ -n "${BIN_DIR:-}" ] && [ -d "$BIN_DIR" ]; then
+    find "$BIN_DIR" -depth -type f -exec rm -f {} + 2>/dev/null || true
+    find "$BIN_DIR" -depth -type d -exec rmdir {} + 2>/dev/null || true
+  fi
+  if [ -n "${WIN_DIR:-}" ] && [ -d "$WIN_DIR" ]; then
+    find "$WIN_DIR" -depth -type f -exec rm -f {} + 2>/dev/null || true
+    find "$WIN_DIR" -depth -type d -exec rmdir {} + 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
 GOBIN="$BIN_DIR" go install "github.com/google/go-licenses@$GO_LICENSES_VERSION"
 GO_LICENSES="$BIN_DIR/go-licenses"
 

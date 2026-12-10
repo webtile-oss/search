@@ -96,6 +96,30 @@
         return $true
     }
 
+    function Test-IsReparsePoint([string]$Path) {
+        if (-not (Test-Path -LiteralPath $Path)) { return $false }
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item) { return $false }
+        return [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+    }
+
+    function Test-IsPackageManagerPath([string]$Path) {
+        $norm = $Path.Replace('/', '\')
+        foreach ($seg in @('\scoop\', '\chocolatey\', '\ProgramData\chocolatey\', '\Windows\', '\Program Files\', '\Program Files (x86)\', '\go\bin\')) {
+            if ($norm.IndexOf($seg, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                return $true
+            }
+        }
+        return $false
+    }
+
+    function Test-HasWebtileMarker([string]$Path, [string]$Repo) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+        return $text.IndexOf("github.com/$Repo", [System.StringComparison]::Ordinal) -ge 0
+    }
+
     function Install-WebtileSearchBinary([string]$Binary, [string]$Dest) {
         $old = "$Dest.old"
         if (Test-Path -LiteralPath $Dest -PathType Leaf) {
@@ -160,11 +184,27 @@
             $extract = Join-Path $tmp 'extract'
             Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
             $binary = Join-Path $extract 'webtile-search.exe'
-            if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "archive $asset does not contain webtile-search.exe" }
+            if ((Test-IsReparsePoint $binary) -or -not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "archive $asset does not contain regular webtile-search.exe" }
 
             if (Test-Path -LiteralPath $dest -PathType Container) { throw "$dest is a folder; remove it or set INSTALL_DIR" }
-            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and ($dest -match '\\scoop\\') -and ($env:FORCE -ne '1')) {
-                throw "$dest is owned by Scoop; upgrade with: scoop update webtile-search, or set FORCE=1"
+            if (Test-IsPackageManagerPath $dest) {
+                if ($env:FORCE -ne '1') {
+                    throw "$dest is in a package-manager path; upgrade with your package manager or set FORCE=1"
+                }
+                Write-Warning "overwriting package-managed path $dest"
+            }
+            if (Test-IsReparsePoint $dest) {
+                if ($env:FORCE -ne '1') {
+                    throw "$dest is a symlink/reparse point not owned by install.ps1; remove it or set FORCE=1"
+                }
+                Write-Warning "replacing reparse point $dest"
+                Remove-Item -LiteralPath $dest -Force
+            }
+            elseif ((Test-Path -LiteralPath $dest -PathType Leaf) -and (-not (Test-HasWebtileMarker $dest $WebtileSearchRepository))) {
+                if ($env:FORCE -ne '1') {
+                    throw "$dest already exists and does not appear to be webtile-search.exe; remove it or set FORCE=1"
+                }
+                Write-Warning "overwriting existing file $dest"
             }
             New-Item -ItemType Directory -Force -Path $installDir | Out-Null
             Install-WebtileSearchBinary $binary $dest

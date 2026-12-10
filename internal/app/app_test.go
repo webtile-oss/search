@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -239,6 +240,20 @@ func TestEndToEndSearchCacheLookupAndMCP(t *testing.T) {
 	<-srvDone
 }
 
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ws")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // Socket directory must be 0700.
+		_ = os.RemoveAll(dir)
+		t.Fatalf("Chmod %s: %v", dir, err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestE2EDaemon(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -248,7 +263,7 @@ func TestE2EDaemon(t *testing.T) {
 	cfg.UpdateCheckEnv = "off"
 	cfg.AuthToken = "test-secret-token"
 	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.SocketPath = filepath.Join(dir, "r", "s.sock")
+	cfg.SocketPath = filepath.Join(shortSocketDir(t), "s.sock")
 
 	st, err := app.BuildLocalStack(
 		context.Background(),
@@ -342,5 +357,123 @@ func TestParseMemLimitAndCLIWiring(t *testing.T) {
 	code := cli.Run(context.Background(), []string{"version", "--json"}, strings.NewReader(""), &out, &errBuf, app.NewRuntime())
 	if code != cli.ExitOK || !strings.Contains(out.String(), `"version"`) {
 		t.Fatalf("cli version --json failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}
+
+func TestBuildLocalStackAllowsPaidBYOKWithoutAuthToken(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.ListenAddr = "127.0.0.1:4244"
+	cfg.AuthToken = ""
+	cfg.Credentials.ExaAPIKey = "exa-dummy"
+	cfg.Credentials.Sources = map[string]string{"exa": "env"}
+
+	st, err := app.BuildLocalStack(t.Context(), cfg, app.WithHTTPDoer(mockUpstreamDoer()))
+	if err != nil {
+		t.Fatalf("BuildLocalStack should allow paid BYOK without TCP auth token: %v", err)
+	}
+	st.Close()
+
+	rt := app.NewRuntime()
+	if err := rt.RunServe(t.Context(), cfg, 0); err == nil {
+		t.Fatal("RunServe should still reject paid BYOK on TCP without auth token")
+	}
+}
+
+func TestRunServeReapsExpiredSpillDirOnStartup(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket RunServe test")
+	}
+
+	dir := t.TempDir()
+	spillRoot := filepath.Join(dir, "spill")
+	oldBatch := filepath.Join(spillRoot, "batch-20200101T000000Z-deadbeef")
+	freshBatch := filepath.Join(spillRoot, "batch-20990101T000000Z-cafebabe")
+	for _, d := range []string{oldBatch, freshBatch} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "001-q.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expiredTime := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(oldBatch, expiredTime, expiredTime); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.ListenAddr = "off"
+	cfg.SocketPath = filepath.Join(shortSocketDir(t), "reap.sock")
+	cfg.SpillDir = spillRoot
+	cfg.SpillRetention = 24 * time.Hour
+	cfg.UpdateCheckEnv = "off"
+
+	rt := &app.Runtime{LogOut: &bytes.Buffer{}}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- rt.RunServe(t.Context(), cfg, 80*time.Millisecond)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("RunServe error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunServe did not exit after idle timeout")
+	}
+
+	if _, err := os.Stat(oldBatch); !os.IsNotExist(err) {
+		t.Fatalf("expected expired spill dir %s to be reaped, stat err=%v", oldBatch, err)
+	}
+	if _, err := os.Stat(freshBatch); err != nil {
+		t.Fatalf("expected fresh spill dir %s to be preserved: %v", freshBatch, err)
+	}
+}
+
+func TestRunMCPStandaloneCleansUpOnImmediateEOF(t *testing.T) {
+	dir := t.TempDir()
+	cfgHome := filepath.Join(dir, "cfg")
+	if err := os.MkdirAll(filepath.Join(cfgHome, "webtile", "search"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Opt into update-check with offline/blocked state so Notifier.Check runs in background.
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("WEBTILE_SEARCH_UPDATE_CHECK", "on")
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pw.Close()
+
+	origStdin := os.Stdin
+	origStdout := os.Stdout
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		_ = pr.Close()
+		t.Fatal(err)
+	}
+	os.Stdin = pr
+	os.Stdout = devNull
+	defer func() {
+		os.Stdin = origStdin
+		os.Stdout = origStdout
+		_ = pr.Close()
+		_ = devNull.Close()
+	}()
+
+	cfg := config.Default()
+	cfg.ListenAddr = "off"
+	cfg.UpdateCheckEnv = "on"
+	cfg.SpillDir = filepath.Join(dir, "spill")
+
+	var logBuf bytes.Buffer
+	rt := &app.Runtime{LogOut: &logBuf}
+	if err := rt.RunMCP(t.Context(), cfg, true); err != nil {
+		t.Logf("RunMCP returned: %v (expected clean or EOF exit)", err)
 	}
 }

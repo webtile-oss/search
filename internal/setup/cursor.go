@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	cursorBackupLayout = "20060102T150405Z"
+	cursorBackupLayout = "20060102T150405.000000000Z"
 	maxCursorMCPBytes  = 4 << 20
 	cursorFileMode     = fs.FileMode(0o600)
 )
@@ -178,9 +178,11 @@ func (f cursorMCPFile) save(now time.Time) (string, error) {
 	}
 	backup := ""
 	if f.exists {
-		backup = cursorBackupPath(f.path, now)
-		if err := writeBackupFile(backup, f.raw); err != nil {
-			return "", fmt.Errorf("backup %s: %w", backup, err)
+		baseBackup := cursorBackupPath(f.path, now)
+		var bErr error
+		backup, bErr = writeUniqueBackupFile(baseBackup, f.raw)
+		if bErr != nil {
+			return "", fmt.Errorf("backup %s: %w", backup, bErr)
 		}
 	}
 	if err := replaceFileAtomic(f.path, data, cursorFileMode); err != nil {
@@ -191,6 +193,20 @@ func (f cursorMCPFile) save(now time.Time) (string, error) {
 
 func cursorBackupPath(path string, now time.Time) string {
 	return path + "." + brand.BinaryName + "-backup-" + now.UTC().Format(cursorBackupLayout)
+}
+
+func writeUniqueBackupFile(basePath string, data []byte) (string, error) {
+	if err := writeBackupFile(basePath, data); err == nil || !errors.Is(err, fs.ErrExist) {
+		return basePath, err
+	}
+	for i := 1; i <= 1000; i++ {
+		candidate := fmt.Sprintf("%s-%d", basePath, i)
+		err := writeBackupFile(candidate, data)
+		if err == nil || !errors.Is(err, fs.ErrExist) {
+			return candidate, err
+		}
+	}
+	return basePath, fmt.Errorf("exhausted backup filenames beside %s", basePath)
 }
 
 func cursorEntry(command string) map[string]any {

@@ -45,6 +45,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	noCache := fs.Bool("no-cache", false, "bypass in-memory result cache")
 	batchPath := fs.String("batch", "", "run batch queries from JSON/line file (or - for stdin)")
 	spill := fs.Bool("spill", false, "spill large batch responses (>80k chars) to files")
+	strict := fs.Bool("strict", false, "exit 3 when search returns partial results")
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	standalone := fs.Bool("standalone", false, "run in-process without connecting to or starting a daemon")
 	cfgFlags := bindCommonConfigFlags(fs, true)
@@ -58,7 +59,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 
 	explicit := visitedFlags(fs)
-	cfg, err := cfgFlags.resolve(fs)
+	cfg, err := cfgFlags.resolve(fs, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return ExitUsage
@@ -114,6 +115,10 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 			return ExitUsage
 		}
+		if err := validateBatchEngineLists(batchReq); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+			return ExitUsage
+		}
 		if rt == nil {
 			_, _ = fmt.Fprintf(stderr, "%s: runtime is not configured\n", brand.BinaryName)
 			return ExitFailure
@@ -121,7 +126,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		svc, cleanup, err := rt.GetService(ctx, cfg, *standalone)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-			return exitForError(err)
+			return exitForError(ctx, err)
 		}
 		if cleanup != nil {
 			defer cleanup()
@@ -129,7 +134,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		res, err := svc.SearchBatch(ctx, batchReq)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-			return exitForError(err)
+			return exitForError(ctx, err)
 		}
 		if *asJSON {
 			if err := writeJSON(stdout, res); err != nil {
@@ -141,6 +146,12 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		}
 		if res.Succeeded == 0 && res.Partial == 0 && res.Failed > 0 {
 			return ExitFailure
+		}
+		if res.Failed > 0 && (res.Succeeded > 0 || res.Partial > 0) {
+			return ExitPartial
+		}
+		if *strict && res.Partial > 0 {
+			return ExitPartial
 		}
 		return ExitOK
 	}
@@ -154,6 +165,9 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		raw, err := io.ReadAll(io.LimitReader(stdin, 4096))
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: read stdin query: %v\n", brand.BinaryName, err)
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return ExitInterrupted
+			}
 			return ExitFailure
 		}
 		queryText = strings.TrimSpace(string(raw))
@@ -194,7 +208,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	svc, cleanup, err := rt.GetService(ctx, cfg, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-		return exitForError(err)
+		return exitForError(ctx, err)
 	}
 	if cleanup != nil {
 		defer cleanup()
@@ -203,7 +217,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	res, err := svc.Search(ctx, q)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-		return exitForError(err)
+		return exitForError(ctx, err)
 	}
 	if *asJSON {
 		if err := writeJSON(stdout, res); err != nil {
@@ -216,7 +230,22 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	if res.Status == engine.VerdictUnavailable {
 		return ExitFailure
 	}
+	if *strict && res.Status == engine.VerdictPartial {
+		return ExitPartial
+	}
 	return ExitOK
+}
+
+func validateBatchEngineLists(req engine.BatchRequest) error {
+	if err := validateEngineLists(req.IncludeEngines, req.ExcludeEngines); err != nil {
+		return err
+	}
+	for _, item := range req.Queries {
+		if err := validateEngineLists(item.IncludeEngines, item.ExcludeEngines); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateEngineLists(include, exclude []string) error {
@@ -241,7 +270,12 @@ func readBatchInput(path string, stdin io.Reader) (engine.BatchRequest, error) {
 	if path == "-" {
 		raw, err = io.ReadAll(io.LimitReader(stdin, maxBatchInputBytes+1))
 	} else {
-		raw, err = os.ReadFile(path) //nolint:gosec // Caller-specified --batch file path.
+		f, openErr := os.Open(path) //nolint:gosec // Caller-specified --batch file path.
+		if openErr != nil {
+			return engine.BatchRequest{}, fmt.Errorf("read batch input: %w", openErr)
+		}
+		defer func() { _ = f.Close() }()
+		raw, err = io.ReadAll(io.LimitReader(f, maxBatchInputBytes+1))
 	}
 	if err != nil {
 		return engine.BatchRequest{}, fmt.Errorf("read batch input: %w", err)
@@ -260,6 +294,10 @@ func readBatchInput(path string, stdin io.Reader) (engine.BatchRequest, error) {
 		if err := dec.Decode(&req); err != nil {
 			return engine.BatchRequest{}, serr.Wrap(serr.CodeInvalidRequest, "invalid batch JSON object", err)
 		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			return engine.BatchRequest{}, serr.New(serr.CodeInvalidRequest, "batch input must contain a single JSON object")
+		}
 		return req, nil
 	}
 	if trimmed[0] == '[' {
@@ -268,6 +306,10 @@ func readBatchInput(path string, stdin io.Reader) (engine.BatchRequest, error) {
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&items); err != nil {
 			return engine.BatchRequest{}, serr.Wrap(serr.CodeInvalidRequest, "invalid batch JSON array", err)
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			return engine.BatchRequest{}, serr.New(serr.CodeInvalidRequest, "batch input must contain a single JSON array")
 		}
 		return engine.BatchRequest{Queries: items}, nil
 	}
@@ -312,7 +354,7 @@ func runLookup(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 		return ExitUsage
 	}
 
-	cfg, err := cfgFlags.resolve(fs)
+	cfg, err := cfgFlags.resolve(fs, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return ExitUsage
@@ -338,7 +380,7 @@ func runLookup(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	svc, cleanup, err := rt.GetService(ctx, cfg, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-		return exitForError(err)
+		return exitForError(ctx, err)
 	}
 	if cleanup != nil {
 		defer cleanup()
@@ -347,7 +389,7 @@ func runLookup(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	res, err := svc.Lookup(ctx, req)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-		return exitForError(err)
+		return exitForError(ctx, err)
 	}
 	if *asJSON {
 		if err := writeJSON(stdout, res); err != nil {
@@ -390,7 +432,7 @@ func runEngines(ctx context.Context, args []string, _ io.Reader, stdout, stderr 
 		_, _ = fmt.Fprintf(stderr, "%s: invalid vertical %q\n", brand.BinaryName, *vertical)
 		return ExitUsage
 	}
-	cfg, err := cfgFlags.resolve(fs)
+	cfg, err := cfgFlags.resolve(fs, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return ExitUsage
@@ -403,7 +445,7 @@ func runEngines(ctx context.Context, args []string, _ io.Reader, stdout, stderr 
 	svc, cleanup, err := rt.GetService(ctx, cfg, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-		return exitForError(err)
+		return exitForError(ctx, err)
 	}
 	if cleanup != nil {
 		defer cleanup()
@@ -412,7 +454,7 @@ func runEngines(ctx context.Context, args []string, _ io.Reader, stdout, stderr 
 	res, err := svc.Engines(ctx, v)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-		return exitForError(err)
+		return exitForError(ctx, err)
 	}
 	if *asJSON {
 		if err := writeJSON(stdout, res); err != nil {

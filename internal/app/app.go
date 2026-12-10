@@ -101,7 +101,7 @@ func WithLookPath(fn func(string) (string, error)) StackOption {
 
 // BuildLocalStack constructs an in-process search service stack from cfg.
 func BuildLocalStack(ctx context.Context, cfg config.Config, opts ...StackOption) (*Stack, error) {
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.ValidateBase(); err != nil {
 		return nil, err
 	}
 	applyGoMemLimit(cfg.GoMemLimit)
@@ -231,15 +231,44 @@ func (r *Runtime) GetService(ctx context.Context, cfg config.Config, standalone 
 // RunServe starts the shared local daemon (Unix 0600 socket and optional HTTP/MCP TCP listener).
 func (r *Runtime) RunServe(ctx context.Context, cfg config.Config, idle time.Duration) error {
 	cfg.DaemonIdle = idle
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
 	st, err := BuildLocalStack(ctx, cfg, WithLogWriter(r.logWriter()))
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+
+	var bgWG sync.WaitGroup
+	bgCtx, cancelBG := context.WithCancel(ctx)
+	defer func() {
+		cancelBG()
+		bgWG.Wait()
+		st.Close()
+	}()
+
+	// Reap expired batch spill directories on startup and hourly (M4).
+	pipeline.ReapSpillDir(cfg.SpillDir, cfg.SpillRetention, cfg.SpillMaxBytes)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				pipeline.ReapSpillDir(cfg.SpillDir, cfg.SpillRetention, cfg.SpillMaxBytes)
+			}
+		}
+	}()
 
 	// Trigger opt-in background check (strictly a zero-network no-op when update-check is off).
+	bgWG.Add(1)
 	go func() {
-		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer bgWG.Done()
+		checkCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
 		defer cancel()
 		st.Notifier.Check(checkCtx)
 	}()
@@ -265,38 +294,71 @@ func (r *Runtime) RunServe(ctx context.Context, cfg config.Config, idle time.Dur
 func (r *Runtime) RunMCP(ctx context.Context, cfg config.Config, standalone bool) error {
 	logger := newLogger(r.logWriter(), cfg.LogLevel)
 
-	svc, cleanup, err := r.GetService(ctx, cfg, standalone)
+	if standalone {
+		st, err := BuildLocalStack(ctx, cfg, WithLogWriter(r.logWriter()))
+		if err != nil {
+			return err
+		}
+		var bgWG sync.WaitGroup
+		bgCtx, cancelBG := context.WithCancel(ctx)
+		defer func() {
+			cancelBG()
+			bgWG.Wait()
+			st.Close()
+		}()
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			checkCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+			defer cancel()
+			st.Notifier.Check(checkCtx)
+		}()
+		mcpSrv := mcpserver.NewWithLogger(st.Service, st.Notifier, logger)
+		return mcpserver.RunStdio(ctx, mcpSrv)
+	}
+
+	svc, cleanup, err := r.GetService(ctx, cfg, false)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
+	var bgWG sync.WaitGroup
+	bgCtx, cancelBG := context.WithCancel(ctx)
+	var closeDoer func()
+	defer func() {
+		cancelBG()
+		bgWG.Wait()
+		if closeDoer != nil {
+			closeDoer()
+		}
+	}()
+
 	var notifier engine.UpdateNoticeProvider
-	if !standalone {
-		// In shared-daemon mode, build a lightweight notifier that only makes network calls if enabled.
-		statePath, _ := updatecheck.SettingPath()
-		mode, _, _ := updatecheck.ResolveMode(cfg.UpdateCheckEnv, statePath)
-		if mode == updatecheck.ModeOn {
-			doer, closeDoer, doerErr := r.httpDoerContext(ctx, cfg)
-			if doerErr == nil {
-				defer closeDoer()
-				n := updatecheck.NewNotifier(updatecheck.Options{
-					StatePath:      statePath,
-					EnvValue:       cfg.UpdateCheckEnv,
-					CurrentVersion: version.Version,
-					HTTP:           doer,
-					ExePath:        r.exePath(),
-					Repo:           brand.Repo,
-					ProductsURL:    brand.ProductsCatalogURL,
-					Logger:         logger,
-				})
-				notifier = n
-				go func() {
-					checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-					defer cancel()
-					n.Check(checkCtx)
-				}()
-			}
+	statePath, _ := updatecheck.SettingPath()
+	mode, _, _ := updatecheck.ResolveMode(cfg.UpdateCheckEnv, statePath)
+	if mode == updatecheck.ModeOn {
+		doer, cd, doerErr := r.httpDoerContext(bgCtx, cfg)
+		if doerErr == nil {
+			closeDoer = cd
+			n := updatecheck.NewNotifier(updatecheck.Options{
+				StatePath:      statePath,
+				EnvValue:       cfg.UpdateCheckEnv,
+				CurrentVersion: version.Version,
+				HTTP:           doer,
+				ExePath:        r.exePath(),
+				Repo:           brand.Repo,
+				ProductsURL:    brand.ProductsCatalogURL,
+				Logger:         logger,
+			})
+			notifier = n
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				checkCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+				defer cancel()
+				n.Check(checkCtx)
+			}()
 		}
 	}
 

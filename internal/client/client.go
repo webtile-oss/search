@@ -48,6 +48,9 @@ func NewUnix(socketPath, authToken string) (*Client, error) {
 		return nil, serr.New(serr.CodeInvalidRequest, "unix socket path is required")
 	}
 	tr := newLocalTransport(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if err := VerifyUnixSocket(socketPath); err != nil {
+			return nil, err
+		}
 		d := net.Dialer{Timeout: dialTimeout}
 		return d.DialContext(ctx, "unix", socketPath)
 	})
@@ -210,6 +213,10 @@ func (c *Client) rawDo(ctx context.Context, method, path string, body []byte) (i
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return 0, nil, fmt.Errorf("client %s: %w", path, ctxErr)
+		}
+		var se *serr.Error
+		if errors.As(err, &se) {
+			return 0, nil, se
 		}
 		return 0, nil, serr.Wrap(serr.CodeDaemonUnavailable, "daemon unreachable", err)
 	}

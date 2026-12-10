@@ -256,7 +256,10 @@ func searchBatchHandler(svc engine.Service) toolRunner {
 		if err != nil {
 			return toolOutcome{}, err
 		}
-		return toolOutcome{payload: res}, nil
+		return toolOutcome{
+			payload: res,
+			isError: res.Succeeded == 0 && res.Partial == 0 && res.Failed > 0,
+		}, nil
 	}
 }
 

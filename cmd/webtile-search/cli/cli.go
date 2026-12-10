@@ -22,9 +22,11 @@ import (
 
 // Exit codes returned by Run.
 const (
-	ExitOK      = 0
-	ExitFailure = 1
-	ExitUsage   = 2
+	ExitOK          = 0
+	ExitFailure     = 1
+	ExitUsage       = 2
+	ExitPartial     = 3
+	ExitInterrupted = 130
 )
 
 // Runtime decouples CLI command execution from internal/app wiring.
@@ -203,7 +205,10 @@ func printSubcommandUsage(w io.Writer, synopsis string, fs *flag.FlagSet) {
 	fs.PrintDefaults()
 }
 
-func exitForError(err error) int {
+func exitForError(ctx context.Context, err error) int {
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return ExitInterrupted
+	}
 	if code, ok := serr.CodeOf(err); ok {
 		switch code {
 		case serr.CodeInvalidRequest, serr.CodeInvalidFilter, serr.CodeInvalidURL:

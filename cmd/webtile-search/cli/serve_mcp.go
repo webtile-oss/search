@@ -12,6 +12,7 @@ import (
 
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/config"
+	"github.com/webtile-oss/search/internal/egress"
 	"github.com/webtile-oss/search/internal/setup"
 	"github.com/webtile-oss/search/internal/update"
 	"github.com/webtile-oss/search/internal/updatecheck"
@@ -108,7 +109,7 @@ func runServe(ctx context.Context, args []string, _ io.Reader, _, stderr io.Writ
 	}
 	if err := rt.RunServe(ctx, cfg, cfg.DaemonIdle); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: serve: %v\n", brand.BinaryName, err)
-		return exitForError(err)
+		return exitForError(ctx, err)
 	}
 	return ExitOK
 }
@@ -132,7 +133,7 @@ func runMCP(ctx context.Context, args []string, _ io.Reader, _, stderr io.Writer
 		_, _ = fmt.Fprintf(stderr, "%s: mcp takes no positional arguments\n", brand.BinaryName)
 		return ExitUsage
 	}
-	cfg, err := cfgFlags.resolve(fs)
+	cfg, err := cfgFlags.resolve(fs, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return ExitUsage
@@ -143,7 +144,7 @@ func runMCP(ctx context.Context, args []string, _ io.Reader, _, stderr io.Writer
 	}
 	if err := rt.RunMCP(ctx, cfg, *standalone); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: mcp: %v\n", brand.BinaryName, err)
-		return exitForError(err)
+		return exitForError(ctx, err)
 	}
 	return ExitOK
 }
@@ -185,7 +186,7 @@ func runSetup(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 
 func runEgress(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, rt Runtime) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		_, _ = fmt.Fprintf(stderr, "Usage:\n  %s egress <status|init|test> [flags]\n", brand.BinaryName)
+		_, _ = fmt.Fprintf(stderr, "Usage:\n  %s egress <status|init|test|direct|wireguard> [flags]\n", brand.BinaryName)
 		if len(args) > 0 {
 			return ExitOK
 		}
@@ -200,8 +201,12 @@ func runEgress(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 		return runEgressInit(rest, stdout, stderr)
 	case "test":
 		return runEgressTest(ctx, rest, stdout, stderr, rt)
+	case "direct":
+		return runEgressDirect(rest, stdout, stderr)
+	case "wireguard":
+		return runEgressWireGuard(rest, stdout, stderr)
 	default:
-		_, _ = fmt.Fprintf(stderr, "%s: unknown egress subcommand %q (expected status, init, or test)\n", brand.BinaryName, sub)
+		_, _ = fmt.Fprintf(stderr, "%s: unknown egress subcommand %q (expected status, init, test, direct, or wireguard)\n", brand.BinaryName, sub)
 		return ExitUsage
 	}
 }
@@ -222,7 +227,7 @@ func runEgressStatus(ctx context.Context, args []string, stdout, stderr io.Write
 		_, _ = fmt.Fprintf(stderr, "%s: egress status takes no positional arguments\n", brand.BinaryName)
 		return ExitUsage
 	}
-	cfg, err := cfgFlags.resolve(fs)
+	cfg, err := cfgFlags.resolve(fs, true)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return ExitUsage
@@ -234,7 +239,7 @@ func runEgressStatus(ctx context.Context, args []string, stdout, stderr io.Write
 	st, err := rt.EgressStatus(ctx, cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: egress status: %v\n", brand.BinaryName, err)
-		return ExitFailure
+		return exitForError(ctx, err)
 	}
 	if *asJSON {
 		if err := writeJSON(stdout, st); err != nil {
@@ -332,7 +337,7 @@ func runEgressTest(ctx context.Context, args []string, stdout, stderr io.Writer,
 		_, _ = fmt.Fprintf(stderr, "%s: egress test takes no positional arguments\n", brand.BinaryName)
 		return ExitUsage
 	}
-	cfg, err := cfgFlags.resolve(fs)
+	cfg, err := cfgFlags.resolve(fs, true)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return ExitUsage
@@ -344,7 +349,7 @@ func runEgressTest(ctx context.Context, args []string, stdout, stderr io.Writer,
 	st, err := rt.EgressStatus(ctx, cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: egress test: %v\n", brand.BinaryName, err)
-		return ExitFailure
+		return exitForError(ctx, err)
 	}
 	if *asJSON {
 		if err := writeJSON(stdout, st); err != nil {
@@ -361,6 +366,77 @@ func runEgressTest(ctx context.Context, args []string, stdout, stderr io.Writer,
 	if !st.Healthy {
 		return ExitFailure
 	}
+	return ExitOK
+}
+
+func runEgressDirect(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(brand.BinaryName+" egress direct", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
+		return ExitUsage
+	}
+	if len(pos) > 0 {
+		_, _ = fmt.Fprintf(stderr, "%s: egress direct takes no positional arguments\n", brand.BinaryName)
+		return ExitUsage
+	}
+	cfg, err := loadConfigFromEnv()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		return ExitUsage
+	}
+	if err := config.SaveConfigKey(cfg.ConfigPath, "egress", string(config.EgressDirect)); err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: save config: %v\n", brand.BinaryName, err)
+		return ExitFailure
+	}
+	_, _ = fmt.Fprintf(stdout, "egress mode set to direct in %s\n", cfg.ConfigPath)
+	return ExitOK
+}
+
+func runEgressWireGuard(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(brand.BinaryName+" egress wireguard", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	def := config.Default()
+	wgFlag := fs.String("wg-config", def.WGConfigPath, "WireGuard configuration file path")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
+		return ExitUsage
+	}
+	if len(pos) > 0 {
+		_, _ = fmt.Fprintf(stderr, "%s: egress wireguard takes no positional arguments\n", brand.BinaryName)
+		return ExitUsage
+	}
+	cfg, err := loadConfigFromEnv()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		return ExitUsage
+	}
+	explicit := visitedFlags(fs)
+	wgPath := cfg.WGConfigPath
+	if explicit["wg-config"] {
+		wgPath = strings.TrimSpace(*wgFlag)
+	}
+	if _, _, err := egress.LoadWireGuardConfigMode(wgPath); err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: invalid wireguard config %s: %v\n", brand.BinaryName, wgPath, err)
+		return ExitFailure
+	}
+	if err := config.SaveConfigKey(cfg.ConfigPath, "egress", string(config.EgressWireGuard)); err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: save config: %v\n", brand.BinaryName, err)
+		return ExitFailure
+	}
+	if explicit["wg-config"] {
+		if err := config.SaveConfigKey(cfg.ConfigPath, "wg_config", wgPath); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: save config: %v\n", brand.BinaryName, err)
+			return ExitFailure
+		}
+	}
+	_, _ = fmt.Fprintf(stdout, "egress mode set to wireguard in %s (validated %s)\n", cfg.ConfigPath, wgPath)
 	return ExitOK
 }
 
@@ -411,7 +487,7 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 		return ExitUsage
 	}
 
-	cfg, err := cfgFlags.resolve(fs)
+	cfg, err := cfgFlags.resolve(fs, true)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return ExitUsage
@@ -423,7 +499,7 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	doer, cleanup, err := rt.HTTPDoer(cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-		return ExitFailure
+		return exitForError(ctx, err)
 	}
 	if cleanup != nil {
 		defer cleanup()
@@ -462,7 +538,7 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-		return ExitFailure
+		return exitForError(ctx, err)
 	}
 
 	cmp, isRel := update.CompareVersions(current, rel.Tag)
@@ -513,7 +589,7 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 
 	if err := client.Apply(ctx, rel); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: update failed: %v\n", brand.BinaryName, err)
-		return ExitFailure
+		return exitForError(ctx, err)
 	}
 
 	// Best-effort refresh of update-check cache if present.

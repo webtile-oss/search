@@ -307,6 +307,32 @@ func TestUnavailableSetsIsErrorWithStructuredContent(t *testing.T) {
 	if lRes.StructuredContent == nil {
 		t.Fatal("expected StructuredContent on unavailable LookupResult")
 	}
+
+	// search_batch sets IsError=true when all items fail (Succeeded==0 && Partial==0 && Failed>0).
+	batchSvc := &fakeService{
+		batchFn: func(_ context.Context, req engine.BatchRequest) (engine.BatchResult, error) {
+			return engine.BatchResult{
+				Items: []engine.BatchItemResult{
+					{Index: 0, Query: req.Queries[0].Query, Status: engine.VerdictUnavailable, Error: "all engines blocked"},
+				},
+				Failed: 1,
+			}, nil
+		},
+	}
+	bcs := connectInMemory(t, New(batchSvc, nil))
+	bRes, err := bcs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      ToolSearchBatch,
+		Arguments: json.RawMessage(`{"queries":[{"query":"blocked"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("CallTool search_batch protocol error: %v", err)
+	}
+	if !bRes.IsError {
+		t.Fatal("expected IsError=true when all search_batch items fail")
+	}
+	if bRes.StructuredContent == nil {
+		t.Fatal("expected StructuredContent on failed search_batch")
+	}
 }
 
 func TestValidationAndErrorHandling(t *testing.T) {

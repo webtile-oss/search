@@ -2,23 +2,23 @@ package cli
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/config"
+	"github.com/webtile-oss/search/internal/egress"
 	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/netutil"
 	"github.com/webtile-oss/search/internal/setup"
 	"github.com/webtile-oss/search/internal/version"
 )
@@ -28,6 +28,7 @@ type doctorHost struct {
 	lookPath      func(string) (string, error)
 	setupEnv      func() setup.Env
 	loadConfig    func() (config.Config, error)
+	resolver      netutil.Resolver
 }
 
 func defaultDoctorHost() doctorHost {
@@ -42,6 +43,7 @@ func defaultDoctorHost() doctorHost {
 type doctorConfigInfo struct {
 	Valid   bool   `json:"valid"`
 	Error   string `json:"error,omitempty"`
+	Warning string `json:"warning,omitempty"`
 	Egress  string `json:"egress"`
 	TLS     string `json:"tlsProfile"`
 	CacheMB int    `json:"cacheMb"`
@@ -72,12 +74,20 @@ type doctorSiblingsInfo struct {
 	FocusPath   string `json:"focusPath,omitempty"`
 }
 
+type doctorSearXNGInfo struct {
+	Configured bool     `json:"configured"`
+	Host       string   `json:"host,omitempty"`
+	PinnedIPs  []string `json:"pinnedIps,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
 type doctorReport struct {
 	OK          bool                  `json:"ok"`
 	Version     version.Info          `json:"version"`
 	Config      doctorConfigInfo      `json:"config"`
 	Credentials doctorCredentialsInfo `json:"credentials"`
 	Egress      doctorEgressInfo      `json:"egress"`
+	SearXNG     *doctorSearXNGInfo    `json:"searxng,omitempty"`
 	Siblings    doctorSiblingsInfo    `json:"siblings"`
 	Harnesses   []setup.HarnessStatus `json:"harnesses"`
 	Hints       []string              `json:"hints,omitempty"`
@@ -134,11 +144,11 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 	if loadErr != nil {
 		report.OK = false
 		report.Config = doctorConfigInfo{Valid: false, Error: loadErr.Error()}
-	} else if valErr := cfg.Validate(); valErr != nil {
+	} else if baseErr := cfg.ValidateBase(); baseErr != nil {
 		report.OK = false
 		report.Config = doctorConfigInfo{
 			Valid:   false,
-			Error:   valErr.Error(),
+			Error:   baseErr.Error(),
 			Egress:  string(cfg.Egress),
 			TLS:     string(cfg.TLSProfile),
 			CacheMB: cfg.CacheMB,
@@ -149,6 +159,15 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 			Egress:  string(cfg.Egress),
 			TLS:     string(cfg.TLSProfile),
 			CacheMB: cfg.CacheMB,
+		}
+		if listenerErr := cfg.ValidateListener(); listenerErr != nil {
+			if config.IsLoopbackListen(cfg.ListenAddr) && cfg.Credentials.HasPaidBYOK() && cfg.AuthToken == "" {
+				report.Config.Warning = "TCP serve requires --auth-token when paid BYOK keys are configured; Unix socket mode (--listen off) is unaffected"
+			} else {
+				report.OK = false
+				report.Config.Valid = false
+				report.Config.Error = listenerErr.Error()
+			}
 		}
 	}
 
@@ -211,7 +230,9 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 		dupPaths = egressSt.DuplicateKeyPaths
 	}
 	if len(dupPaths) == 0 && cfgBase != "" {
-		dupPaths = scanDuplicateWGKeys(cfgBase)
+		if paths, err := egress.CheckDuplicateWGKeys(cfgBase); err == nil {
+			dupPaths = paths
+		}
 	}
 	sort.Strings(dupPaths)
 	report.Egress = doctorEgressInfo{
@@ -228,6 +249,10 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 	}
 	if !report.Egress.Healthy && cfg.Egress == config.EgressWireGuard {
 		report.OK = false
+	}
+
+	if rawSearXNG := strings.TrimSpace(cfg.Credentials.SearXNGURL); rawSearXNG != "" {
+		report.SearXNG = inspectDoctorSearXNG(ctx, rawSearXNG, host.resolver)
 	}
 
 	// Read-only PATH detection for sibling Webtile tools.
@@ -275,63 +300,42 @@ func filterNonEmptySources(src map[string]string) map[string]string {
 	return out
 }
 
-// scanDuplicateWGKeys compares hashed PrivateKey/PublicKey fingerprints across <cfg>/webtile/*/wg.conf
-// without ever returning or printing key material (M7).
-func scanDuplicateWGKeys(configBaseDir string) []string {
-	pattern := filepath.Join(configBaseDir, brand.BrandSlug, "*", "wg.conf")
-	matches, err := filepath.Glob(pattern)
-	if err != nil || len(matches) < 2 {
-		return nil
+func inspectDoctorSearXNG(ctx context.Context, rawURL string, resolver netutil.Resolver) *doctorSearXNGInfo {
+	info := &doctorSearXNGInfo{Configured: true}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		info.Error = "invalid SearXNG URL"
+		return info
 	}
-	byFingerprint := make(map[string][]string)
-	for _, p := range matches {
-		info, err := os.Lstat(p)
-		if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > 64*1024 {
-			continue
-		}
-		raw, err := os.ReadFile(p) //nolint:gosec // Validated regular wg.conf inside user config dir.
-		if err != nil {
-			continue
-		}
-		for line := range strings.SplitSeq(string(raw), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
-				continue
-			}
-			k, v, ok := strings.Cut(line, "=")
-			if !ok {
-				continue
-			}
-			keyName := strings.ToLower(strings.TrimSpace(k))
-			val := strings.TrimSpace(v)
-			if (keyName == "privatekey" || keyName == "publickey") && val != "" && !strings.HasPrefix(val, "<") {
-				sum := sha256.Sum256([]byte(keyName + ":" + val))
-				fp := hex.EncodeToString(sum[:16])
-				byFingerprint[fp] = append(byFingerprint[fp], p)
-			}
-		}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		info.Error = "SearXNG URL scheme must be http or https"
+		return info
 	}
-	seen := make(map[string]bool)
-	var dup []string
-	for _, paths := range byFingerprint {
-		if len(paths) < 2 {
-			continue
-		}
-		for _, p := range paths {
-			if !seen[p] {
-				seen[p] = true
-				dup = append(dup, p)
-			}
-		}
+	info.Host = strings.ToLower(u.Hostname())
+	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	hp, err := netutil.NewHostPinnedDialer(resolveCtx, u.Hostname(), resolver, nil)
+	if err != nil {
+		info.Error = err.Error()
+		return info
 	}
-	sort.Strings(dup)
-	return dup
+	info.Host = hp.Host()
+	ips := hp.PinnedIPs()
+	info.PinnedIPs = make([]string, len(ips))
+	for i, ip := range ips {
+		info.PinnedIPs[i] = ip.String()
+	}
+	return info
 }
 
 func printDoctorText(w io.Writer, r doctorReport) {
 	_, _ = fmt.Fprintf(w, "OK version: %s (%s, %s, %s)\n", r.Version.Version, r.Version.Commit, r.Version.GoVersion, r.Version.Platform)
 	if r.Config.Valid {
 		_, _ = fmt.Fprintf(w, "OK config: valid (egress=%s, tls-profile=%s, cache-mb=%d)\n", r.Config.Egress, r.Config.TLS, r.Config.CacheMB)
+		if r.Config.Warning != "" {
+			_, _ = fmt.Fprintf(w, "WARN config: %s\n", r.Config.Warning)
+		}
 	} else {
 		_, _ = fmt.Fprintf(w, "FAIL config: %s\n", r.Config.Error)
 	}
@@ -368,6 +372,13 @@ func printDoctorText(w io.Writer, r doctorReport) {
 	_, _ = fmt.Fprintln(w)
 	if r.Egress.DuplicateWarning != "" {
 		_, _ = fmt.Fprintf(w, "WARN wireguard: %s\n", r.Egress.DuplicateWarning)
+	}
+	if r.SearXNG != nil && r.SearXNG.Configured {
+		if r.SearXNG.Error != "" {
+			_, _ = fmt.Fprintf(w, "WARN searxng: host=%s (%s)\n", r.SearXNG.Host, r.SearXNG.Error)
+		} else {
+			_, _ = fmt.Fprintf(w, "OK searxng: host=%s pinned_ips=%s\n", r.SearXNG.Host, strings.Join(r.SearXNG.PinnedIPs, ", "))
+		}
 	}
 
 	_, _ = fmt.Fprintf(w, "OK siblings: webtile-scrape=%t webtile-focus=%t\n", r.Siblings.ScrapeFound, r.Siblings.FocusFound)
