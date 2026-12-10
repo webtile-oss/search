@@ -1,0 +1,476 @@
+// Package router implements zero-LLM deterministic rule-based query routing across
+// Tier A primary-source vertical engines, Tier B web metasearch, and Tier C BYOK engines (M2, Q4).
+package router
+
+import (
+	"regexp"
+	"strings"
+
+	"github.com/webtile-oss/search/internal/engine"
+)
+
+var (
+	doiPattern   = regexp.MustCompile(`(?i)\b10\.\d{4,9}/[^\s,;]+`)
+	arxivPattern = regexp.MustCompile(`(?i)\barxiv:\d{4}\.\d{4,5}(?:v\d+)?\b`)
+)
+
+// Route selects the ordered slice of searchable engines for q and returns RoutingInfo explaining the selection.
+func Route(q engine.Query, all []engine.Engine) (engine.RoutingInfo, []engine.Engine) {
+	excluded := make(map[string]bool, len(q.ExcludeEngines))
+	for _, id := range q.ExcludeEngines {
+		if norm := strings.ToLower(strings.TrimSpace(id)); norm != "" {
+			excluded[norm] = true
+		}
+	}
+
+	byID := make(map[string]engine.Engine, len(all))
+	searchable := make([]engine.Engine, 0, len(all))
+	for _, e := range all {
+		if e == nil || !e.SupportsSearch() {
+			continue
+		}
+		id := strings.ToLower(strings.TrimSpace(e.ID()))
+		byID[id] = e
+		if !excluded[id] {
+			searchable = append(searchable, e)
+		}
+	}
+
+	// 1. Explicit IncludeEngines override (allows invoking opt-in engines like gdelt unless key-missing).
+	if len(q.IncludeEngines) > 0 {
+		var selected []engine.Engine
+		seen := make(map[string]bool, len(q.IncludeEngines))
+		for _, rawID := range q.IncludeEngines {
+			id := strings.ToLower(strings.TrimSpace(rawID))
+			if id == "" || excluded[id] || seen[id] {
+				continue
+			}
+			e, ok := byID[id]
+			if !ok {
+				continue
+			}
+			if e.RequiresKey() && !e.KeyConfigured() {
+				continue
+			}
+			seen[id] = true
+			selected = append(selected, e)
+		}
+		resolved := q.Vertical
+		if resolved == "" || resolved == engine.VerticalAuto {
+			resolved = inferResolvedFromSelection(selected)
+		}
+		return buildRoutingInfo(q.Vertical, resolved, selected, "explicit includeEngines override"), selected
+	}
+
+	// 2. Explicit non-auto vertical.
+	if q.Vertical != "" && q.Vertical != engine.VerticalAuto {
+		selected := routeExplicitVertical(q.Vertical, searchable, byID, excluded)
+		return buildRoutingInfo(q.Vertical, q.Vertical, selected, "explicit vertical "+string(q.Vertical)), selected
+	}
+
+	// 3. Auto vertical: exact identifier short-circuits first.
+	if doiPattern.MatchString(q.Query) || arxivPattern.MatchString(q.Query) {
+		selected := selectVerticalTierA(engine.VerticalPapers, searchable, 3)
+		reason := "exact DOI/arXiv paper identifier"
+		if len(selected) == 0 {
+			selected = selectWebEngines(searchable)
+			reason = "exact DOI/arXiv identifier fallback to web"
+		}
+		return buildRoutingInfo(engine.VerticalAuto, engine.VerticalPapers, selected, reason), selected
+	}
+
+	if eco, _, ok := extractExplicitEcoPrefix(q.Query); ok {
+		selected := selectPackageEngineByEco(eco, byID, excluded)
+		reason := "explicit package ecosystem prefix " + eco + ":"
+		if eco == "pypi" || len(selected) == 0 {
+			// PyPI supports exact lookup only; add web fallback so search queries still succeed.
+			selected = appendUniqueEngines(selected, selectWebEngines(searchable)...)
+			if eco == "pypi" {
+				reason = "explicit pypi: prefix with web search fallback"
+			} else {
+				reason = "package prefix fallback to web"
+			}
+		}
+		return buildRoutingInfo(engine.VerticalAuto, engine.VerticalPackages, selected, reason), selected
+	}
+
+	// 4. General auto routing (Q4: ALWAYS include enabled Tier B + Tier C web engines + at most 1-2 Tier A vertical engines).
+	detected := detectHeuristicVertical(q.Query)
+	selected := selectWebEngines(searchable)
+
+	if detected != engine.VerticalWeb {
+		tierA := selectHeuristicTierA(detected, q.Query, searchable, byID, excluded)
+		selected = appendUniqueEngines(selected, tierA...)
+	}
+
+	reason := "auto web metasearch"
+	if detected != engine.VerticalWeb {
+		reason = "auto web + bounded " + string(detected) + " enrichment"
+	}
+	return buildRoutingInfo(engine.VerticalAuto, detected, selected, reason), selected
+}
+
+func routeExplicitVertical(v engine.Vertical, searchable []engine.Engine, byID map[string]engine.Engine, excluded map[string]bool) []engine.Engine {
+	switch v {
+	case engine.VerticalWeb:
+		return selectWebEngines(searchable)
+	case engine.VerticalDocs:
+		selected := selectWebEngines(searchable)
+		for _, e := range searchable {
+			if e.Enabled() && hasVertical(e, engine.VerticalDocs) {
+				selected = appendUniqueEngines(selected, e)
+			}
+		}
+		if gh, ok := byID["github"]; ok && !excluded["github"] && gh.Enabled() {
+			selected = appendUniqueEngines(selected, gh)
+		}
+		return selected
+	case engine.VerticalNews:
+		var selected []engine.Engine
+		for _, e := range searchable {
+			if e.Enabled() && hasVertical(e, engine.VerticalNews) {
+				selected = appendUniqueEngines(selected, e)
+			}
+		}
+		selected = appendUniqueEngines(selected, selectWebEngines(searchable)...)
+		return selected
+	default:
+		var selected []engine.Engine
+		for _, e := range searchable {
+			if e.Enabled() && hasVertical(e, v) {
+				selected = appendUniqueEngines(selected, e)
+			}
+		}
+		return selected
+	}
+}
+
+func selectWebEngines(searchable []engine.Engine) []engine.Engine {
+	var selected []engine.Engine
+	for _, e := range searchable {
+		if !e.Enabled() {
+			continue
+		}
+		if e.Tier() == engine.TierB || e.Tier() == engine.TierC || hasVertical(e, engine.VerticalWeb) {
+			selected = append(selected, e)
+		}
+	}
+	return selected
+}
+
+func selectVerticalTierA(v engine.Vertical, searchable []engine.Engine, limit int) []engine.Engine {
+	var selected []engine.Engine
+	for _, e := range searchable {
+		if !e.Enabled() || e.Tier() != engine.TierA {
+			continue
+		}
+		if hasVertical(e, v) {
+			selected = append(selected, e)
+			if limit > 0 && len(selected) >= limit {
+				break
+			}
+		}
+	}
+	return selected
+}
+
+func selectHeuristicTierA(v engine.Vertical, query string, searchable []engine.Engine, byID map[string]engine.Engine, excluded map[string]bool) []engine.Engine {
+	const maxTierA = 2
+	switch v {
+	case engine.VerticalCode:
+		return pickOrderedEnabled([]string{"github", "stackexchange"}, searchable, byID, excluded, engine.VerticalCode, maxTierA)
+	case engine.VerticalPackages:
+		lower := strings.ToLower(query)
+		var pref []string
+		switch {
+		case strings.Contains(lower, "npm") || strings.Contains(lower, "node"):
+			pref = []string{"npm", "github"}
+		case strings.Contains(lower, "cargo") || strings.Contains(lower, "crate") || strings.Contains(lower, "rust"):
+			pref = []string{"crates", "github"}
+		case strings.Contains(lower, "go ") || strings.Contains(lower, "golang") || strings.Contains(lower, "go.dev"):
+			pref = []string{"gopkg", "github"}
+		default:
+			pref = []string{"npm", "crates", "gopkg"}
+		}
+		return pickOrderedEnabled(pref, searchable, byID, excluded, engine.VerticalPackages, maxTierA)
+	case engine.VerticalPapers:
+		return pickOrderedEnabled([]string{"openalex", "arxiv", "crossref"}, searchable, byID, excluded, engine.VerticalPapers, maxTierA)
+	case engine.VerticalDiscussions:
+		return pickOrderedEnabled([]string{"hn", "stackexchange"}, searchable, byID, excluded, engine.VerticalDiscussions, maxTierA)
+	case engine.VerticalReference:
+		return pickOrderedEnabled([]string{"wikipedia"}, searchable, byID, excluded, engine.VerticalReference, maxTierA)
+	case engine.VerticalDocs:
+		return pickOrderedEnabled([]string{"github"}, searchable, byID, excluded, engine.VerticalDocs, maxTierA)
+	case engine.VerticalNews:
+		return selectVerticalTierA(engine.VerticalNews, searchable, maxTierA)
+	default:
+		return nil
+	}
+}
+
+func pickOrderedEnabled(preferredIDs []string, searchable []engine.Engine, byID map[string]engine.Engine, excluded map[string]bool, v engine.Vertical, limit int) []engine.Engine {
+	var out []engine.Engine
+	for _, id := range preferredIDs {
+		if excluded[id] {
+			continue
+		}
+		if e, ok := byID[id]; ok && e.Enabled() {
+			out = appendUniqueEngines(out, e)
+			if len(out) >= limit {
+				return out
+			}
+		}
+	}
+	for _, e := range selectVerticalTierA(v, searchable, limit) {
+		out = appendUniqueEngines(out, e)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func selectPackageEngineByEco(eco string, byID map[string]engine.Engine, excluded map[string]bool) []engine.Engine {
+	id := ecosystemEngineID(eco)
+	if id == "" || excluded[id] {
+		return nil
+	}
+	if e, ok := byID[id]; ok && e.Enabled() {
+		return []engine.Engine{e}
+	}
+	return nil
+}
+
+func ecosystemEngineID(eco string) string {
+	switch eco {
+	case "npm":
+		return "npm"
+	case "pypi":
+		return "pypi"
+	case "cargo":
+		return "crates"
+	case "go":
+		return "gopkg"
+	default:
+		return ""
+	}
+}
+
+func extractExplicitEcoPrefix(query string) (eco, pkg string, ok bool) {
+	for _, tok := range strings.Fields(query) {
+		tok = strings.Trim(tok, "\"'`,;!?()")
+		lower := strings.ToLower(tok)
+		for _, prefix := range []string{"npm:", "pypi:", "cargo:", "go:"} {
+			if strings.HasPrefix(lower, prefix) {
+				rest := strings.TrimSpace(tok[len(prefix):])
+				if rest != "" {
+					return strings.TrimSuffix(prefix, ":"), rest, true
+				}
+			}
+		}
+	}
+	return "", "", false
+}
+
+func detectHeuristicVertical(query string) engine.Vertical {
+	lower := " " + strings.ToLower(query) + " "
+
+	if containsAny(lower, []string{
+		" arxiv ", " doi ", " citation ", " citations ", " paper ", " papers ",
+		" study ", " studies ", " journal ", " proceedings ", " et al ", " abstract ",
+	}) {
+		return engine.VerticalPapers
+	}
+
+	if containsAny(lower, []string{
+		" npm install ", " pip install ", " cargo add ", " go get ",
+		" crate ", " crates ", " npm ", " pypi ", " cargo ", " package ",
+	}) {
+		return engine.VerticalPackages
+	}
+
+	if containsAny(lower, []string{
+		" documentation ", " docs ", " api reference ", " reference manual ",
+		" cheat sheet ", " official guide ", " manual ",
+	}) {
+		return engine.VerticalDocs
+	}
+
+	if containsAny(lower, []string{
+		" panic:", " traceback ", " stacktrace ", " stack trace ", " exception ",
+		" segfault ", " nil pointer ", " github.com/", " github ", " repository ",
+		" golang ", " typescript ", " rust ", " python ", " kubernetes ", " docker ",
+		" compiler ", " regex ", " struct ", " func ",
+	}) {
+		return engine.VerticalCode
+	}
+
+	if containsAny(lower, []string{
+		" hn ", " hacker news ", " hackernews ", " stackoverflow ", " stack overflow ",
+		" stackexchange ", " discussion ", " forum ", " opinions ",
+	}) {
+		return engine.VerticalDiscussions
+	}
+
+	if containsAny(lower, []string{
+		" wikipedia ", " wiki ", " definition of ", " what is ", " who is ", " history of ",
+	}) {
+		return engine.VerticalReference
+	}
+
+	if containsAny(lower, []string{
+		" breaking news ", " latest news ", " news ", " announced today ",
+	}) {
+		return engine.VerticalNews
+	}
+
+	return engine.VerticalWeb
+}
+
+func containsAny(haystack string, needles []string) bool {
+	for _, n := range needles {
+		if strings.Contains(haystack, n) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasVertical(e engine.Engine, v engine.Vertical) bool {
+	for _, ev := range e.Verticals() {
+		if ev == v {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniqueEngines(dst []engine.Engine, src ...engine.Engine) []engine.Engine {
+	seen := make(map[string]bool, len(dst))
+	for _, e := range dst {
+		seen[strings.ToLower(e.ID())] = true
+	}
+	for _, e := range src {
+		id := strings.ToLower(e.ID())
+		if !seen[id] {
+			seen[id] = true
+			dst = append(dst, e)
+		}
+	}
+	return dst
+}
+
+func inferResolvedFromSelection(selected []engine.Engine) engine.Vertical {
+	if len(selected) == 0 {
+		return engine.VerticalWeb
+	}
+	var candidate engine.Vertical
+	for _, e := range selected {
+		vs := e.Verticals()
+		if len(vs) == 0 {
+			continue
+		}
+		if candidate == "" {
+			candidate = vs[0]
+		} else if candidate != vs[0] {
+			return engine.VerticalWeb
+		}
+	}
+	if candidate == "" {
+		return engine.VerticalWeb
+	}
+	return candidate
+}
+
+func buildRoutingInfo(req, res engine.Vertical, selected []engine.Engine, reason string) engine.RoutingInfo {
+	if req == "" {
+		req = engine.VerticalAuto
+	}
+	ids := make([]string, 0, len(selected))
+	for _, e := range selected {
+		ids = append(ids, e.ID())
+	}
+	return engine.RoutingInfo{
+		RequestedVertical: req,
+		ResolvedVertical:  res,
+		SelectedEngines:   ids,
+		Reason:            reason,
+	}
+}
+
+var docsStopWords = map[string]bool{
+	"docs": true, "doc": true, "documentation": true, "api": true,
+	"reference": true, "guide": true, "manual": true, "tutorial": true,
+	"spec": true, "specification": true, "official": true, "latest": true,
+	"how": true, "to": true, "use": true, "with": true, "in": true,
+	"for": true, "the": true, "and": true, "or": true, "of": true,
+	"a": true, "an": true, "on": true, "cheat": true, "sheet": true,
+	"library": true, "package": true, "module": true, "crate": true,
+	"sdk": true, "framework": true, "getting": true, "started": true,
+}
+
+var docsEcoKeywords = map[string]string{
+	"npm":        "npm",
+	"node":       "npm",
+	"nodejs":     "npm",
+	"javascript": "npm",
+	"typescript": "npm",
+	"pypi":       "pypi",
+	"pip":        "pypi",
+	"python":     "pypi",
+	"cargo":      "cargo",
+	"crate":      "cargo",
+	"crates":     "cargo",
+	"rust":       "cargo",
+	"go":         "go",
+	"golang":     "go",
+}
+
+// ExtractDocsPackageHint extracts an ecosystem and candidate package/library token from a docs query
+// so pipeline can resolve the authoritative documentation domain via package registries (M2).
+func ExtractDocsPackageHint(query string) (ecosystem, pkg string, ok bool) {
+	if eco, p, found := extractExplicitEcoPrefix(query); found {
+		return eco, p, true
+	}
+
+	var detectedEco string
+	var candidates []string
+	for _, raw := range strings.Fields(query) {
+		tok := strings.Trim(raw, "\"'`,;!?()[]{}")
+		if tok == "" {
+			continue
+		}
+		lower := strings.ToLower(tok)
+		if eco, isEco := docsEcoKeywords[lower]; isEco {
+			if detectedEco == "" {
+				detectedEco = eco
+			}
+			continue
+		}
+		if docsStopWords[lower] {
+			continue
+		}
+		if len(tok) >= 2 && isValidPkgToken(tok) {
+			candidates = append(candidates, tok)
+		}
+	}
+
+	if len(candidates) == 0 {
+		return "", "", false
+	}
+	return detectedEco, candidates[0], true
+}
+
+func isValidPkgToken(tok string) bool {
+	for _, r := range tok {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '-' || r == '_' || r == '.' || r == '/' || r == '@':
+		default:
+			return false
+		}
+	}
+	return true
+}

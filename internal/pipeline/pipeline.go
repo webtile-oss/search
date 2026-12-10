@@ -1,0 +1,1069 @@
+// Package pipeline implements the unified engine.Service orchestrator coordinating
+// routing, scheduling, parallel engine dispatch, RRF fusion, 3-state verdicts, caching,
+// direct entity lookups, and Scrape-aligned search_batch file spilling.
+package pipeline
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"os/exec"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/webtile-oss/search/internal/brand"
+	"github.com/webtile-oss/search/internal/config"
+	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/fusion"
+	"github.com/webtile-oss/search/internal/router"
+	"github.com/webtile-oss/search/internal/serr"
+	"github.com/webtile-oss/search/internal/version"
+)
+
+var (
+	_ engine.Service = (*Pipeline)(nil)
+
+	paperDOIRegex   = regexp.MustCompile(`(?i)^10\.\d{4,9}/\S+$`)
+	paperArxivRegex = regexp.MustCompile(`(?i)^arxiv:\d{4}\.\d{4,5}(?:v\d+)?$`)
+)
+
+// Option configures optional dependencies on Pipeline.
+type Option func(*Pipeline)
+
+// WithLookPath overrides exec.LookPath for sibling tool detection in Engines().
+func WithLookPath(fn func(string) (string, error)) Option {
+	return func(p *Pipeline) {
+		if fn != nil {
+			p.lookPath = fn
+		}
+	}
+}
+
+// WithClock overrides the clock used for spill timestamps and latency calculations.
+func WithClock(fn func() time.Time) Option {
+	return func(p *Pipeline) {
+		if fn != nil {
+			p.now = fn
+		}
+	}
+}
+
+// Pipeline orchestrates search, batch search, lookup, engine inspection, and readiness checks.
+type Pipeline struct {
+	cfg         config.Config
+	engines     []engine.Engine
+	enginesByID map[string]engine.Engine
+	lookupByID  map[string]engine.LookupEngine
+	norm        engine.URLNormalizer
+	cache       engine.ResultCache
+	sched       engine.Scheduler
+	metrics     engine.MetricsRecorder
+	reranker    engine.Reranker
+	lookPath    func(string) (string, error)
+	now         func() time.Time
+}
+
+// New constructs a Pipeline and registers engine rate policies with sched.
+func New(
+	cfg config.Config,
+	engines []engine.Engine,
+	norm engine.URLNormalizer,
+	cache engine.ResultCache,
+	sched engine.Scheduler,
+	metrics engine.MetricsRecorder,
+	reranker engine.Reranker,
+	opts ...Option,
+) *Pipeline {
+	p := &Pipeline{
+		cfg:         cfg,
+		engines:     append([]engine.Engine(nil), engines...),
+		enginesByID: make(map[string]engine.Engine, len(engines)),
+		lookupByID:  make(map[string]engine.LookupEngine),
+		norm:        norm,
+		cache:       cache,
+		sched:       sched,
+		metrics:     metrics,
+		reranker:    reranker,
+		lookPath:    exec.LookPath,
+		now:         time.Now,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+	for _, e := range p.engines {
+		if e == nil {
+			continue
+		}
+		id := strings.ToLower(strings.TrimSpace(e.ID()))
+		p.enginesByID[id] = e
+		if le, ok := e.(engine.LookupEngine); ok {
+			p.lookupByID[id] = le
+		}
+		if p.sched != nil {
+			p.sched.RegisterPolicy(e.ID(), e.RatePolicy())
+		}
+	}
+	return p
+}
+
+// Search executes a single routed, fused, and conditionally cached search query.
+func (p *Pipeline) Search(ctx context.Context, q engine.Query) (engine.SearchResult, error) {
+	start := p.now()
+	if err := q.ApplyDefaults(); err != nil {
+		return engine.SearchResult{}, err
+	}
+	if err := validateSearchFilters(q, p.enginesByID); err != nil {
+		return engine.SearchResult{}, err
+	}
+
+	cacheKey := searchCacheKey(q)
+	if !q.NoCache && p.cache != nil {
+		if val, age, ok := p.cache.Get(cacheKey); ok {
+			if cached, ok := val.(engine.SearchResult); ok {
+				cached.CacheHit = true
+				cached.AgeMs = age.Milliseconds()
+				if p.metrics != nil {
+					p.metrics.RecordSearch(q.Vertical, cached.Status, p.now().Sub(start), true)
+				}
+				return cached, nil
+			}
+		}
+	}
+
+	execSearch := func(runCtx context.Context) (any, error) {
+		return p.executeSearch(runCtx, q, cacheKey)
+	}
+
+	var (
+		raw any
+		err error
+	)
+	if p.sched != nil {
+		raw, err = p.sched.DoSingleflight(ctx, cacheKey, execSearch)
+	} else {
+		raw, err = execSearch(ctx)
+	}
+	if err != nil {
+		return engine.SearchResult{}, err
+	}
+	res, ok := raw.(engine.SearchResult)
+	if !ok {
+		return engine.SearchResult{}, serr.New(serr.CodeInternal, "unexpected singleflight result type")
+	}
+	return res, nil
+}
+
+func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey string) (engine.SearchResult, error) {
+	start := p.now()
+	tctx, cancel := context.WithTimeout(ctx, time.Duration(q.TimeoutMs)*time.Millisecond)
+	defer cancel()
+
+	var extraHitSets []fusion.EngineHitSet
+	if q.Vertical == engine.VerticalDocs && len(q.IncludeDomains) == 0 {
+		if docDomain, llmsHits := p.resolveDocsDomain(tctx, q.Query); docDomain != "" {
+			q.IncludeDomains = []string{docDomain}
+			if len(llmsHits) > 0 {
+				extraHitSets = append(extraHitSets, fusion.EngineHitSet{
+					EngineID: "llms_txt",
+					Tier:     engine.TierA,
+					Hits:     llmsHits,
+				})
+			}
+		}
+	}
+
+	routing, selected := router.Route(q, p.engines)
+	telemetry, hitSets := p.dispatchEngines(tctx, q, selected)
+	if len(extraHitSets) > 0 {
+		hitSets = append(extraHitSets, hitSets...)
+	}
+
+	fused, err := fusion.Fuse(tctx, q, hitSets, p.norm, p.reranker)
+	if err != nil {
+		return engine.SearchResult{}, err
+	}
+
+	verdict, singleEngineEmpty := computeVerdict(telemetry, len(fused.Results))
+	dur := p.now().Sub(start)
+
+	res := engine.SearchResult{
+		Status:            verdict,
+		Query:             q.Query,
+		Routing:           routing,
+		Results:           fused.Results,
+		Engines:           telemetry,
+		TotalCandidates:   fused.TotalCandidates,
+		Truncated:         fused.Truncated,
+		SingleEngineEmpty: singleEngineEmpty,
+		CacheHit:          false,
+		DurationMs:        dur.Milliseconds(),
+	}
+
+	if p.cache != nil && !q.NoCache {
+		if ttl := p.cacheTTLForResult(verdict, telemetry); ttl > 0 {
+			p.cache.Set(cacheKey, res, ttl, int64(serializedLen(res)))
+		}
+	}
+	if p.metrics != nil {
+		p.metrics.RecordSearch(q.Vertical, res.Status, dur, false)
+	}
+	return res, nil
+}
+
+func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected []engine.Engine) ([]engine.Telemetry, []fusion.EngineHitSet) {
+	if len(selected) == 0 {
+		return nil, nil
+	}
+
+	selectedIDs := make(map[string]bool, len(selected))
+	for _, e := range selected {
+		selectedIDs[strings.ToLower(e.ID())] = true
+	}
+	excludedIDs := make(map[string]bool, len(q.ExcludeEngines))
+	for _, id := range q.ExcludeEngines {
+		excludedIDs[strings.ToLower(strings.TrimSpace(id))] = true
+	}
+
+	// Check cooldown-skipped engines and try substituting healthy engines of the same tier.
+	active := make([]engine.Engine, 0, len(selected))
+	var skippedTelemetry []engine.Telemetry
+
+	for _, e := range selected {
+		if p.sched != nil {
+			if ok, retryAfter := p.sched.Allow(e.ID()); !ok {
+				skippedTelemetry = append(skippedTelemetry, engine.Telemetry{
+					Engine:      e.ID(),
+					Tier:        e.Tier(),
+					Status:      engine.StatusCooldownSkipped,
+					RetryAfterS: int(math.Ceil(retryAfter.Seconds())),
+					Reason:      "circuit or rate-limit cooldown",
+				})
+				if sub := p.findHealthySubstitute(e.Tier(), selectedIDs, excludedIDs); sub != nil {
+					selectedIDs[strings.ToLower(sub.ID())] = true
+					active = append(active, sub)
+				}
+				continue
+			}
+		}
+		active = append(active, e)
+	}
+
+	type outcome struct {
+		tel engine.Telemetry
+		hs  *fusion.EngineHitSet
+	}
+	outcomes := make([]outcome, len(active))
+	var wg sync.WaitGroup
+	for i, eng := range active {
+		wg.Add(1)
+		go func(idx int, e engine.Engine) {
+			defer wg.Done()
+			outcomes[idx] = p.runSingleEngine(ctx, q, e)
+		}(i, eng)
+	}
+	wg.Wait()
+
+	telemetry := make([]engine.Telemetry, 0, len(skippedTelemetry)+len(outcomes))
+	telemetry = append(telemetry, skippedTelemetry...)
+	hitSets := make([]fusion.EngineHitSet, 0, len(outcomes))
+	for _, out := range outcomes {
+		telemetry = append(telemetry, out.tel)
+		if out.hs != nil && len(out.hs.Hits) > 0 {
+			hitSets = append(hitSets, *out.hs)
+		}
+	}
+	return telemetry, hitSets
+}
+
+func (p *Pipeline) findHealthySubstitute(tier engine.Tier, selectedIDs, excludedIDs map[string]bool) engine.Engine {
+	for _, cand := range p.engines {
+		if cand == nil || !cand.SupportsSearch() || !cand.Enabled() || cand.Tier() != tier {
+			continue
+		}
+		id := strings.ToLower(cand.ID())
+		if selectedIDs[id] || excludedIDs[id] {
+			continue
+		}
+		if p.sched != nil {
+			if ok, _ := p.sched.Allow(cand.ID()); !ok {
+				continue
+			}
+		}
+		return cand
+	}
+	return nil
+}
+
+func (p *Pipeline) runSingleEngine(ctx context.Context, q engine.Query, e engine.Engine) struct {
+	tel engine.Telemetry
+	hs  *fusion.EngineHitSet
+} {
+	var out struct {
+		tel engine.Telemetry
+		hs  *fusion.EngineHitSet
+	}
+	start := p.now()
+
+	var release func()
+	if p.sched != nil {
+		var err error
+		release, err = p.sched.Acquire(ctx, e.ID(), e.Tier())
+		if err != nil {
+			dur := p.now().Sub(start)
+			st := classifyAcquireError(err)
+			p.sched.RecordOutcome(e.ID(), st, 0)
+			if p.metrics != nil {
+				p.metrics.RecordEngine(e.ID(), e.Tier(), st, dur)
+			}
+			out.tel = engine.Telemetry{
+				Engine:     e.ID(),
+				Tier:       e.Tier(),
+				Status:     st,
+				DurationMs: dur.Milliseconds(),
+				Reason:     err.Error(),
+			}
+			return out
+		}
+	}
+
+	resp := e.Search(ctx, q)
+	if release != nil {
+		release()
+	}
+
+	dur := resp.Duration
+	if dur <= 0 {
+		dur = p.now().Sub(start)
+	}
+	if p.sched != nil {
+		p.sched.RecordOutcome(e.ID(), resp.Status, resp.RetryAfter)
+	}
+	if p.metrics != nil {
+		p.metrics.RecordEngine(e.ID(), e.Tier(), resp.Status, dur)
+	}
+
+	out.tel = engine.Telemetry{
+		Engine:      e.ID(),
+		Tier:        e.Tier(),
+		Status:      resp.Status,
+		ResultCount: len(resp.Hits),
+		DurationMs:  dur.Milliseconds(),
+		Reason:      resp.Reason,
+		RetryAfterS: int(math.Ceil(resp.RetryAfter.Seconds())),
+	}
+	if len(resp.Hits) > 0 {
+		out.hs = &fusion.EngineHitSet{
+			EngineID: e.ID(),
+			Tier:     e.Tier(),
+			Hits:     resp.Hits,
+		}
+	}
+	return out
+}
+
+func (p *Pipeline) resolveDocsDomain(ctx context.Context, query string) (string, []engine.RawHit) {
+	eco, pkg, ok := router.ExtractDocsPackageHint(query)
+	if !ok {
+		return "", nil
+	}
+
+	var candidates []string
+	if eco != "" {
+		candidates = []string{ecosystemToEngineID(eco)}
+	} else {
+		candidates = []string{"npm", "pypi", "crates", "gopkg"}
+	}
+
+	subCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	var docDomain string
+	for _, eid := range candidates {
+		le, exists := p.lookupByID[eid]
+		if !exists || !le.Enabled() {
+			continue
+		}
+		targetEco := engineIDToEcosystem(eid)
+		res, err := le.Lookup(subCtx, engine.LookupRequest{
+			Kind:      engine.LookupKindPackage,
+			Target:    pkg,
+			Ecosystem: targetEco,
+			TimeoutMs: 2000,
+			MaxChars:  4000,
+		})
+		if err != nil || res.Status != engine.LookupStatusOK {
+			continue
+		}
+		if d := pickDocDomain(res); d != "" {
+			docDomain = d
+			break
+		}
+	}
+	if docDomain == "" {
+		return "", nil
+	}
+
+	var llmsHits []engine.RawHit
+	if llmsEng, exists := p.lookupByID["llms_txt"]; exists && llmsEng.Enabled() {
+		llmsRes, err := llmsEng.Lookup(subCtx, engine.LookupRequest{
+			Kind:      engine.LookupKindLLMsTxt,
+			Target:    docDomain,
+			TimeoutMs: 2000,
+			MaxChars:  4000,
+		})
+		if err == nil && llmsRes.Status == engine.LookupStatusOK && llmsRes.CanonicalURL != "" {
+			title := llmsRes.Title
+			if title == "" {
+				title = docDomain + " llms.txt"
+			}
+			llmsHits = append(llmsHits, engine.RawHit{
+				URL:         llmsRes.CanonicalURL,
+				Title:       title,
+				Snippet:     llmsRes.Summary,
+				Vertical:    engine.VerticalDocs,
+				License:     llmsRes.License,
+				Attribution: llmsRes.Attribution,
+				Structured:  llmsRes.Metadata,
+			})
+		}
+	}
+	return docDomain, llmsHits
+}
+
+func pickDocDomain(res engine.LookupResult) string {
+	var docCandidates []string
+	var homeCandidates []string
+	for _, link := range res.Links {
+		host := hostFromURL(link.URL)
+		if host == "" {
+			continue
+		}
+		label := strings.ToLower(link.Label)
+		switch {
+		case strings.Contains(label, "doc"):
+			docCandidates = append(docCandidates, host)
+		case strings.Contains(label, "home") || strings.Contains(label, "site"):
+			homeCandidates = append(homeCandidates, host)
+		}
+	}
+	for _, list := range [][]string{docCandidates, homeCandidates} {
+		for _, h := range list {
+			if !isRegistryHost(h) && !strings.EqualFold(h, "github.com") {
+				return h
+			}
+		}
+		for _, h := range list {
+			if !isRegistryHost(h) {
+				return h
+			}
+		}
+	}
+	if h := hostFromURL(res.CanonicalURL); h != "" && !isRegistryHost(h) {
+		return h
+	}
+	return ""
+}
+
+func hostFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+func isRegistryHost(host string) bool {
+	switch host {
+	case "www.npmjs.com", "npmjs.com", "pypi.org", "crates.io", "pkg.go.dev":
+		return true
+	default:
+		return false
+	}
+}
+
+func computeVerdict(telemetry []engine.Telemetry, resultCount int) (verdict engine.Verdict, singleEngineEmpty bool) {
+	var succeeded, withResults, failed int
+	for _, t := range telemetry {
+		switch t.Status {
+		case engine.StatusOK:
+			succeeded++
+			withResults++
+		case engine.StatusEmpty:
+			succeeded++
+		case engine.StatusCooldownSkipped, engine.StatusDisabled:
+			// Cooldown-skipped engines do not downgrade VerdictOK to VerdictPartial (M3).
+		default:
+			failed++
+		}
+	}
+
+	if succeeded >= 1 && failed == 0 {
+		singleEmpty := succeeded == 1 && withResults == 0 && resultCount == 0
+		return engine.VerdictOK, singleEmpty
+	}
+	if withResults >= 1 && failed >= 1 {
+		return engine.VerdictPartial, false
+	}
+	return engine.VerdictUnavailable, false
+}
+
+func (p *Pipeline) cacheTTLForResult(verdict engine.Verdict, telemetry []engine.Telemetry) time.Duration {
+	if verdict == engine.VerdictUnavailable {
+		return 0
+	}
+	tierAOnly := true
+	anySucceeded := false
+	for _, t := range telemetry {
+		if t.Status == engine.StatusOK || t.Status == engine.StatusEmpty {
+			anySucceeded = true
+			if t.Tier != engine.TierA {
+				tierAOnly = false
+			}
+		}
+	}
+	baseTTL := p.cfg.CacheTTLWeb
+	if baseTTL <= 0 {
+		baseTTL = 5 * time.Minute
+	}
+	if anySucceeded && tierAOnly && p.cfg.CacheTTLVertical > 0 {
+		baseTTL = p.cfg.CacheTTLVertical
+	}
+	if verdict == engine.VerdictPartial && baseTTL > 60*time.Second {
+		return 60 * time.Second
+	}
+	return baseTTL
+}
+
+// SearchBatch executes up to 10 queries concurrently (max 4 in flight) with Scrape-aligned spillToFiles.
+func (p *Pipeline) SearchBatch(ctx context.Context, req engine.BatchRequest) (engine.BatchResult, error) {
+	start := p.now()
+	if err := req.ApplyDefaults(false); err != nil {
+		return engine.BatchResult{}, err
+	}
+
+	bctx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMs)*time.Millisecond)
+	defer cancel()
+
+	items := make([]engine.BatchItemResult, len(req.Queries))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+
+	for i, item := range req.Queries {
+		wg.Add(1)
+		go func(idx int, bq engine.BatchQueryItem) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			q := mergeBatchQuery(req, bq)
+			sr, err := p.Search(bctx, q)
+			if err != nil {
+				code := string(serr.CodeInternal)
+				if c, ok := serr.CodeOf(err); ok {
+					code = string(c)
+				}
+				items[idx] = engine.BatchItemResult{
+					Index:     idx,
+					Query:     bq.Query,
+					Status:    engine.VerdictUnavailable,
+					Error:     err.Error(),
+					ErrorCode: code,
+				}
+				return
+			}
+			items[idx] = engine.BatchItemResult{
+				Index:        idx,
+				Query:        bq.Query,
+				Status:       sr.Status,
+				Results:      sr.Results,
+				Engines:      sr.Engines,
+				TotalResults: len(sr.Results),
+				CacheHit:     sr.CacheHit,
+			}
+		}(i, item)
+	}
+	wg.Wait()
+
+	var succeeded, partial, failed int
+	for _, it := range items {
+		switch it.Status {
+		case engine.VerdictOK:
+			succeeded++
+		case engine.VerdictPartial:
+			partial++
+		default:
+			failed++
+		}
+	}
+
+	res := engine.BatchResult{
+		Items:      items,
+		Succeeded:  succeeded,
+		Partial:    partial,
+		Failed:     failed,
+		DurationMs: p.now().Sub(start).Milliseconds(),
+	}
+
+	if serializedLen(&res) > req.MaxTotalChars {
+		if req.SpillToFiles != nil && *req.SpillToFiles {
+			if err := spillBatchToFiles(&res, p.cfg.SpillDir, p.cfg.SpillRetention, p.cfg.SpillMaxBytes, p.now()); err != nil {
+				return engine.BatchResult{}, err
+			}
+		}
+		trimBatchToBudget(&res, req.MaxTotalChars)
+	}
+
+	return res, nil
+}
+
+func mergeBatchQuery(req engine.BatchRequest, item engine.BatchQueryItem) engine.Query {
+	v := item.Vertical
+	if v == "" {
+		v = req.Vertical
+	}
+	mr := item.MaxResults
+	if mr == 0 {
+		mr = req.MaxResults
+	}
+	tr := item.TimeRange
+	if tr == "" {
+		tr = req.TimeRange
+	}
+	incDom := item.IncludeDomains
+	if len(incDom) == 0 {
+		incDom = req.IncludeDomains
+	}
+	excDom := item.ExcludeDomains
+	if len(excDom) == 0 {
+		excDom = req.ExcludeDomains
+	}
+	incEng := item.IncludeEngines
+	if len(incEng) == 0 {
+		incEng = req.IncludeEngines
+	}
+	excEng := item.ExcludeEngines
+	if len(excEng) == 0 {
+		excEng = req.ExcludeEngines
+	}
+	timeoutMs := req.TimeoutMs
+	if timeoutMs > 30000 {
+		timeoutMs = 30000
+	}
+	return engine.Query{
+		Query:          item.Query,
+		Vertical:       v,
+		MaxResults:     mr,
+		TimeRange:      tr,
+		IncludeDomains: incDom,
+		ExcludeDomains: excDom,
+		IncludeEngines: incEng,
+		ExcludeEngines: excEng,
+		TimeoutMs:      timeoutMs,
+		NoCache:        req.NoCache,
+	}
+}
+
+// Lookup executes a direct primary-source entity lookup with conditional OK-only caching.
+func (p *Pipeline) Lookup(ctx context.Context, req engine.LookupRequest) (engine.LookupResult, error) {
+	start := p.now()
+	if err := req.ApplyDefaults(); err != nil {
+		return engine.LookupResult{}, err
+	}
+
+	cacheKey := lookupCacheKey(req)
+	if !req.NoCache && p.cache != nil {
+		if val, age, ok := p.cache.Get(cacheKey); ok {
+			if cached, ok := val.(engine.LookupResult); ok {
+				cached.CacheHit = true
+				cached.AgeMs = age.Milliseconds()
+				if p.metrics != nil {
+					p.metrics.RecordLookup(req.Kind, cached.Status, p.now().Sub(start), true)
+				}
+				return cached, nil
+			}
+		}
+	}
+
+	tctx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMs)*time.Millisecond)
+	defer cancel()
+
+	candidates := p.lookupCandidates(req)
+	var finalRes engine.LookupResult
+	var lastErr error
+	foundEngine := false
+
+	for _, id := range candidates {
+		le, ok := p.lookupByID[id]
+		if !ok || !le.Enabled() {
+			continue
+		}
+		foundEngine = true
+		if p.sched != nil {
+			if allowed, _ := p.sched.Allow(le.ID()); !allowed {
+				continue
+			}
+			release, err := p.sched.Acquire(tctx, le.ID(), le.Tier())
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			res, err := le.Lookup(tctx, req)
+			release()
+			if err != nil {
+				lastErr = err
+				p.sched.RecordOutcome(le.ID(), classifyAcquireError(err), 0)
+				continue
+			}
+			p.sched.RecordOutcome(le.ID(), lookupToEngineStatus(res.Status), 0)
+			finalRes = res
+		} else {
+			res, err := le.Lookup(tctx, req)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			finalRes = res
+		}
+
+		if finalRes.Status == engine.LookupStatusOK || len(candidates) == 1 {
+			break
+		}
+	}
+
+	dur := p.now().Sub(start)
+	if !foundEngine {
+		src := ""
+		if len(candidates) > 0 {
+			src = candidates[0]
+		}
+		finalRes = engine.LookupResult{
+			Status:       engine.LookupStatusUnavailable,
+			Kind:         req.Kind,
+			Target:       req.Target,
+			SourceEngine: src,
+			Hint:         "no enabled lookup engine available for " + string(req.Kind),
+			DurationMs:   dur.Milliseconds(),
+		}
+	} else if finalRes.Status == "" {
+		src := ""
+		if len(candidates) > 0 {
+			src = candidates[0]
+		}
+		hint := "lookup engine unavailable"
+		if lastErr != nil {
+			hint = lastErr.Error()
+		}
+		finalRes = engine.LookupResult{
+			Status:       engine.LookupStatusUnavailable,
+			Kind:         req.Kind,
+			Target:       req.Target,
+			SourceEngine: src,
+			Hint:         hint,
+			DurationMs:   dur.Milliseconds(),
+		}
+	}
+
+	if finalRes.Summary != "" && req.MaxChars > 0 {
+		finalRes.Summary = trimRunes(finalRes.Summary, req.MaxChars)
+	}
+	if finalRes.DurationMs == 0 {
+		finalRes.DurationMs = dur.Milliseconds()
+	}
+
+	if p.cache != nil && !req.NoCache && finalRes.Status == engine.LookupStatusOK {
+		ttl := p.cfg.CacheTTLVertical
+		if ttl <= 0 {
+			ttl = 15 * time.Minute
+		}
+		p.cache.Set(cacheKey, finalRes, ttl, int64(serializedLen(finalRes)))
+	}
+	if p.metrics != nil {
+		p.metrics.RecordLookup(req.Kind, finalRes.Status, dur, false)
+	}
+	return finalRes, nil
+}
+
+func (p *Pipeline) lookupCandidates(req engine.LookupRequest) []string {
+	switch req.Kind {
+	case engine.LookupKindPackage:
+		return []string{ecosystemToEngineID(req.Ecosystem)}
+	case engine.LookupKindRepo:
+		return []string{"github"}
+	case engine.LookupKindPaper:
+		t := strings.TrimSpace(req.Target)
+		switch {
+		case paperArxivRegex.MatchString(t):
+			return []string{"arxiv"}
+		case paperDOIRegex.MatchString(t):
+			return []string{"crossref", "openalex"}
+		default:
+			return []string{"openalex", "crossref", "arxiv"}
+		}
+	case engine.LookupKindWiki:
+		return []string{"wikipedia"}
+	case engine.LookupKindLLMsTxt:
+		return []string{"llms_txt"}
+	default:
+		return nil
+	}
+}
+
+// Engines returns deterministic engine status, live circuit states, and read-only sibling detection.
+func (p *Pipeline) Engines(_ context.Context, vertical engine.Vertical) (engine.EnginesResult, error) {
+	if vertical != "" && !engine.ValidVertical(vertical) {
+		return engine.EnginesResult{}, serr.New(serr.CodeInvalidRequest, "invalid vertical: "+string(vertical))
+	}
+
+	list := make([]engine.Info, 0, len(p.engines))
+	for _, e := range p.engines {
+		if e == nil {
+			continue
+		}
+		if vertical != "" && vertical != engine.VerticalAuto && !engineHasVertical(e, vertical) {
+			continue
+		}
+		_, supportsLookup := e.(engine.LookupEngine)
+		circuitState := "closed"
+		var cooldownMs int64
+		if p.sched != nil {
+			ci := p.sched.Circuit(e.ID())
+			if ci.State != "" {
+				circuitState = ci.State
+			}
+			if ci.CooldownRemaining > 0 {
+				cooldownMs = ci.CooldownRemaining.Milliseconds()
+			}
+		}
+		list = append(list, engine.Info{
+			ID:                  e.ID(),
+			Tier:                e.Tier(),
+			Verticals:           append([]engine.Vertical(nil), e.Verticals()...),
+			SupportsSearch:      e.SupportsSearch(),
+			SupportsLookup:      supportsLookup,
+			Enabled:             e.Enabled(),
+			RequiresKey:         e.RequiresKey(),
+			KeyConfigured:       e.KeyConfigured(),
+			KeySource:           e.KeySource(),
+			CircuitState:        circuitState,
+			CooldownRemainingMs: cooldownMs,
+			DefaultLicense:      e.DefaultLicense(),
+			RateLimit:           e.RateLimitDesc(),
+		})
+	}
+
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Tier != list[j].Tier {
+			return list[i].Tier < list[j].Tier
+		}
+		return list[i].ID < list[j].ID
+	})
+
+	_, scrapeErr := p.lookPath(brand.ProductScrape.Binary)
+	_, focusErr := p.lookPath(brand.ProductFocus.Binary)
+
+	return engine.EnginesResult{
+		Engines: list,
+		Siblings: engine.SiblingStatus{
+			ScrapeDetected: scrapeErr == nil,
+			FocusDetected:  focusErr == nil,
+		},
+		EgressMode:   string(p.cfg.Egress),
+		CacheEnabled: p.cache != nil && p.cfg.CacheMB > 0,
+		Version:      version.Version,
+	}, nil
+}
+
+// Readiness computes live tier health counts and security fingerprint metadata (M5).
+func (p *Pipeline) Readiness(_ context.Context) engine.ReadinessInfo {
+	var tierA, tierB, tierC int
+	for _, e := range p.engines {
+		if e == nil || !e.Enabled() {
+			continue
+		}
+		if p.sched != nil {
+			ci := p.sched.Circuit(e.ID())
+			if strings.EqualFold(ci.State, "open") {
+				continue
+			}
+		}
+		switch e.Tier() {
+		case engine.TierA:
+			tierA++
+		case engine.TierB:
+			tierB++
+		case engine.TierC:
+			tierC++
+		}
+	}
+	return engine.ReadinessInfo{
+		Ready:                  tierA+tierB+tierC > 0,
+		Version:                version.Version,
+		EgressMode:             string(p.cfg.Egress),
+		AllowPrivate:           p.cfg.AllowPrivate,
+		CredentialsFingerprint: p.cfg.SecurityFingerprint(),
+		HealthyTierA:           tierA,
+		HealthyTierB:           tierB,
+		HealthyTierC:           tierC,
+	}
+}
+
+func validateSearchFilters(q engine.Query, byID map[string]engine.Engine) error {
+	for _, dom := range append(append([]string(nil), q.IncludeDomains...), q.ExcludeDomains...) {
+		d := strings.TrimSpace(dom)
+		if d == "" || strings.Contains(d, "://") || strings.ContainsAny(d, " \t\n/") {
+			return serr.New(serr.CodeInvalidFilter, fmt.Sprintf("invalid domain filter %q", dom))
+		}
+	}
+	incSet := make(map[string]bool, len(q.IncludeEngines))
+	for _, raw := range q.IncludeEngines {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if id == "" {
+			return serr.New(serr.CodeInvalidFilter, "empty engine ID in includeEngines")
+		}
+		if len(byID) > 0 {
+			if _, ok := byID[id]; !ok {
+				return serr.New(serr.CodeInvalidFilter, "unknown engine ID: "+raw)
+			}
+		}
+		incSet[id] = true
+	}
+	for _, raw := range q.ExcludeEngines {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if id == "" {
+			return serr.New(serr.CodeInvalidFilter, "empty engine ID in excludeEngines")
+		}
+		if len(byID) > 0 {
+			if _, ok := byID[id]; !ok {
+				return serr.New(serr.CodeInvalidFilter, "unknown engine ID: "+raw)
+			}
+		}
+		if incSet[id] {
+			return serr.New(serr.CodeInvalidFilter, "contradictory includeEngines and excludeEngines for "+raw)
+		}
+	}
+	return nil
+}
+
+func searchCacheKey(q engine.Query) string {
+	payload, _ := json.Marshal(struct {
+		Q       string            `json:"q"`
+		V       engine.Vertical   `json:"v"`
+		MR      int               `json:"mr"`
+		TR      engine.TimeRange  `json:"tr"`
+		IncD    []string          `json:"id,omitempty"`
+		ExcD    []string          `json:"ed,omitempty"`
+		IncE    []string          `json:"ie,omitempty"`
+		ExcE    []string          `json:"ee,omitempty"`
+		Lang    string            `json:"l,omitempty"`
+		Reg     string            `json:"r,omitempty"`
+		Safe    engine.SafeSearch `json:"s"`
+		MaxSnip int               `json:"ms"`
+		MaxResp int               `json:"mx"`
+	}{
+		Q:       strings.ToLower(strings.TrimSpace(q.Query)),
+		V:       q.Vertical,
+		MR:      q.MaxResults,
+		TR:      q.TimeRange,
+		IncD:    normalizeSorted(q.IncludeDomains),
+		ExcD:    normalizeSorted(q.ExcludeDomains),
+		IncE:    normalizeSorted(q.IncludeEngines),
+		ExcE:    normalizeSorted(q.ExcludeEngines),
+		Lang:    strings.ToLower(strings.TrimSpace(q.Language)),
+		Reg:     strings.ToLower(strings.TrimSpace(q.Region)),
+		Safe:    q.SafeSearch,
+		MaxSnip: q.MaxSnippetChars,
+		MaxResp: q.MaxResponseChars,
+	})
+	sum := sha256.Sum256(payload)
+	return "search:" + hex.EncodeToString(sum[:])
+}
+
+func lookupCacheKey(req engine.LookupRequest) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d", req.Kind, req.Ecosystem, strings.TrimSpace(req.Target), req.MaxChars)))
+	return "lookup:" + hex.EncodeToString(sum[:])
+}
+
+func normalizeSorted(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if n := strings.ToLower(strings.TrimSpace(s)); n != "" {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func ecosystemToEngineID(eco string) string {
+	switch strings.ToLower(eco) {
+	case "npm":
+		return "npm"
+	case "pypi":
+		return "pypi"
+	case "cargo":
+		return "crates"
+	case "go":
+		return "gopkg"
+	default:
+		return eco
+	}
+}
+
+func engineIDToEcosystem(id string) string {
+	switch id {
+	case "crates":
+		return "cargo"
+	case "gopkg":
+		return "go"
+	default:
+		return id
+	}
+}
+
+func engineHasVertical(e engine.Engine, v engine.Vertical) bool {
+	for _, ev := range e.Verticals() {
+		if ev == v {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyAcquireError(err error) engine.Status {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return engine.StatusTimeout
+	}
+	if code, ok := serr.CodeOf(err); ok {
+		switch code {
+		case serr.CodeUpstreamTimeout:
+			return engine.StatusTimeout
+		case serr.CodeQueueTimeout, serr.CodeRateLimited:
+			return engine.StatusRateLimited
+		}
+	}
+	return engine.StatusError
+}
+
+func lookupToEngineStatus(st engine.LookupStatus) engine.Status {
+	switch st {
+	case engine.LookupStatusOK:
+		return engine.StatusOK
+	case engine.LookupStatusNotFound:
+		return engine.StatusEmpty
+	default:
+		return engine.StatusError
+	}
+}

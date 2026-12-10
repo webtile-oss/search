@@ -1,0 +1,124 @@
+package web
+
+import (
+	"context"
+	"net/http"
+	"testing"
+
+	"github.com/webtile-oss/search/internal/config"
+	"github.com/webtile-oss/search/internal/engine"
+)
+
+func TestRegisterAllExcludesRemovedEngines(t *testing.T) {
+	cfg := config.Default()
+	engines := RegisterAll(&fakeDoer{}, cfg)
+	if len(engines) != 3 {
+		t.Fatalf("len(engines) = %d, want 3", len(engines))
+	}
+	ids := make(map[string]bool)
+	for _, e := range engines {
+		ids[e.ID()] = true
+	}
+	for _, required := range []string{"ddg", "marginalia", "mwmbl"} {
+		if !ids[required] {
+			t.Fatalf("missing required engine %q", required)
+		}
+	}
+	for _, banned := range []string{"stract", "mojeek", "startpage", "brave_html", "bing_html", "yahoo_html"} {
+		if ids[banned] {
+			t.Fatalf("banned engine %q was registered", banned)
+		}
+	}
+}
+
+func TestMarginalia(t *testing.T) {
+	t.Run("disabled by default (D3)", func(t *testing.T) {
+		cfg := config.Default()
+		m := NewMarginalia(&fakeDoer{}, cfg)
+		if m.Enabled() {
+			t.Fatalf("expected marginalia disabled by default")
+		}
+		resp := m.Search(context.Background(), engine.Query{Query: "go"})
+		if resp.Status != engine.StatusDisabled {
+			t.Fatalf("status = %q, want disabled", resp.Status)
+		}
+	})
+
+	t.Run("public opt-in sends API-Key public and attaches CC-BY-NC-SA-4.0", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.MarginaliaPublic = true
+		var gotReq engine.HTTPRequest
+		m := NewMarginalia(&fakeDoer{fn: func(_ context.Context, req engine.HTTPRequest) (engine.HTTPResponse, error) {
+			gotReq = req
+			return engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body:       []byte(`{"results":[{"url":"https://example.org/a","title":"A","description":"Desc A"}]}`),
+			}, nil
+		}}, cfg)
+		if !m.Enabled() {
+			t.Fatalf("expected marginalia enabled with MarginaliaPublic=true")
+		}
+		resp := m.Search(context.Background(), engine.Query{Query: "indie web", MaxResults: 5})
+		if resp.Status != engine.StatusOK || len(resp.Hits) != 1 {
+			t.Fatalf("unexpected response: %+v", resp)
+		}
+		if gotReq.Headers.Get("API-Key") != "public" {
+			t.Fatalf("API-Key = %q, want public", gotReq.Headers.Get("API-Key"))
+		}
+		if gotReq.AllowedHosts[0] != "api2.marginalia-search.com" {
+			t.Fatalf("AllowedHosts = %v", gotReq.AllowedHosts)
+		}
+		if resp.Hits[0].License != "CC-BY-NC-SA-4.0" || resp.Hits[0].Attribution != "Marginalia Search (CC-BY-NC-SA-4.0)" {
+			t.Fatalf("missing CC-BY-NC-SA-4.0 license/attribution: %+v", resp.Hits[0])
+		}
+	})
+
+	t.Run("API key overrides public", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Credentials.MarginaliaAPIKey = "secret-key"
+		cfg.Credentials.Sources = map[string]string{"marginalia": "env"}
+		var gotKey string
+		m := NewMarginalia(&fakeDoer{fn: func(_ context.Context, req engine.HTTPRequest) (engine.HTTPResponse, error) {
+			gotKey = req.Headers.Get("API-Key")
+			return engine.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"results":[]}`)}, nil
+		}}, cfg)
+		if m.KeySource() != "env" {
+			t.Fatalf("KeySource = %q, want env", m.KeySource())
+		}
+		resp := m.Search(context.Background(), engine.Query{Query: "test"})
+		if resp.Status != engine.StatusEmpty {
+			t.Fatalf("status = %q, want empty", resp.Status)
+		}
+		if gotKey != "secret-key" {
+			t.Fatalf("API-Key = %q, want secret-key", gotKey)
+		}
+	})
+}
+
+func TestMwmbl(t *testing.T) {
+	cfg := config.Default()
+	var gotReq engine.HTTPRequest
+	m := NewMwmbl(&fakeDoer{fn: func(_ context.Context, req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		gotReq = req
+		return engine.HTTPResponse{
+			StatusCode: http.StatusOK,
+			Body:       []byte(`[{"url":"https://mwmbl.org/doc","title":[{"value":"Mwmbl Doc"}],"extract":[{"value":"Open search index."}]}]`),
+		}, nil
+	}}, cfg)
+	if !m.Enabled() {
+		t.Fatalf("expected mwmbl enabled by default")
+	}
+	if p := m.RatePolicy(); p.MaxConcurrency != 1 || p.RequestsPerSecond != 1.0 || p.Burst != 2 {
+		t.Fatalf("unexpected rate policy: %+v", p)
+	}
+	resp := m.Search(context.Background(), engine.Query{Query: "search", MaxResults: 5})
+	if resp.Status != engine.StatusOK || len(resp.Hits) != 1 {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+	if gotReq.AllowedHosts[0] != "api.mwmbl.org" {
+		t.Fatalf("AllowedHosts = %v", gotReq.AllowedHosts)
+	}
+	if resp.Hits[0].Title != "Mwmbl Doc" || resp.Hits[0].Snippet != "Open search index." {
+		t.Fatalf("unexpected hit: %+v", resp.Hits[0])
+	}
+}
