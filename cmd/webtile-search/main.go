@@ -1,15 +1,22 @@
-// Command webtile-search runs the Webtile Search CLI, HTTP server, and native MCP server.
+// Command webtile-search runs the Webtile Search CLI, shared local HTTP/Unix daemon,
+// and native MCP server.
 package main
 
 import (
-	"fmt"
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/webtile-oss/search/internal/brand"
-	"github.com/webtile-oss/search/internal/version"
+	"github.com/webtile-oss/search/cmd/webtile-search/cli"
+	"github.com/webtile-oss/search/internal/app"
 )
 
 func main() {
-	fmt.Printf("%s %s\n", brand.BinaryName, version.Version)
-	os.Exit(0)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	rt := app.NewRuntime()
+	code := cli.Run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, rt)
+	os.Exit(code)
 }
