@@ -121,13 +121,7 @@ func (m *Marginalia) Search(ctx context.Context, q engine.Query) engine.Response
 		}
 	}
 
-	count := q.MaxResults
-	if count <= 0 {
-		count = 10
-	}
-	if count > 50 {
-		count = 50
-	}
+	count := minInt(webParseCap(q), 50)
 
 	u, _ := url.Parse(marginaliaEndpoint)
 	params := u.Query()
@@ -171,7 +165,7 @@ func (m *Marginalia) Search(ctx context.Context, q engine.Query) engine.Response
 			RetryAfter: parseRetryAfter(resp.Headers),
 			Duration:   dur,
 		}
-	case resp.StatusCode < 200 || resp.StatusCode >= 400:
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return engine.Response{
 			Status:   engine.StatusError,
 			Reason:   fmt.Sprintf("unexpected HTTP %d", resp.StatusCode),

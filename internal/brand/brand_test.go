@@ -57,10 +57,10 @@ func TestHelpers(t *testing.T) {
 	if got := DirPath("/tmp-base", "cache.json"); got != filepath.Join("/tmp-base", "webtile", "search", "cache.json") {
 		t.Fatalf("DirPath = %q", got)
 	}
-	if got := PoliteUserAgent("v0.1.0", ""); got != "webtile-search/v0.1.0 (+mailto:hello@webtile.sh; https://webtile.sh)" {
+	if got := PoliteUserAgent("v0.1.0", ""); got != "webtile-search/v0.1.0 (+mailto:hello@webtile.sh; https://webtile.sh/search/)" {
 		t.Fatalf("PoliteUserAgent default = %q", got)
 	}
-	if got := PoliteUserAgent("v0.1.0", "ops@example.org"); got != "webtile-search/v0.1.0 (+mailto:ops@example.org; https://webtile.sh)" {
+	if got := PoliteUserAgent("v0.1.0", "ops@example.org"); got != "webtile-search/v0.1.0 (+mailto:ops@example.org; https://webtile.sh/search/)" {
 		t.Fatalf("PoliteUserAgent custom = %q", got)
 	}
 }

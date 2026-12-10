@@ -3,11 +3,14 @@ package vertical_test
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/engines/vertical"
+	"github.com/webtile-oss/search/internal/httpclient"
 )
 
 func TestLLMsTxtLookupAndStrictScope(t *testing.T) {
@@ -133,6 +136,87 @@ func TestParseLLMsTxtSanitization(t *testing.T) {
 	}
 	if links[0].URL != "https://example.com/guide" || links[1].URL != "http://example.org/spec" {
 		t.Errorf("unexpected links: %+v", links)
+	}
+}
+
+func TestLLMsTxtHardening503GlobBudgetAndPublicOnly(t *testing.T) {
+	t.Parallel()
+
+	// 1. robots.txt HTTP 503 fails closed (RFC 9309 §2.3.1.4).
+	doer503 := newMockDoer(map[string]stubResponse{
+		"https://err503.example.com/robots.txt": {
+			resp: engine.HTTPResponse{StatusCode: http.StatusServiceUnavailable},
+		},
+	})
+	lt503 := vertical.NewLLMsTxt(doer503, baseTestConfig())
+	res503, err := lt503.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindLLMsTxt, Target: "err503.example.com"})
+	if err != nil || res503.Status != engine.LookupStatusUnavailable {
+		t.Fatalf("expected unavailable on 503 robots.txt, got %+v err=%v", res503, err)
+	}
+	if len(doer503.Requests()) != 1 {
+		t.Fatalf("expected /llms.txt not to be fetched after 503 robots.txt, got %d requests", len(doer503.Requests()))
+	}
+
+	// 2. Wildcard + end-anchor Disallow: /*t$ matches /llms.txt.
+	doerGlob := newMockDoer(map[string]stubResponse{
+		"https://glob.example.com/robots.txt": {
+			resp: engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body:       []byte("User-agent: *\nDisallow: /*t$\n"),
+			},
+		},
+	})
+	ltGlob := vertical.NewLLMsTxt(doerGlob, baseTestConfig())
+	resGlob, err := ltGlob.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindLLMsTxt, Target: "glob.example.com"})
+	if err != nil || resGlob.Status != engine.LookupStatusUnavailable {
+		t.Fatalf("expected Disallow: /*t$ to block /llms.txt, got %+v err=%v", resGlob, err)
+	}
+
+	// 3. Redirect to /llms-full.txt is refused.
+	doerFull := newMockDoer(map[string]stubResponse{
+		"https://full.example.com/robots.txt": {
+			resp: engine.HTTPResponse{StatusCode: http.StatusNotFound},
+		},
+		"https://full.example.com/llms.txt": {
+			resp: engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				FinalURL:   "https://full.example.com/llms-full.txt",
+				Body:       []byte("# Should not be parsed"),
+			},
+		},
+	})
+	ltFull := vertical.NewLLMsTxt(doerFull, baseTestConfig())
+	resFull, err := ltFull.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindLLMsTxt, Target: "full.example.com"})
+	if err != nil || resFull.Status != engine.LookupStatusUnavailable {
+		t.Fatalf("expected redirect to llms-full.txt refused, got %+v err=%v", resFull, err)
+	}
+
+	// 4. ParseLLMsTxt maxChars=100 bounds a 5000-char first link.
+	hugeLabel := strings.Repeat("a", 5000)
+	_, _, links := vertical.ParseLLMsTxt("example.com", "- ["+hugeLabel+"](https://example.com/x)", 100)
+	if len(links) != 1 {
+		t.Fatalf("expected 1 bounded link, got %d", len(links))
+	}
+	if total := len(links[0].Label) + len(links[0].URL); total > 100 {
+		t.Fatalf("first link exceeded maxChars=100: len=%d", total)
+	}
+
+	// 5. LLMsTxt ignores AllowPrivate=true and still blocks loopback via public-only PinnedDialer.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("# Private"))
+	}))
+	defer srv.Close()
+	cfg := config.Default()
+	cfg.AllowPrivate = true
+	hc, err := httpclient.New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.Close()
+	ltPrivate := vertical.NewLLMsTxt(hc, cfg)
+	resPriv, err := ltPrivate.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindLLMsTxt, Target: "127.0.0.1"})
+	if err != nil || resPriv.Status != engine.LookupStatusUnavailable || !strings.Contains(resPriv.Hint, "SSRF_BLOCKED") {
+		t.Fatalf("expected SSRF_BLOCKED even with AllowPrivate=true, got %+v err=%v", resPriv, err)
 	}
 }
 

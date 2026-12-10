@@ -11,6 +11,7 @@ import (
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/httpclient"
 	"github.com/webtile-oss/search/internal/serr"
 )
 
@@ -91,20 +92,22 @@ func (l *LLMsTxt) Lookup(ctx context.Context, req engine.LookupRequest) (engine.
 
 	ctx, cancel := withRequestTimeout(ctx, req.TimeoutMs)
 	defer cancel()
+	ctx = httpclient.WithForcePublicOnly(ctx)
 
 	allowed := []string{domain}
 
-	// Step 1: Check https://<domain>/robots.txt first.
+	// Step 1: Check https://<domain>/robots.txt first (fail closed on transport error or 5xx per RFC 9309 §2.3.1.4).
 	robotsURL := "https://" + domain + "/robots.txt"
 	robotsResp, rStatus, rReason, _ := doGet(ctx, l.base.doer, robotsURL, allowed, l.base.defaultHeaders("text/plain"), robotsMaxBodyBytes, false)
 	if rStatus != engine.StatusOK {
-		if rStatus == engine.StatusBlocked || rStatus == engine.StatusTimeout {
-			return lookupUnavailable(engine.LookupKindLLMsTxt, domain, l.ID(), rReason, start), nil
-		}
-	} else if robotsResp.StatusCode >= 200 && robotsResp.StatusCode < 300 {
-		if !robotsAllowsLLMsTxt(string(robotsResp.Body)) {
-			return lookupUnavailable(engine.LookupKindLLMsTxt, domain, l.ID(), "Disallowed by robots.txt", start), nil
-		}
+		return lookupUnavailable(engine.LookupKindLLMsTxt, domain, l.ID(), rReason, start), nil
+	}
+	if robotsResp.StatusCode >= 500 && robotsResp.StatusCode <= 599 {
+		return lookupUnavailable(engine.LookupKindLLMsTxt, domain, l.ID(), fmt.Sprintf("robots.txt returned HTTP %d (fail-closed per RFC 9309)", robotsResp.StatusCode), start), nil
+	}
+	hasRobotsPolicy := robotsResp.StatusCode >= 200 && robotsResp.StatusCode < 300
+	if hasRobotsPolicy && !robotsAllowsPath(string(robotsResp.Body), "/llms.txt") {
+		return lookupUnavailable(engine.LookupKindLLMsTxt, domain, l.ID(), "Disallowed by robots.txt", start), nil
 	}
 
 	// Step 2: Fetch ONLY https://<domain>/llms.txt (2 MiB cap).
@@ -112,6 +115,16 @@ func (l *LLMsTxt) Lookup(ctx context.Context, req engine.LookupRequest) (engine.
 	resp, status, reason, _ := doGet(ctx, l.base.doer, llmsURL, allowed, l.base.defaultHeaders("text/plain, text/markdown"), llmsTxtMaxBodyBytes, false)
 	if status != engine.StatusOK {
 		return lookupUnavailable(engine.LookupKindLLMsTxt, domain, l.ID(), reason, start), nil
+	}
+	if resp.FinalURL != "" {
+		if fu, parseErr := url.Parse(resp.FinalURL); parseErr == nil {
+			if strings.Contains(strings.ToLower(fu.Path), "llms-full") {
+				return lookupUnavailable(engine.LookupKindLLMsTxt, domain, l.ID(), "refusing redirect to llms-full.txt", start), nil
+			}
+			if fu.Path != "" && fu.Path != "/llms.txt" && hasRobotsPolicy && !robotsAllowsPath(string(robotsResp.Body), fu.Path) {
+				return lookupUnavailable(engine.LookupKindLLMsTxt, domain, l.ID(), "Redirect target disallowed by robots.txt", start), nil
+			}
+		}
 	}
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		return lookupNotFound(engine.LookupKindLLMsTxt, domain, l.ID(), llmsNotFoundHint(domain), start), nil
@@ -226,8 +239,16 @@ func ParseLLMsTxt(domain, content string, maxChars int) (title, summary string, 
 				continue
 			}
 			cost := len(lnk.Label) + len(lnk.URL)
-			if budget > 0 && usedChars+cost > budget && len(links) > 0 {
-				continue
+			if budget > 0 && usedChars+cost > budget {
+				if len(links) == 0 {
+					if len(lnk.URL) > budget {
+						continue
+					}
+					lnk.Label = truncateBytesUTF8(lnk.Label, budget-len(lnk.URL))
+					cost = len(lnk.Label) + len(lnk.URL)
+				} else {
+					continue
+				}
 			}
 			seenLinks[lnk.URL] = struct{}{}
 			links = append(links, lnk)
@@ -377,12 +398,41 @@ func resolveSanitizedLLMsURL(rawTarget string, base *url.URL) string {
 	return resolved.String()
 }
 
+func truncateBytesUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		for i := range s {
+			if i > maxBytes {
+				return s[:i]
+			}
+		}
+		return ""
+	}
+	limit := maxBytes - 3
+	cut := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	if cut == 0 {
+		return ""
+	}
+	return strings.TrimSpace(s[:cut]) + "..."
+}
+
 type robotsRule struct {
 	allow bool
 	path  string
 }
 
-func robotsAllowsLLMsTxt(robotsBody string) bool {
+func robotsAllowsPath(robotsBody, targetPath string) bool {
 	var wildRules []robotsRule
 	var specificRules []robotsRule
 	sawSpecificGroup := false
@@ -460,7 +510,6 @@ func robotsAllowsLLMsTxt(robotsBody string) bool {
 		return true
 	}
 
-	const targetPath = "/llms.txt"
 	bestLen := -1
 	bestAllow := true
 	for _, r := range rules {
@@ -479,35 +528,33 @@ func robotsPathMatch(pattern, target string) bool {
 	if pattern == "" {
 		return false
 	}
-	anchorEnd := false
 	if strings.HasSuffix(pattern, "$") {
-		anchorEnd = true
-		pattern = pattern[:len(pattern)-1]
+		return wildcardMatchExact(pattern[:len(pattern)-1], target)
 	}
-	if !strings.Contains(pattern, "*") {
-		if anchorEnd {
-			return target == pattern
-		}
-		return strings.HasPrefix(target, pattern)
-	}
-	parts := strings.Split(pattern, "*")
-	if !strings.HasPrefix(target, parts[0]) {
-		return false
-	}
-	pos := len(parts[0])
-	for i := 1; i < len(parts); i++ {
-		seg := parts[i]
-		if seg == "" {
-			continue
-		}
-		idx := strings.Index(target[pos:], seg)
-		if idx < 0 {
+	return wildcardMatchExact(pattern+"*", target)
+}
+
+func wildcardMatchExact(pat, str string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(str) {
+		if pi < len(pat) && pat[pi] == str[si] {
+			pi++
+			si++
+		} else if pi < len(pat) && pat[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
 			return false
 		}
-		pos += idx + len(seg)
 	}
-	if anchorEnd && parts[len(parts)-1] != "" {
-		return strings.HasSuffix(target, parts[len(parts)-1]) && pos == len(target)
+	for pi < len(pat) && pat[pi] == '*' {
+		pi++
 	}
-	return true
+	return pi == len(pat)
 }

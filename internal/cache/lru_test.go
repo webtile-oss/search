@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/webtile-oss/search/internal/engine"
 )
 
 func TestLRUDisabled(t *testing.T) {
@@ -83,5 +85,67 @@ func TestLRUConcurrentRace(t *testing.T) {
 	st := c.Stats()
 	if st.UsedBytes > st.MaxBytes {
 		t.Fatalf("UsedBytes %d exceeded MaxBytes %d", st.UsedBytes, st.MaxBytes)
+	}
+}
+
+func TestLRUDeepClonePreventsAliasing(t *testing.T) {
+	c := New(64 * 1024)
+	orig := engine.SearchResult{
+		Status: engine.VerdictOK,
+		Query:  "zod",
+		Routing: engine.RoutingInfo{
+			SelectedEngines: []string{"npm", "ddg"},
+		},
+		Results: []engine.ResultItem{
+			{
+				Rank:    1,
+				URL:     "https://zod.dev/",
+				Title:   "Zod",
+				Snippet: "original snippet",
+				Sources: []engine.SourceAttribution{{Engine: "npm", Tier: engine.TierA, Rank: 1}},
+				Structured: map[string]any{
+					"nested": map[string]any{"stars": 100},
+					"tags":   []string{"ts", "schema"},
+				},
+			},
+		},
+		Engines: []engine.Telemetry{{Engine: "npm", Status: engine.StatusOK, ResultCount: 1}},
+	}
+
+	c.Set("k1", orig, time.Minute, 512)
+	// Mutate caller's original after Set.
+	orig.Results[0].Snippet = "mutated after set"
+	orig.Results[0].Structured["nested"].(map[string]any)["stars"] = 999
+	orig.Results[0].Structured["tags"].([]string)[0] = "evil"
+	orig.Routing.SelectedEngines[0] = "evil"
+
+	val1, _, ok := c.Get("k1")
+	if !ok {
+		t.Fatal("expected cache hit")
+	}
+	got1 := val1.(engine.SearchResult)
+	if got1.Results[0].Snippet != "original snippet" {
+		t.Fatalf("cache entry mutated via caller Set: %q", got1.Results[0].Snippet)
+	}
+	if got1.Results[0].Structured["nested"].(map[string]any)["stars"] != 100 {
+		t.Fatalf("nested map mutated via caller Set")
+	}
+	if got1.Results[0].Structured["tags"].([]string)[0] != "ts" {
+		t.Fatalf("nested slice mutated via caller Set")
+	}
+	if got1.Routing.SelectedEngines[0] != "npm" {
+		t.Fatalf("Routing.SelectedEngines mutated via caller Set")
+	}
+
+	// Mutate result returned from Get; second Get must still see clean data.
+	got1.Results[0].Structured = nil
+	got1.Results[0].Sources[0].Engine = "mutated"
+	val2, _, ok := c.Get("k1")
+	if !ok {
+		t.Fatal("expected second cache hit")
+	}
+	got2 := val2.(engine.SearchResult)
+	if got2.Results[0].Structured == nil || got2.Results[0].Sources[0].Engine != "npm" {
+		t.Fatalf("cache entry mutated via Get aliasing: %+v", got2.Results[0])
 	}
 }

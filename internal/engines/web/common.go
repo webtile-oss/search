@@ -5,6 +5,7 @@ package web
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,18 +16,69 @@ import (
 )
 
 func classifyDoerError(err error) (engine.Status, string) {
+	msg := serr.SanitizeErrorMessage(err.Error())
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return engine.StatusTimeout, err.Error()
+		return engine.StatusTimeout, msg
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return engine.StatusTimeout, msg
 	}
 	if code, ok := serr.CodeOf(err); ok {
 		switch code {
 		case serr.CodeUpstreamTimeout:
-			return engine.StatusTimeout, err.Error()
+			return engine.StatusTimeout, msg
 		case serr.CodeRateLimited, serr.CodeQueueTimeout:
-			return engine.StatusRateLimited, err.Error()
+			return engine.StatusRateLimited, msg
+		case serr.CodeForbiddenHost, serr.CodeSSRFBlocked:
+			return engine.StatusBlocked, msg
 		}
 	}
-	return engine.StatusError, err.Error()
+	return engine.StatusError, msg
+}
+
+func buildScopedWebQuery(query string, includeDomains []string) string {
+	q := strings.TrimSpace(query)
+	if q == "" || len(includeDomains) == 0 || strings.Contains(strings.ToLower(q), "site:") {
+		return q
+	}
+	var domains []string
+	seen := make(map[string]bool, 5)
+	for _, raw := range includeDomains {
+		d := strings.ToLower(strings.TrimSpace(raw))
+		d = strings.TrimPrefix(d, "*.")
+		d = strings.TrimPrefix(d, ".")
+		if h, _, ok := strings.Cut(d, ":"); ok {
+			d = h
+		}
+		d = strings.TrimRight(d, ".")
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		domains = append(domains, d)
+		if len(domains) >= 5 {
+			break
+		}
+	}
+	if len(domains) == 0 {
+		return q
+	}
+	if len(domains) == 1 {
+		return q + " site:" + domains[0]
+	}
+	return q + " (site:" + strings.Join(domains, " OR site:") + ")"
+}
+
+func webParseCap(q engine.Query) int {
+	limit := q.MaxResults
+	if limit <= 0 {
+		limit = 10
+	}
+	if len(q.IncludeDomains) > 0 || len(q.ExcludeDomains) > 0 {
+		limit = max(limit*2, 15)
+	}
+	return limit
 }
 
 func parseRetryAfter(h http.Header) time.Duration {

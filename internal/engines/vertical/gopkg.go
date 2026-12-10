@@ -74,7 +74,7 @@ func (g *GoPkg) Search(ctx context.Context, q engine.Query) engine.Response {
 	ctx, cancel := withRequestTimeout(ctx, q.TimeoutMs)
 	defer cancel()
 
-	queryStr := strings.TrimSpace(q.Query)
+	queryStr := stripEcosystemPrefix(q.Query, "go")
 	if queryStr == "" {
 		return engine.Response{Status: engine.StatusError, Reason: "empty query"}
 	}

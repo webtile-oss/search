@@ -472,6 +472,7 @@ func NewWireGuardController(ctx context.Context, cfg *WGConfig, logger *slog.Log
 	}
 
 	uapi, err := wireGuardUAPI(ctx, cfg)
+	cfg.PrivateKey.zero()
 	if err != nil {
 		return nil, err
 	}
@@ -765,13 +766,29 @@ func hashWGConfigPrivateKey(path string) ([32]byte, bool) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxWireGuardConfigBytes {
 		return zero, false
 	}
-	f, err := os.Open(path) //nolint:gosec // Path validated above as regular file <= 1 MiB.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // Path validated above and re-checked via f.Stat().
 	if err != nil {
 		return zero, false
 	}
 	defer func() { _ = f.Close() }()
 
-	sc := bufio.NewScanner(io.LimitReader(f, maxWireGuardConfigBytes))
+	statInfo, err := f.Stat()
+	if err != nil || !statInfo.Mode().IsRegular() || statInfo.Size() > maxWireGuardConfigBytes {
+		return zero, false
+	}
+	if runtime.GOOS != "windows" && statInfo.Mode().Perm()&0o077 != 0 {
+		return zero, false
+	}
+	if err := checkWGFileOwner(statInfo); err != nil {
+		return zero, false
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxWireGuardConfigBytes+1))
+	if err != nil || len(data) > maxWireGuardConfigBytes {
+		return zero, false
+	}
+
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	inInterface := false
 	lineNo := 0
 	for sc.Scan() {

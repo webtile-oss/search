@@ -26,9 +26,15 @@ func NewSearXNG(doer engine.HTTPDoer, cfg config.Config) *SearXNG {
 	raw := strings.TrimSpace(cfg.Credentials.SearXNGURL)
 	var base, host string
 	if raw != "" {
-		if u, err := url.Parse(raw); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
-			base = strings.TrimRight(u.String(), "/")
-			host = u.Hostname()
+		if u, err := url.Parse(raw); err == nil {
+			scheme := strings.ToLower(u.Scheme)
+			if (scheme == "http" || scheme == "https") && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && !u.ForceQuery {
+				u.Scheme = scheme
+				u.Fragment = ""
+				u.RawFragment = ""
+				base = strings.TrimRight(u.String(), "/")
+				host = strings.ToLower(u.Hostname())
+			}
 		}
 	}
 	src := "none"
@@ -103,7 +109,7 @@ func (s *SearXNG) Search(ctx context.Context, q engine.Query) engine.Response {
 
 	u, _ := url.Parse(s.baseURL + "/search")
 	params := u.Query()
-	params.Set("q", q.Query)
+	params.Set("q", buildScopedWebQuery(q.Query, q.IncludeDomains))
 	params.Set("format", "json")
 	params.Set("categories", searxngCategory(q.Vertical))
 	if tr := searxngTimeRange(q.TimeRange); tr != "" {
@@ -137,7 +143,7 @@ func (s *SearXNG) Search(ctx context.Context, q engine.Query) engine.Response {
 		return engine.Response{Status: engine.StatusParseDrift, Reason: fmt.Sprintf("invalid JSON from SearXNG: %v", err), Duration: dur}
 	}
 
-	limit := defaultLimit(q.MaxResults, 10, 50)
+	limit := byokParseCap(q, 10, 50)
 	hits := make([]engine.RawHit, 0, len(decoded.Results))
 	for _, r := range decoded.Results {
 		if strings.TrimSpace(r.URL) == "" {

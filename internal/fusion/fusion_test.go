@@ -194,3 +194,115 @@ func TestFuseDeterministicTieBreakAndBudgets(t *testing.T) {
 		t.Fatalf("serialized results (%d bytes) exceed MaxResponseChars 500", len(b))
 	}
 }
+
+func TestFuseAutoTierACapBackfillWebExemptionAndMultibyteBudget(t *testing.T) {
+	// 1. Trailing-dot normalization on IncludeDomains / ExcludeDomains.
+	resDot, err := Fuse(context.Background(), engine.Query{
+		Query:          "test",
+		ExcludeDomains: []string{"evil.com."},
+		MaxResults:     10,
+	}, []EngineHitSet{{
+		EngineID: "ddg",
+		Tier:     engine.TierB,
+		Hits: []engine.RawHit{
+			{URL: "https://evil.com/bad", Title: "Evil"},
+			{URL: "https://good.com/ok", Title: "Good"},
+		},
+	}}, fakeNorm{}, nil)
+	if err != nil || len(resDot.Results) != 1 || resDot.Results[0].Domain != "good.com" {
+		t.Fatalf("trailing-dot exclude domain failed: %+v err=%v", resDot, err)
+	}
+
+	// 2. vertical=auto caps Tier A-only hits to max(1, min(2, maxResults/2)) when web hits exist,
+	// and backfills if web hits are fewer than needed.
+	tierAHits := make([]engine.RawHit, 5)
+	for i := range tierAHits {
+		tierAHits[i] = engine.RawHit{URL: "https://github.com/org/repo" + string(rune('a'+i)), Title: "Repo"}
+	}
+	webHits := make([]engine.RawHit, 4)
+	for i := range webHits {
+		webHits[i] = engine.RawHit{URL: "https://web.example/" + string(rune('a'+i)), Title: "Web"}
+	}
+	resCap, err := Fuse(context.Background(), engine.Query{
+		Query:      "test",
+		Vertical:   engine.VerticalAuto,
+		MaxResults: 4,
+	}, []EngineHitSet{
+		{EngineID: "github", Tier: engine.TierA, Hits: tierAHits},
+		{EngineID: "ddg", Tier: engine.TierB, Hits: webHits},
+	}, fakeNorm{}, nil)
+	if err != nil || len(resCap.Results) != 4 {
+		t.Fatalf("auto TierA cap failed: len=%d err=%v", len(resCap.Results), err)
+	}
+	tierACnt := 0
+	for _, r := range resCap.Results {
+		if r.Sources[0].Tier == engine.TierA {
+			tierACnt++
+		}
+	}
+	if tierACnt != 2 {
+		t.Fatalf("expected 2 Tier A hits (cap = min(2, 4/2)), got %d", tierACnt)
+	}
+
+	// Backfill when web hits are fewer than needed (only 1 web hit for MaxResults=4 -> 3 Tier A + 1 Web).
+	resBackfill, err := Fuse(context.Background(), engine.Query{
+		Query:      "test",
+		Vertical:   engine.VerticalAuto,
+		MaxResults: 4,
+	}, []EngineHitSet{
+		{EngineID: "github", Tier: engine.TierA, Hits: tierAHits},
+		{EngineID: "ddg", Tier: engine.TierB, Hits: webHits[:1]},
+	}, fakeNorm{}, nil)
+	if err != nil || len(resBackfill.Results) != 4 {
+		t.Fatalf("backfill failed: len=%d err=%v", len(resBackfill.Results), err)
+	}
+
+	// 3. FuseWithOptions WebIncludeDomains filters web-lane engines only, keeping github + llms_txt.
+	resWebScoped, err := FuseWithOptions(context.Background(), engine.Query{
+		Query:      "zod",
+		Vertical:   engine.VerticalDocs,
+		MaxResults: 10,
+	}, []EngineHitSet{
+		{EngineID: "github", Tier: engine.TierA, Hits: []engine.RawHit{{URL: "https://github.com/colinhacks/zod", Title: "colinhacks/zod"}}},
+		{EngineID: "ddg", Tier: engine.TierB, Hits: []engine.RawHit{
+			{URL: "https://zod.dev/basics", Title: "Zod Docs"},
+			{URL: "https://random.blog/zod", Title: "Blog"},
+		}},
+	}, fakeNorm{}, nil, Options{WebIncludeDomains: []string{"zod.dev"}})
+	if err != nil || len(resWebScoped.Results) != 2 {
+		t.Fatalf("expected github + zod.dev docs (blog filtered), got %+v err=%v", resWebScoped, err)
+	}
+
+	// 4. Tier B and Tier C default RRF weights are equal (1.0), so consensus/tie-break works symmetrically.
+	resWeights, err := Fuse(context.Background(), engine.Query{Query: "unrelated", MaxResults: 10}, []EngineHitSet{
+		{EngineID: "ddg", Tier: engine.TierB, Hits: []engine.RawHit{{URL: "https://a.example/item", Title: "A"}}},
+		{EngineID: "kagi", Tier: engine.TierC, Hits: []engine.RawHit{{URL: "https://b.example/item", Title: "B"}}},
+	}, fakeNorm{}, nil)
+	if err != nil || len(resWeights.Results) != 2 {
+		t.Fatalf("weights test failed: %+v err=%v", resWeights, err)
+	}
+	if resWeights.Results[0].Score != resWeights.Results[1].Score {
+		t.Fatalf("expected equal Tier B and Tier C RRF weight (1.0): %v vs %v", resWeights.Results[0].Score, resWeights.Results[1].Score)
+	}
+
+	// 5. Multibyte UTF-8 + JSON-escaped snippet fits MaxResponseChars cleanly via binary search.
+	multiSnippet := strings.Repeat("日本語<tag> ", 40)
+	resBudget, err := Fuse(context.Background(), engine.Query{
+		Query:            "unicode",
+		MaxResults:       1,
+		MaxSnippetChars:  1000,
+		MaxResponseChars: 420,
+	}, []EngineHitSet{
+		{EngineID: "ddg", Tier: engine.TierB, Hits: []engine.RawHit{{URL: "https://example.org/u", Title: "U", Snippet: multiSnippet}}},
+	}, fakeNorm{}, nil)
+	if err != nil || len(resBudget.Results) != 1 || !resBudget.Truncated {
+		t.Fatalf("multibyte budget failed: %+v err=%v", resBudget, err)
+	}
+	b, _ := json.Marshal(resBudget.Results)
+	if len(b) > 420 {
+		t.Fatalf("serialized multibyte result (%d bytes) exceeded 420", len(b))
+	}
+	if len(resBudget.Results[0].Snippet) == 0 {
+		t.Fatalf("expected partial multibyte snippet preserved instead of cleared")
+	}
+}

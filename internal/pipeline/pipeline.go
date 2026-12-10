@@ -130,12 +130,13 @@ func (p *Pipeline) Search(ctx context.Context, q engine.Query) (engine.SearchRes
 	if !q.NoCache && p.cache != nil {
 		if val, age, ok := p.cache.Get(cacheKey); ok {
 			if cached, ok := val.(engine.SearchResult); ok {
-				cached.CacheHit = true
-				cached.AgeMs = age.Milliseconds()
+				cloned := cloneSearchResult(cached)
+				cloned.CacheHit = true
+				cloned.AgeMs = age.Milliseconds()
 				if p.metrics != nil {
-					p.metrics.RecordSearch(q.Vertical, cached.Status, p.now().Sub(start), true)
+					p.metrics.RecordSearch(q.Vertical, cloned.Status, p.now().Sub(start), true)
 				}
-				return cached, nil
+				return cloned, nil
 			}
 		}
 	}
@@ -160,7 +161,7 @@ func (p *Pipeline) Search(ctx context.Context, q engine.Query) (engine.SearchRes
 	if !ok {
 		return engine.SearchResult{}, serr.New(serr.CodeInternal, "unexpected singleflight result type")
 	}
-	return res, nil
+	return cloneSearchResult(res), nil
 }
 
 func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey string) (engine.SearchResult, error) {
@@ -168,27 +169,64 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(q.TimeoutMs)*time.Millisecond)
 	defer cancel()
 
+	rr := router.RoutePlan(q, p.engines)
+	routing := rr.Info
+
+	engineQuery := q
+	if rr.NormalizedQuery != "" {
+		engineQuery.Query = rr.NormalizedQuery
+	}
+
+	var webIncludeDomains []string
+	if len(rr.WebFallbackDomains) > 0 && len(q.IncludeDomains) == 0 {
+		webIncludeDomains = append([]string(nil), rr.WebFallbackDomains...)
+	}
+
 	var extraHitSets []fusion.EngineHitSet
-	if q.Vertical == engine.VerticalDocs && len(q.IncludeDomains) == 0 {
-		if docDomain, llmsHits := p.resolveDocsDomain(tctx, q.Query); docDomain != "" {
-			q.IncludeDomains = []string{docDomain}
-			if len(llmsHits) > 0 {
-				extraHitSets = append(extraHitSets, fusion.EngineHitSet{
-					EngineID: "llms_txt",
-					Tier:     engine.TierA,
-					Hits:     llmsHits,
-				})
+	var extraTelemetry []engine.Telemetry
+	if routing.ResolvedVertical == engine.VerticalDocs && len(q.IncludeDomains) == 0 && len(q.IncludeEngines) == 0 {
+		docDomain, llmsHits, llmsTel := p.resolveDocsDomain(tctx, q.Query)
+		if docDomain != "" {
+			webIncludeDomains = []string{docDomain}
+		}
+		if llmsTel != nil {
+			extraTelemetry = append(extraTelemetry, *llmsTel)
+			if p.metrics != nil {
+				p.metrics.RecordEngine("llms_txt", engine.TierA, llmsTel.Status, time.Duration(llmsTel.DurationMs)*time.Millisecond)
 			}
+		}
+		if len(llmsHits) > 0 {
+			extraHitSets = append(extraHitSets, fusion.EngineHitSet{
+				EngineID: "llms_txt",
+				Tier:     engine.TierA,
+				Hits:     llmsHits,
+			})
 		}
 	}
 
-	routing, selected := router.Route(q, p.engines)
-	telemetry, hitSets := p.dispatchEngines(tctx, q, selected)
+	telemetry, hitSets := p.dispatchEngines(tctx, engineQuery, rr.Selected, webIncludeDomains)
+
+	// Runtime web fallback when exact DOI/arXiv or ecosystem-prefix short-circuit returns zero hits (P2-1).
+	if rr.ShortCircuit && len(q.IncludeEngines) == 0 && len(hitSets) == 0 && len(rr.WebFallback) > 0 {
+		fbTel, fbHits := p.dispatchEngines(tctx, engineQuery, rr.WebFallback, webIncludeDomains)
+		telemetry = append(telemetry, fbTel...)
+		hitSets = append(hitSets, fbHits...)
+		for _, fb := range rr.WebFallback {
+			routing.SelectedEngines = append(routing.SelectedEngines, fb.ID())
+		}
+		routing.Reason += " -> web fallback"
+	}
+
+	if len(extraTelemetry) > 0 {
+		telemetry = append(extraTelemetry, telemetry...)
+	}
 	if len(extraHitSets) > 0 {
 		hitSets = append(extraHitSets, hitSets...)
 	}
 
-	fused, err := fusion.Fuse(tctx, q, hitSets, p.norm, p.reranker)
+	fused, err := fusion.FuseWithOptions(tctx, q, hitSets, p.norm, p.reranker, fusion.Options{
+		WebIncludeDomains: webIncludeDomains,
+	})
 	if err != nil {
 		return engine.SearchResult{}, err
 	}
@@ -211,7 +249,7 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 
 	if p.cache != nil && !q.NoCache {
 		if ttl := p.cacheTTLForResult(verdict, telemetry); ttl > 0 {
-			p.cache.Set(cacheKey, res, ttl, int64(serializedLen(res)))
+			p.cache.Set(cacheKey, cloneSearchResult(res), ttl, int64(serializedLen(res)))
 		}
 	}
 	if p.metrics != nil {
@@ -220,7 +258,7 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 	return res, nil
 }
 
-func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected []engine.Engine) ([]engine.Telemetry, []fusion.EngineHitSet) {
+func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected []engine.Engine, webIncludeDomains []string) ([]engine.Telemetry, []fusion.EngineHitSet) {
 	if len(selected) == 0 {
 		return nil, nil
 	}
@@ -234,7 +272,7 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 		excludedIDs[strings.ToLower(strings.TrimSpace(id))] = true
 	}
 
-	// Check cooldown-skipped engines and try substituting healthy engines of the same tier.
+	// Check cooldown-skipped engines and try substituting healthy engines of the same tier and vertical.
 	active := make([]engine.Engine, 0, len(selected))
 	var skippedTelemetry []engine.Telemetry
 
@@ -248,7 +286,7 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 					RetryAfterS: int(math.Ceil(retryAfter.Seconds())),
 					Reason:      "circuit or rate-limit cooldown",
 				})
-				if sub := p.findHealthySubstitute(e.Tier(), selectedIDs, excludedIDs); sub != nil {
+				if sub := p.findHealthySubstitute(q, e, selectedIDs, excludedIDs); sub != nil {
 					selectedIDs[strings.ToLower(sub.ID())] = true
 					active = append(active, sub)
 				}
@@ -268,7 +306,11 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 		wg.Add(1)
 		go func(idx int, e engine.Engine) {
 			defer wg.Done()
-			outcomes[idx] = p.runSingleEngine(ctx, q, e)
+			eq := q
+			if len(webIncludeDomains) > 0 && (e.Tier() == engine.TierB || e.Tier() == engine.TierC) && len(eq.IncludeDomains) == 0 {
+				eq.IncludeDomains = append([]string(nil), webIncludeDomains...)
+			}
+			outcomes[idx] = p.runSingleEngine(ctx, eq, e)
 		}(i, eng)
 	}
 	wg.Wait()
@@ -285,7 +327,11 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 	return telemetry, hitSets
 }
 
-func (p *Pipeline) findHealthySubstitute(tier engine.Tier, selectedIDs, excludedIDs map[string]bool) engine.Engine {
+func (p *Pipeline) findHealthySubstitute(q engine.Query, skipped engine.Engine, selectedIDs, excludedIDs map[string]bool) engine.Engine {
+	if len(q.IncludeEngines) > 0 {
+		return nil
+	}
+	tier := skipped.Tier()
 	for _, cand := range p.engines {
 		if cand == nil || !cand.SupportsSearch() || !cand.Enabled() || cand.Tier() != tier {
 			continue
@@ -293,6 +339,15 @@ func (p *Pipeline) findHealthySubstitute(tier engine.Tier, selectedIDs, excluded
 		id := strings.ToLower(cand.ID())
 		if selectedIDs[id] || excludedIDs[id] {
 			continue
+		}
+		if tier == engine.TierA {
+			if q.Vertical != "" && q.Vertical != engine.VerticalAuto {
+				if !engineHasVertical(cand, q.Vertical) {
+					continue
+				}
+			} else if !sharesVertical(cand, skipped) {
+				continue
+			}
 		}
 		if p.sched != nil {
 			if ok, _ := p.sched.Allow(cand.ID()); !ok {
@@ -302,6 +357,15 @@ func (p *Pipeline) findHealthySubstitute(tier engine.Tier, selectedIDs, excluded
 		return cand
 	}
 	return nil
+}
+
+func sharesVertical(a, b engine.Engine) bool {
+	for _, va := range a.Verticals() {
+		if engineHasVertical(b, va) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Pipeline) runSingleEngine(ctx context.Context, q engine.Query, e engine.Engine) struct {
@@ -321,7 +385,7 @@ func (p *Pipeline) runSingleEngine(ctx context.Context, q engine.Query, e engine
 		if err != nil {
 			dur := p.now().Sub(start)
 			st := classifyAcquireError(err)
-			p.sched.RecordOutcome(e.ID(), st, 0)
+			releaseProbe(p.sched, e.ID())
 			if p.metrics != nil {
 				p.metrics.RecordEngine(e.ID(), e.Tier(), st, dur)
 			}
@@ -371,10 +435,10 @@ func (p *Pipeline) runSingleEngine(ctx context.Context, q engine.Query, e engine
 	return out
 }
 
-func (p *Pipeline) resolveDocsDomain(ctx context.Context, query string) (string, []engine.RawHit) {
+func (p *Pipeline) resolveDocsDomain(ctx context.Context, query string) (string, []engine.RawHit, *engine.Telemetry) {
 	eco, pkg, ok := router.ExtractDocsPackageHint(query)
 	if !ok {
-		return "", nil
+		return "", nil, nil
 	}
 
 	var candidates []string
@@ -410,34 +474,94 @@ func (p *Pipeline) resolveDocsDomain(ctx context.Context, query string) (string,
 		}
 	}
 	if docDomain == "" {
-		return "", nil
+		return "", nil, nil
+	}
+
+	llmsEng, exists := p.lookupByID["llms_txt"]
+	if !exists || !llmsEng.Enabled() {
+		return docDomain, nil, nil
+	}
+
+	llmsStart := p.now()
+	if p.sched != nil {
+		if allowed, retryAfter := p.sched.Allow(llmsEng.ID()); !allowed {
+			return docDomain, nil, &engine.Telemetry{
+				Engine:      llmsEng.ID(),
+				Tier:        llmsEng.Tier(),
+				Status:      engine.StatusCooldownSkipped,
+				RetryAfterS: int(math.Ceil(retryAfter.Seconds())),
+				Reason:      "circuit or rate-limit cooldown",
+			}
+		}
+		release, err := p.sched.Acquire(subCtx, llmsEng.ID(), llmsEng.Tier())
+		if err != nil {
+			releaseProbe(p.sched, llmsEng.ID())
+			dur := p.now().Sub(llmsStart)
+			return docDomain, nil, &engine.Telemetry{
+				Engine:     llmsEng.ID(),
+				Tier:       llmsEng.Tier(),
+				Status:     classifyAcquireError(err),
+				DurationMs: dur.Milliseconds(),
+				Reason:     err.Error(),
+			}
+		}
+		defer release()
+	}
+
+	llmsRes, err := llmsEng.Lookup(subCtx, engine.LookupRequest{
+		Kind:      engine.LookupKindLLMsTxt,
+		Target:    docDomain,
+		TimeoutMs: 2000,
+		MaxChars:  4000,
+	})
+	dur := p.now().Sub(llmsStart)
+	if err != nil {
+		if p.sched != nil {
+			if isLocalRequestErr(err) {
+				releaseProbe(p.sched, llmsEng.ID())
+			} else {
+				p.sched.RecordOutcome(llmsEng.ID(), classifyAcquireError(err), 0)
+			}
+		}
+		return docDomain, nil, &engine.Telemetry{
+			Engine:     llmsEng.ID(),
+			Tier:       llmsEng.Tier(),
+			Status:     classifyAcquireError(err),
+			DurationMs: dur.Milliseconds(),
+			Reason:     err.Error(),
+		}
+	}
+
+	st := lookupToEngineStatus(llmsRes.Status)
+	if p.sched != nil {
+		p.sched.RecordOutcome(llmsEng.ID(), st, 0)
 	}
 
 	var llmsHits []engine.RawHit
-	if llmsEng, exists := p.lookupByID["llms_txt"]; exists && llmsEng.Enabled() {
-		llmsRes, err := llmsEng.Lookup(subCtx, engine.LookupRequest{
-			Kind:      engine.LookupKindLLMsTxt,
-			Target:    docDomain,
-			TimeoutMs: 2000,
-			MaxChars:  4000,
-		})
-		if err == nil && llmsRes.Status == engine.LookupStatusOK && llmsRes.CanonicalURL != "" {
-			title := llmsRes.Title
-			if title == "" {
-				title = docDomain + " llms.txt"
-			}
-			llmsHits = append(llmsHits, engine.RawHit{
-				URL:         llmsRes.CanonicalURL,
-				Title:       title,
-				Snippet:     llmsRes.Summary,
-				Vertical:    engine.VerticalDocs,
-				License:     llmsRes.License,
-				Attribution: llmsRes.Attribution,
-				Structured:  llmsRes.Metadata,
-			})
+	if llmsRes.Status == engine.LookupStatusOK && llmsRes.CanonicalURL != "" {
+		title := llmsRes.Title
+		if title == "" {
+			title = docDomain + " llms.txt"
 		}
+		llmsHits = append(llmsHits, engine.RawHit{
+			URL:         llmsRes.CanonicalURL,
+			Title:       title,
+			Snippet:     llmsRes.Summary,
+			Vertical:    engine.VerticalDocs,
+			License:     llmsRes.License,
+			Attribution: llmsRes.Attribution,
+			Structured:  llmsRes.Metadata,
+		})
 	}
-	return docDomain, llmsHits
+	tel := &engine.Telemetry{
+		Engine:      llmsEng.ID(),
+		Tier:        llmsEng.Tier(),
+		Status:      st,
+		ResultCount: len(llmsHits),
+		DurationMs:  dur.Milliseconds(),
+		Reason:      llmsRes.Hint,
+	}
+	return docDomain, llmsHits, tel
 }
 
 func pickDocDomain(res engine.LookupResult) string {
@@ -511,7 +635,7 @@ func computeVerdict(telemetry []engine.Telemetry, resultCount int) (verdict engi
 		singleEmpty := succeeded == 1 && withResults == 0 && resultCount == 0
 		return engine.VerdictOK, singleEmpty
 	}
-	if withResults >= 1 && failed >= 1 {
+	if succeeded >= 1 && failed >= 1 {
 		return engine.VerdictPartial, false
 	}
 	return engine.VerdictUnavailable, false
@@ -684,12 +808,13 @@ func (p *Pipeline) Lookup(ctx context.Context, req engine.LookupRequest) (engine
 	if !req.NoCache && p.cache != nil {
 		if val, age, ok := p.cache.Get(cacheKey); ok {
 			if cached, ok := val.(engine.LookupResult); ok {
-				cached.CacheHit = true
-				cached.AgeMs = age.Milliseconds()
+				cloned := cloneLookupResult(cached)
+				cloned.CacheHit = true
+				cloned.AgeMs = age.Milliseconds()
 				if p.metrics != nil {
-					p.metrics.RecordLookup(req.Kind, cached.Status, p.now().Sub(start), true)
+					p.metrics.RecordLookup(req.Kind, cloned.Status, p.now().Sub(start), true)
 				}
-				return cached, nil
+				return cloned, nil
 			}
 		}
 	}
@@ -714,12 +839,17 @@ func (p *Pipeline) Lookup(ctx context.Context, req engine.LookupRequest) (engine
 			}
 			release, err := p.sched.Acquire(tctx, le.ID(), le.Tier())
 			if err != nil {
+				releaseProbe(p.sched, le.ID())
 				lastErr = err
 				continue
 			}
 			res, err := le.Lookup(tctx, req)
 			release()
 			if err != nil {
+				if isLocalRequestErr(err) {
+					releaseProbe(p.sched, le.ID())
+					return engine.LookupResult{}, err
+				}
 				lastErr = err
 				p.sched.RecordOutcome(le.ID(), classifyAcquireError(err), 0)
 				continue
@@ -729,6 +859,9 @@ func (p *Pipeline) Lookup(ctx context.Context, req engine.LookupRequest) (engine
 		} else {
 			res, err := le.Lookup(tctx, req)
 			if err != nil {
+				if isLocalRequestErr(err) {
+					return engine.LookupResult{}, err
+				}
 				lastErr = err
 				continue
 			}
@@ -785,12 +918,12 @@ func (p *Pipeline) Lookup(ctx context.Context, req engine.LookupRequest) (engine
 		if ttl <= 0 {
 			ttl = 15 * time.Minute
 		}
-		p.cache.Set(cacheKey, finalRes, ttl, int64(serializedLen(finalRes)))
+		p.cache.Set(cacheKey, cloneLookupResult(finalRes), ttl, int64(serializedLen(finalRes)))
 	}
 	if p.metrics != nil {
 		p.metrics.RecordLookup(req.Kind, finalRes.Status, dur, false)
 	}
-	return finalRes, nil
+	return cloneLookupResult(finalRes), nil
 }
 
 func (p *Pipeline) lookupCandidates(req engine.LookupRequest) []string {
@@ -1065,5 +1198,98 @@ func lookupToEngineStatus(st engine.LookupStatus) engine.Status {
 		return engine.StatusEmpty
 	default:
 		return engine.StatusError
+	}
+}
+
+type probeReleaser interface {
+	ReleaseProbe(engineID string)
+}
+
+func releaseProbe(sched engine.Scheduler, engineID string) {
+	if sched == nil {
+		return
+	}
+	if pr, ok := sched.(probeReleaser); ok {
+		pr.ReleaseProbe(engineID)
+	}
+}
+
+func isLocalRequestErr(err error) bool {
+	code, ok := serr.CodeOf(err)
+	if !ok {
+		return false
+	}
+	switch code {
+	case serr.CodeInvalidRequest, serr.CodeInvalidFilter, serr.CodeInvalidURL:
+		return true
+	default:
+		return false
+	}
+}
+
+func cloneSearchResult(in engine.SearchResult) engine.SearchResult {
+	out := in
+	if in.Routing.SelectedEngines != nil {
+		out.Routing.SelectedEngines = append([]string(nil), in.Routing.SelectedEngines...)
+	}
+	if in.Engines != nil {
+		out.Engines = append([]engine.Telemetry(nil), in.Engines...)
+	}
+	if in.Results != nil {
+		out.Results = make([]engine.ResultItem, len(in.Results))
+		for i, item := range in.Results {
+			cp := item
+			if item.Sources != nil {
+				cp.Sources = append([]engine.SourceAttribution(nil), item.Sources...)
+			}
+			if item.Structured != nil {
+				cp.Structured = cloneMap(item.Structured)
+			}
+			out.Results[i] = cp
+		}
+	}
+	return out
+}
+
+func cloneLookupResult(in engine.LookupResult) engine.LookupResult {
+	out := in
+	if in.Links != nil {
+		out.Links = append([]engine.LookupLink(nil), in.Links...)
+	}
+	if in.Metadata != nil {
+		out.Metadata = cloneMap(in.Metadata)
+	}
+	return out
+}
+
+func cloneMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneAny(v)
+	}
+	return out
+}
+
+func cloneAny(val any) any {
+	switch v := val.(type) {
+	case map[string]any:
+		return cloneMap(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, elem := range v {
+			out[i] = cloneAny(elem)
+		}
+		return out
+	case []string:
+		return append([]string(nil), v...)
+	case []int:
+		return append([]int(nil), v...)
+	case []float64:
+		return append([]float64(nil), v...)
+	default:
+		return val
 	}
 }

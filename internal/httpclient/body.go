@@ -21,17 +21,63 @@ import (
 const (
 	zstdMaxWindowBytes = 8 << 20
 	maxContentCodings  = 3
+	minWireBodyBytes   = 16 << 20
 )
 
+type wireLimitReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+}
+
+func (w *wireLimitReader) Read(p []byte) (int, error) {
+	if w.remaining <= 0 {
+		var probe [1]byte
+		n, err := w.r.Read(probe[:])
+		if n > 0 {
+			w.exceeded = true
+			return 0, serr.New(serr.CodeBodyTooLarge, "compressed response body exceeds wire limit")
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > w.remaining {
+		p = p[:w.remaining]
+	}
+	n, err := w.r.Read(p)
+	w.remaining -= int64(n)
+	return n, err
+}
+
 func readBoundedBody(body io.Reader, contentEncoding string, limit int64) ([]byte, error) {
-	decoded, cleanup, err := decodeContent(body, contentEncoding)
+	wireLimit := max(limit*2, minWireBodyBytes)
+	return readBoundedBodyWithWireLimit(body, contentEncoding, limit, wireLimit)
+}
+
+func readBoundedBodyWithWireLimit(body io.Reader, contentEncoding string, limit, wireLimit int64) ([]byte, error) {
+	wire := &wireLimitReader{r: body, remaining: wireLimit}
+	decoded, cleanup, err := decodeContent(wire, contentEncoding)
 	if err != nil {
+		if wire.exceeded {
+			return nil, serr.New(serr.CodeBodyTooLarge, "compressed response body exceeds wire limit")
+		}
+		if code, ok := serr.CodeOf(err); ok && code == serr.CodeBodyTooLarge {
+			return nil, err
+		}
 		return nil, serr.Wrap(serr.CodeFetchFailed, "decode content", err)
 	}
 	defer cleanup()
 
 	data, err := io.ReadAll(io.LimitReader(decoded, limit+1))
 	if err != nil {
+		if wire.exceeded {
+			return nil, serr.New(serr.CodeBodyTooLarge, "compressed response body exceeds wire limit")
+		}
+		if code, ok := serr.CodeOf(err); ok && code == serr.CodeBodyTooLarge {
+			return nil, err
+		}
 		return nil, err
 	}
 	if int64(len(data)) > limit {
@@ -66,7 +112,12 @@ func decodeContent(body io.Reader, contentEncoding string) (io.Reader, func(), e
 				reader = gr
 			}
 		case "deflate":
-			reader, err = newDeflateReader(reader)
+			var dr io.ReadCloser
+			dr, err = newDeflateReader(reader)
+			if err == nil {
+				closers = append(closers, func() { _ = dr.Close() })
+				reader = dr
+			}
 		case "br":
 			reader = brotli.NewReader(reader)
 		case "zstd":
@@ -99,10 +150,10 @@ func countCodings(codings []string) int {
 	return n
 }
 
-func newDeflateReader(r io.Reader) (io.Reader, error) {
+func newDeflateReader(r io.Reader) (io.ReadCloser, error) {
 	buffered := bufio.NewReader(r)
 	head, _ := buffered.Peek(2)
-	if len(head) == 2 && head[0]&0x0f == 8 && (uint16(head[0])<<8|uint16(head[1]))%31 == 0 {
+	if len(head) == 2 && head[0]&0x0f == 8 && (head[0]>>4) <= 7 && (uint16(head[0])<<8|uint16(head[1]))%31 == 0 {
 		zr, err := zlib.NewReader(buffered)
 		if err != nil {
 			return nil, err

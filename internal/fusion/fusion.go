@@ -35,22 +35,38 @@ type candidateEntry struct {
 	hasTierA    bool
 }
 
+// Options configures per-invocation fusion behavior without altering query-wide filters.
+type Options struct {
+	WebIncludeDomains []string
+}
+
 // Fuse normalizes, domain-filters, deduplicates, scores, optionally reranks, and caps hits.
 func Fuse(ctx context.Context, q engine.Query, responses []EngineHitSet, norm engine.URLNormalizer, reranker engine.Reranker) (FusedResult, error) {
+	return FuseWithOptions(ctx, q, responses, norm, reranker, Options{})
+}
+
+// FuseWithOptions behaves like Fuse while also applying Options.WebIncludeDomains strictly to
+// web-lane (Tier B / Tier C) hit sets so Tier A hits like github and llms_txt are preserved.
+func FuseWithOptions(ctx context.Context, q engine.Query, responses []EngineHitSet, norm engine.URLNormalizer, reranker engine.Reranker, opts Options) (FusedResult, error) {
 	includeDomains := normalizeDomainFilters(q.IncludeDomains)
 	excludeDomains := normalizeDomainFilters(q.ExcludeDomains)
+	webIncludeDomains := normalizeDomainFilters(opts.WebIncludeDomains)
 	explicitVertical := q.Vertical != "" && q.Vertical != engine.VerticalAuto && q.Vertical != engine.VerticalWeb
 
 	byCanonical := make(map[string]*candidateEntry)
 	order := make([]string, 0)
 
 	for _, hs := range responses {
+		isWebLane := hs.Tier == engine.TierB || hs.Tier == engine.TierC
 		for idx, hit := range hs.Hits {
 			nu, err := normalizeURL(hit.URL, norm)
 			if err != nil || nu.CanonicalID == "" || nu.Domain == "" {
 				continue
 			}
 			if !matchesDomainFilters(nu.Domain, includeDomains, excludeDomains) {
+				continue
+			}
+			if isWebLane && len(webIncludeDomains) > 0 && !matchesDomainFilters(nu.Domain, webIncludeDomains, nil) {
 				continue
 			}
 
@@ -115,15 +131,7 @@ func Fuse(ctx context.Context, q engine.Query, responses []EngineHitSet, norm en
 		}
 	}
 
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Score != items[j].Score {
-			return items[i].Score > items[j].Score
-		}
-		if len(items[i].Sources) != len(items[j].Sources) {
-			return len(items[i].Sources) > len(items[j].Sources)
-		}
-		return items[i].CanonicalID < items[j].CanonicalID
-	})
+	sortResultItems(items)
 
 	totalCandidates := len(items)
 	truncated := false
@@ -141,8 +149,14 @@ func Fuse(ctx context.Context, q engine.Query, responses []EngineHitSet, norm en
 		maxResults = 10
 	}
 	if len(items) > maxResults {
-		items = items[:maxResults]
+		if q.Vertical == "" || q.Vertical == engine.VerticalAuto {
+			items = selectWithAutoTierACap(items, maxResults)
+		} else {
+			items = items[:maxResults]
+		}
 		truncated = true
+	} else if (q.Vertical == "" || q.Vertical == engine.VerticalAuto) && len(items) > 1 {
+		items = selectWithAutoTierACap(items, maxResults)
 	}
 
 	for i := range items {
@@ -163,6 +177,65 @@ func Fuse(ctx context.Context, q engine.Query, responses []EngineHitSet, norm en
 		TotalCandidates: totalCandidates,
 		Truncated:       truncated,
 	}, nil
+}
+
+func sortResultItems(items []engine.ResultItem) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Score != items[j].Score {
+			return items[i].Score > items[j].Score
+		}
+		if len(items[i].Sources) != len(items[j].Sources) {
+			return len(items[i].Sources) > len(items[j].Sources)
+		}
+		return items[i].CanonicalID < items[j].CanonicalID
+	})
+}
+
+func isTierAOnly(item engine.ResultItem) bool {
+	if len(item.Sources) == 0 {
+		return false
+	}
+	for _, s := range item.Sources {
+		if s.Tier != engine.TierA {
+			return false
+		}
+	}
+	return true
+}
+
+// selectWithAutoTierACap ensures Tier A-only hits do not crowd out web/multi-tier results on
+// vertical: "auto" while backfilling unused slots if fewer web hits exist.
+func selectWithAutoTierACap(items []engine.ResultItem, maxResults int) []engine.ResultItem {
+	tierACap := max(1, min(2, maxResults/2))
+	selected := make([]engine.ResultItem, 0, min(len(items), maxResults))
+	var overflowTierA []engine.ResultItem
+	tierACount := 0
+
+	for _, it := range items {
+		if isTierAOnly(it) {
+			if len(selected) < maxResults && tierACount < tierACap {
+				selected = append(selected, it)
+				tierACount++
+			} else {
+				overflowTierA = append(overflowTierA, it)
+			}
+			continue
+		}
+		if len(selected) < maxResults {
+			selected = append(selected, it)
+		}
+	}
+
+	backfilled := false
+	for len(selected) < maxResults && len(overflowTierA) > 0 {
+		selected = append(selected, overflowTierA[0])
+		overflowTierA = overflowTierA[1:]
+		backfilled = true
+	}
+	if backfilled {
+		sortResultItems(selected)
+	}
+	return selected
 }
 
 func mergeMetadata(dst *engine.ResultItem, hasTierA *bool, tier engine.Tier, hit engine.RawHit) {
@@ -206,13 +279,8 @@ func computeScore(item engine.ResultItem, queryTokens []string, explicitVertical
 	var rrf float64
 	for _, s := range item.Sources {
 		w := 1.0
-		switch s.Tier {
-		case engine.TierA:
-			if explicitVertical {
-				w = 1.15
-			}
-		case engine.TierC:
-			w = 1.10
+		if s.Tier == engine.TierA && explicitVertical {
+			w = 1.15
 		}
 		rrf += w / (60.0 + float64(s.Rank))
 	}
@@ -304,6 +372,7 @@ func normalizeDomainFilters(patterns []string) []string {
 		if h, _, ok := strings.Cut(d, ":"); ok {
 			d = h
 		}
+		d = strings.TrimRight(d, ".")
 		if d != "" {
 			out = append(out, d)
 		}
@@ -369,12 +438,25 @@ func enforceResponseBudget(items []engine.ResultItem, maxChars int) ([]engine.Re
 		items[0].Structured = nil
 		b, err = json.Marshal(items)
 		if err == nil && len(b) > maxChars {
-			excess := len(b) - maxChars
-			runes := []rune(items[0].Snippet)
-			if len(runes) > excess+3 {
-				items[0].Snippet = string(runes[:len(runes)-excess-3]) + "..."
-			} else {
-				items[0].Snippet = ""
+			origRunes := []rune(items[0].Snippet)
+			lo, hi := 0, len(origRunes)
+			best := ""
+			for lo <= hi {
+				mid := lo + (hi-lo)/2
+				candidate := truncateRunes(string(origRunes), mid)
+				items[0].Snippet = candidate
+				cb, cerr := json.Marshal(items)
+				if cerr == nil && len(cb) <= maxChars {
+					best = candidate
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+			items[0].Snippet = best
+			if b2, err2 := json.Marshal(items); err2 == nil && len(b2) > maxChars {
+				items[0].Attribution = ""
+				items[0].License = ""
 			}
 		}
 	}

@@ -81,6 +81,34 @@ func TestNormalizeWrappersAndCanonicalization(t *testing.T) {
 			wantID:     "example.com/p?keep=ok",
 			wantDomain: "example.com",
 		},
+		{
+			name:       "trailing_dot_stripped",
+			in:         "https://evil.com./page?x=1",
+			wantCanon:  "https://evil.com/page?x=1",
+			wantID:     "evil.com/page?x=1",
+			wantDomain: "evil.com",
+		},
+		{
+			name:       "google_spoof_not_unwrapped",
+			in:         "https://google.evil.com/url?q=" + url.QueryEscape("https://victim.example/"),
+			wantCanon:  "https://google.evil.com/url?q=https%3A%2F%2Fvictim.example%2F",
+			wantID:     "google.evil.com/url?q=https%3A%2F%2Fvictim.example%2F",
+			wantDomain: "google.evil.com",
+		},
+		{
+			name:       "google_attacker_subdomain_not_unwrapped",
+			in:         "https://x.google.attacker.org/url?q=" + url.QueryEscape("https://victim.example/"),
+			wantCanon:  "https://x.google.attacker.org/url?q=https%3A%2F%2Fvictim.example%2F",
+			wantID:     "x.google.attacker.org/url?q=https%3A%2F%2Fvictim.example%2F",
+			wantDomain: "x.google.attacker.org",
+		},
+		{
+			name:       "google_cc_unwrapped",
+			in:         "https://m.google.co.uk/url?q=" + url.QueryEscape("https://example.org/uk"),
+			wantCanon:  "https://example.org/uk",
+			wantID:     "example.org/uk",
+			wantDomain: "example.org",
+		},
 	}
 
 	for _, tc := range cases {

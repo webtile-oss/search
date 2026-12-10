@@ -14,8 +14,25 @@ var (
 	arxivPattern = regexp.MustCompile(`(?i)\barxiv:\d{4}\.\d{4,5}(?:v\d+)?\b`)
 )
 
+// RouteResult describes the router selection along with short-circuit fallback and query normalization hints.
+type RouteResult struct {
+	Info               engine.RoutingInfo
+	Selected           []engine.Engine
+	WebFallback        []engine.Engine
+	NormalizedQuery    string
+	ShortCircuit       bool
+	ShortCircuitEco    string
+	WebFallbackDomains []string
+}
+
 // Route selects the ordered slice of searchable engines for q and returns RoutingInfo explaining the selection.
 func Route(q engine.Query, all []engine.Engine) (engine.RoutingInfo, []engine.Engine) {
+	rr := RoutePlan(q, all)
+	return rr.Info, rr.Selected
+}
+
+// RoutePlan selects engines for q and includes normalized-query and web-fallback metadata for Pipeline.
+func RoutePlan(q engine.Query, all []engine.Engine) RouteResult {
 	excluded := make(map[string]bool, len(q.ExcludeEngines))
 	for _, id := range q.ExcludeEngines {
 		if norm := strings.ToLower(strings.TrimSpace(id)); norm != "" {
@@ -35,6 +52,8 @@ func Route(q engine.Query, all []engine.Engine) (engine.RoutingInfo, []engine.En
 			searchable = append(searchable, e)
 		}
 	}
+
+	strippedQuery := StripEcosystemPrefixes(q.Query)
 
 	// 1. Explicit IncludeEngines override (allows invoking opt-in engines like gdelt unless key-missing).
 	if len(q.IncludeEngines) > 0 {
@@ -59,39 +78,71 @@ func Route(q engine.Query, all []engine.Engine) (engine.RoutingInfo, []engine.En
 		if resolved == "" || resolved == engine.VerticalAuto {
 			resolved = inferResolvedFromSelection(selected)
 		}
-		return buildRoutingInfo(q.Vertical, resolved, selected, "explicit includeEngines override"), selected
+		return RouteResult{
+			Info:            buildRoutingInfo(q.Vertical, resolved, selected, "explicit includeEngines override"),
+			Selected:        selected,
+			NormalizedQuery: strippedQuery,
+		}
 	}
 
 	// 2. Explicit non-auto vertical.
 	if q.Vertical != "" && q.Vertical != engine.VerticalAuto {
 		selected := routeExplicitVertical(q.Vertical, searchable, byID, excluded)
-		return buildRoutingInfo(q.Vertical, q.Vertical, selected, "explicit vertical "+string(q.Vertical)), selected
+		return RouteResult{
+			Info:            buildRoutingInfo(q.Vertical, q.Vertical, selected, "explicit vertical "+string(q.Vertical)),
+			Selected:        selected,
+			NormalizedQuery: strippedQuery,
+		}
 	}
 
 	// 3. Auto vertical: exact identifier short-circuits first.
 	if doiPattern.MatchString(q.Query) || arxivPattern.MatchString(q.Query) {
 		selected := selectVerticalTierA(engine.VerticalPapers, searchable, 3)
+		webFB := selectWebEngines(searchable)
 		reason := "exact DOI/arXiv paper identifier"
+		shortCircuit := true
 		if len(selected) == 0 {
-			selected = selectWebEngines(searchable)
+			selected = webFB
+			webFB = nil
+			shortCircuit = false
 			reason = "exact DOI/arXiv identifier fallback to web"
 		}
-		return buildRoutingInfo(engine.VerticalAuto, engine.VerticalPapers, selected, reason), selected
+		return RouteResult{
+			Info:            buildRoutingInfo(engine.VerticalAuto, engine.VerticalPapers, selected, reason),
+			Selected:        selected,
+			WebFallback:     webFB,
+			NormalizedQuery: strippedQuery,
+			ShortCircuit:    shortCircuit,
+		}
 	}
 
 	if eco, _, ok := extractExplicitEcoPrefix(q.Query); ok {
 		selected := selectPackageEngineByEco(eco, byID, excluded)
+		webFB := selectWebEngines(searchable)
 		reason := "explicit package ecosystem prefix " + eco + ":"
+		var fbDomains []string
+		if eco == "pypi" {
+			fbDomains = []string{"pypi.org"}
+		}
 		if eco == "pypi" || len(selected) == 0 {
 			// PyPI supports exact lookup only; add web fallback so search queries still succeed.
-			selected = appendUniqueEngines(selected, selectWebEngines(searchable)...)
+			selected = appendUniqueEngines(selected, webFB...)
+			webFB = nil
 			if eco == "pypi" {
 				reason = "explicit pypi: prefix with web search fallback"
 			} else {
 				reason = "package prefix fallback to web"
 			}
 		}
-		return buildRoutingInfo(engine.VerticalAuto, engine.VerticalPackages, selected, reason), selected
+		return RouteResult{
+			Info:               buildRoutingInfo(engine.VerticalAuto, engine.VerticalPackages, selected, reason),
+			Selected:           selected,
+			WebFallback:        webFB,
+			NormalizedQuery:    strippedQuery,
+			ShortCircuit:       true,
+			ShortCircuitEco:    eco,
+			WebFallbackDomains: fbDomains,
+		}
 	}
 
 	// 4. General auto routing (Q4: ALWAYS include enabled Tier B + Tier C web engines + at most 1-2 Tier A vertical engines).
@@ -107,7 +158,11 @@ func Route(q engine.Query, all []engine.Engine) (engine.RoutingInfo, []engine.En
 	if detected != engine.VerticalWeb {
 		reason = "auto web + bounded " + string(detected) + " enrichment"
 	}
-	return buildRoutingInfo(engine.VerticalAuto, detected, selected, reason), selected
+	return RouteResult{
+		Info:            buildRoutingInfo(engine.VerticalAuto, detected, selected, reason),
+		Selected:        selected,
+		NormalizedQuery: strippedQuery,
+	}
 }
 
 func routeExplicitVertical(v engine.Vertical, searchable []engine.Engine, byID map[string]engine.Engine, excluded map[string]bool) []engine.Engine {
@@ -128,7 +183,7 @@ func routeExplicitVertical(v engine.Vertical, searchable []engine.Engine, byID m
 	case engine.VerticalNews:
 		var selected []engine.Engine
 		for _, e := range searchable {
-			if e.Enabled() && hasVertical(e, engine.VerticalNews) {
+			if (e.Enabled() || strings.EqualFold(e.ID(), "gdelt")) && hasVertical(e, engine.VerticalNews) {
 				selected = appendUniqueEngines(selected, e)
 			}
 		}
@@ -270,6 +325,35 @@ func extractExplicitEcoPrefix(query string) (eco, pkg string, ok bool) {
 		}
 	}
 	return "", "", false
+}
+
+// StripEcosystemPrefixes removes leading npm:/pypi:/cargo:/go: prefixes from query tokens
+// while preserving the rest of the query.
+func StripEcosystemPrefixes(query string) string {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return ""
+	}
+	fields := strings.Fields(trimmed)
+	out := make([]string, 0, len(fields))
+	for _, tok := range fields {
+		lower := strings.ToLower(tok)
+		stripped := tok
+		for _, prefix := range []string{"npm:", "pypi:", "cargo:", "go:"} {
+			if strings.HasPrefix(lower, prefix) {
+				rest := strings.TrimSpace(tok[len(prefix):])
+				stripped = rest
+				break
+			}
+		}
+		if stripped != "" {
+			out = append(out, stripped)
+		}
+	}
+	if len(out) == 0 {
+		return trimmed
+	}
+	return strings.Join(out, " ")
 }
 
 func detectHeuristicVertical(query string) engine.Vertical {

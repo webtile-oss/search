@@ -79,7 +79,7 @@ func (c *LRU) Get(key string) (any, time.Duration, bool) {
 	c.order.MoveToFront(elem)
 	c.hits++
 	age := max(now.Sub(item.createdAt), 0)
-	return item.val, age, true
+	return cloneCachedValue(item.val), age, true
 }
 
 // Set stores val under key for ttl charging costBytes against maxBytes,
@@ -91,6 +91,7 @@ func (c *LRU) Set(key string, val any, ttl time.Duration, costBytes int64) {
 	if costBytes <= 0 {
 		costBytes = int64(len(key)) + 64
 	}
+	cloned := cloneCachedValue(val)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -106,7 +107,7 @@ func (c *LRU) Set(key string, val any, ttl time.Duration, costBytes int64) {
 	if elem, ok := c.items[key]; ok {
 		item := elem.Value.(*entry)
 		c.usedBytes += costBytes - item.costBytes
-		item.val = val
+		item.val = cloned
 		item.costBytes = costBytes
 		item.createdAt = now
 		item.expiresAt = now.Add(ttl)
@@ -114,7 +115,7 @@ func (c *LRU) Set(key string, val any, ttl time.Duration, costBytes int64) {
 	} else {
 		item := &entry{
 			key:       key,
-			val:       val,
+			val:       cloned,
 			costBytes: costBytes,
 			createdAt: now,
 			expiresAt: now.Add(ttl),
@@ -159,5 +160,95 @@ func (c *LRU) removeElement(elem *list.Element, countEviction bool) {
 	c.usedBytes -= item.costBytes
 	if countEviction {
 		c.evictions++
+	}
+}
+
+func cloneCachedValue(val any) any {
+	switch v := val.(type) {
+	case engine.SearchResult:
+		return cloneSearchResult(v)
+	case *engine.SearchResult:
+		if v == nil {
+			return (*engine.SearchResult)(nil)
+		}
+		cp := cloneSearchResult(*v)
+		return &cp
+	case engine.LookupResult:
+		return cloneLookupResult(v)
+	case *engine.LookupResult:
+		if v == nil {
+			return (*engine.LookupResult)(nil)
+		}
+		cp := cloneLookupResult(*v)
+		return &cp
+	default:
+		return val
+	}
+}
+
+func cloneSearchResult(in engine.SearchResult) engine.SearchResult {
+	out := in
+	if in.Routing.SelectedEngines != nil {
+		out.Routing.SelectedEngines = append([]string(nil), in.Routing.SelectedEngines...)
+	}
+	if in.Engines != nil {
+		out.Engines = append([]engine.Telemetry(nil), in.Engines...)
+	}
+	if in.Results != nil {
+		out.Results = make([]engine.ResultItem, len(in.Results))
+		for i, item := range in.Results {
+			cp := item
+			if item.Sources != nil {
+				cp.Sources = append([]engine.SourceAttribution(nil), item.Sources...)
+			}
+			if item.Structured != nil {
+				cp.Structured = cloneMap(item.Structured)
+			}
+			out.Results[i] = cp
+		}
+	}
+	return out
+}
+
+func cloneLookupResult(in engine.LookupResult) engine.LookupResult {
+	out := in
+	if in.Links != nil {
+		out.Links = append([]engine.LookupLink(nil), in.Links...)
+	}
+	if in.Metadata != nil {
+		out.Metadata = cloneMap(in.Metadata)
+	}
+	return out
+}
+
+func cloneMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneAny(v)
+	}
+	return out
+}
+
+func cloneAny(val any) any {
+	switch v := val.(type) {
+	case map[string]any:
+		return cloneMap(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, elem := range v {
+			out[i] = cloneAny(elem)
+		}
+		return out
+	case []string:
+		return append([]string(nil), v...)
+	case []int:
+		return append([]int(nil), v...)
+	case []float64:
+		return append([]float64(nil), v...)
+	default:
+		return val
 	}
 }

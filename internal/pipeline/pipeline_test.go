@@ -13,8 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/webtile-oss/search/internal/cache"
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/scheduler"
+	"github.com/webtile-oss/search/internal/serr"
 )
 
 type fakeEngine struct {
@@ -475,5 +478,302 @@ func TestPipelineEnginesAndReadiness(t *testing.T) {
 	ready := p.Readiness(context.Background())
 	if !ready.Ready || ready.HealthyTierA != 1 || ready.HealthyTierB != 0 || ready.CredentialsFingerprint == "" {
 		t.Fatalf("unexpected ReadinessInfo: %+v", ready)
+	}
+}
+
+func TestPipelineConcurrentSearchAndBatchTrimPreservesCache(t *testing.T) {
+	realCache := cache.New(1024 * 1024)
+	realSched := scheduler.New(4, 4, 2)
+
+	ddg := &fakeEngine{
+		id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, q engine.Query) engine.Response {
+			var hits []engine.RawHit
+			for i := range 6 {
+				hits = append(hits, engine.RawHit{
+					URL:        "https://example.org/" + q.Query + "/" + string(rune('a'+i)),
+					Title:      "Title " + q.Query,
+					Snippet:    strings.Repeat("rich content ", 20),
+					Structured: map[string]any{"idx": i, "nested": map[string]any{"ok": true}},
+				})
+			}
+			return engine.Response{Status: engine.StatusOK, Hits: hits}
+		},
+	}
+
+	p := New(config.Default(), []engine.Engine{ddg}, fakeNorm{}, realCache, realSched, &fakeMetrics{}, nil)
+
+	// Warm cache via Search.
+	warm, err := p.Search(context.Background(), engine.Query{Query: "alpha", MaxResults: 5, TimeoutMs: 15000})
+	if err != nil || len(warm.Results) != 5 || warm.Results[0].Structured == nil {
+		t.Fatalf("warm Search failed: %+v err=%v", warm, err)
+	}
+
+	// Concurrently run Search and SearchBatch(SpillToFiles=false, MaxTotalChars=4000) under -race.
+	spillFalse := false
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			res, sErr := p.Search(context.Background(), engine.Query{Query: "alpha", MaxResults: 5, TimeoutMs: 15000})
+			if sErr != nil {
+				t.Errorf("concurrent Search failed: %v", sErr)
+				return
+			}
+			if len(res.Results) != 5 || res.Results[0].Structured == nil {
+				t.Errorf("cached Search Result corrupted: len=%d structured=%v", len(res.Results), res.Results[0].Structured)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_, bErr := p.SearchBatch(context.Background(), engine.BatchRequest{
+				Queries:       []engine.BatchQueryItem{{Query: "alpha"}, {Query: "beta"}, {Query: "gamma"}},
+				MaxTotalChars: 4000,
+				SpillToFiles:  &spillFalse,
+			})
+			if bErr != nil {
+				t.Errorf("concurrent SearchBatch failed: %v", bErr)
+			}
+		}()
+	}
+	wg.Wait()
+
+	after, err := p.Search(context.Background(), engine.Query{Query: "alpha", MaxResults: 5, TimeoutMs: 15000})
+	if err != nil || len(after.Results) != 5 || after.Results[0].Structured == nil {
+		t.Fatalf("post-batch cached Search corrupted: %+v err=%v", after, err)
+	}
+}
+
+func TestPipelineSubstitutionDocsGithubTelemetryAndRuntimeFallback(t *testing.T) {
+	// 1. Cross-vertical substitution guard (P1-5).
+	sched := newFakeScheduler()
+	sched.allowMap["github"] = false
+	sched.allowMap["arxiv"] = false
+
+	github := &fakeEngine{id: "github", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalCode}, searchOK: true, enabled: true}
+	npm := &fakeEngine{
+		id: "npm", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalPackages}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			return engine.Response{Status: engine.StatusOK, Hits: []engine.RawHit{{URL: "https://npmjs.com/package/x", Title: "X"}}}
+		},
+	}
+	arxiv := &fakeEngine{id: "arxiv", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalPapers}, searchOK: true, enabled: true}
+	openalex := &fakeEngine{
+		id: "openalex", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalPapers}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			return engine.Response{Status: engine.StatusOK, Hits: []engine.RawHit{{URL: "https://openalex.org/W1", Title: "Paper"}}}
+		},
+	}
+
+	pSub := New(config.Default(), []engine.Engine{github, npm, arxiv, openalex}, fakeNorm{}, nil, sched, &fakeMetrics{}, nil)
+	codeRes, err := pSub.Search(context.Background(), engine.Query{Query: "go", Vertical: engine.VerticalCode})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tel := range codeRes.Engines {
+		if tel.Engine == "npm" {
+			t.Fatalf("npm must never substitute for github on vertical=code: %+v", codeRes.Engines)
+		}
+	}
+	paperRes, err := pSub.Search(context.Background(), engine.Query{Query: "attention", Vertical: engine.VerticalPapers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOA := false
+	for _, tel := range paperRes.Engines {
+		if tel.Engine == "openalex" && tel.Status == engine.StatusOK {
+			foundOA = true
+		}
+	}
+	if !foundOA {
+		t.Fatalf("expected openalex to substitute for cooldown-skipped arxiv on vertical=papers: %+v", paperRes.Engines)
+	}
+
+	// IncludeEngines must disable substitution.
+	incRes, err := pSub.Search(context.Background(), engine.Query{Query: "attention", IncludeEngines: []string{"arxiv"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tel := range incRes.Engines {
+		if tel.Engine == "openalex" {
+			t.Fatalf("expected no substitution when IncludeEngines is set: %+v", incRes.Engines)
+		}
+	}
+
+	// 2. vertical=docs preserves github hits, strips npm: prefix, and records llms_txt telemetry (P1-6).
+	npmLookup := &fakeLookupEngine{
+		fakeEngine: fakeEngine{
+			id: "npm", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalPackages}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{Status: engine.StatusEmpty}
+			},
+		},
+		kinds: []engine.LookupKind{engine.LookupKindPackage},
+		lookupFn: func(_ context.Context, req engine.LookupRequest) (engine.LookupResult, error) {
+			return engine.LookupResult{
+				Status: engine.LookupStatusOK, Kind: engine.LookupKindPackage, Target: req.Target,
+				Links: []engine.LookupLink{{Label: "Documentation", URL: "https://zod.dev/docs"}}, SourceEngine: "npm",
+			}, nil
+		},
+	}
+	llmsEng := &fakeLookupEngine{
+		fakeEngine: fakeEngine{id: "llms_txt", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalDocs}, searchOK: false, enabled: true},
+		kinds:      []engine.LookupKind{engine.LookupKindLLMsTxt},
+		lookupFn: func(_ context.Context, req engine.LookupRequest) (engine.LookupResult, error) {
+			return engine.LookupResult{
+				Status: engine.LookupStatusOK, Kind: engine.LookupKindLLMsTxt, Target: req.Target,
+				CanonicalURL: "https://zod.dev/llms.txt", Title: "Zod llms.txt", Summary: "Docs", SourceEngine: "llms_txt",
+			}, nil
+		},
+	}
+	var ddgQuerySeen, ghQuerySeen string
+	var ghDomainsSeen []string
+	ghDocs := &fakeEngine{
+		id: "github", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalCode}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, q engine.Query) engine.Response {
+			ghQuerySeen = q.Query
+			ghDomainsSeen = q.IncludeDomains
+			return engine.Response{Status: engine.StatusOK, Hits: []engine.RawHit{{URL: "https://github.com/colinhacks/zod", Title: "colinhacks/zod"}}}
+		},
+	}
+	ddgDocs := &fakeEngine{
+		id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, q engine.Query) engine.Response {
+			ddgQuerySeen = q.Query
+			return engine.Response{Status: engine.StatusOK, Hits: []engine.RawHit{
+				{URL: "https://zod.dev/basics", Title: "Zod Docs"},
+				{URL: "https://noise.example/post", Title: "Noise"},
+			}}
+		},
+	}
+	pDocs := New(config.Default(), []engine.Engine{npmLookup, llmsEng, ghDocs, ddgDocs}, fakeNorm{}, nil, newFakeScheduler(), &fakeMetrics{}, nil)
+	docsRes, err := pDocs.Search(context.Background(), engine.Query{Query: "npm:zod", Vertical: engine.VerticalDocs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ddgQuerySeen != "zod" || ghQuerySeen != "zod" {
+		t.Fatalf("expected npm: prefix stripped for ddg (%q) and github (%q)", ddgQuerySeen, ghQuerySeen)
+	}
+	if len(ghDomainsSeen) != 0 {
+		t.Fatalf("github must not receive auto-derived docDomain IncludeDomains: %v", ghDomainsSeen)
+	}
+	if len(docsRes.Results) != 3 {
+		t.Fatalf("expected llms_txt + zod.dev + github results (3 total), got %+v", docsRes.Results)
+	}
+	sawLLMsTel := false
+	for _, tel := range docsRes.Engines {
+		if tel.Engine == "llms_txt" && tel.Status == engine.StatusOK && tel.ResultCount == 1 {
+			sawLLMsTel = true
+		}
+	}
+	if !sawLLMsTel {
+		t.Fatalf("expected llms_txt telemetry in Engines[]: %+v", docsRes.Engines)
+	}
+
+	// 3. Runtime web fallback when npm: short-circuit returns empty (P2-1).
+	fbRes, err := pDocs.Search(context.Background(), engine.Query{Query: "npm:zod", Vertical: engine.VerticalAuto})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fbRes.Status != engine.VerdictOK || len(fbRes.Results) == 0 {
+		t.Fatalf("expected runtime web fallback to succeed on empty npm: short-circuit, got %+v", fbRes)
+	}
+}
+
+func TestPipelineVerdictEmptyPlusFailLookupInvalidAndSpillParentSymlink(t *testing.T) {
+	// 1. VerdictPartial when 1 engine returns StatusEmpty and 1 returns StatusError (P2-2).
+	verdict, _ := computeVerdict([]engine.Telemetry{
+		{Engine: "ddg", Status: engine.StatusEmpty},
+		{Engine: "mwmbl", Status: engine.StatusError},
+	}, 0)
+	if verdict != engine.VerdictPartial {
+		t.Fatalf("computeVerdict(empty + error) = %q, want partial", verdict)
+	}
+
+	// 2. Lookup returns INVALID_REQUEST directly without tripping scheduler, and Acquire timeout calls ReleaseProbe (P1-3, P2-7, P2-9).
+	realSched := scheduler.New(1, 1, 1)
+	now := time.Now()
+	_ = now
+	for range 3 {
+		realSched.RecordOutcome("npm", engine.StatusBlocked, 0)
+	}
+	// Create scheduler with controllable clock so we can enter half_open cleanly.
+	clk := time.Unix(1_700_000_000, 0)
+	s2 := scheduler.New(1, 1, 1,
+		scheduler.WithNow(func() time.Time { return clk }),
+		scheduler.WithJitter(func(base time.Duration) time.Duration { return base }),
+	)
+	for range 3 {
+		s2.RecordOutcome("npm", engine.StatusBlocked, 0)
+	}
+	clk = clk.Add(30 * time.Second) // now half_open
+
+	npmInvalid := &fakeLookupEngine{
+		fakeEngine: fakeEngine{id: "npm", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalPackages}, enabled: true},
+		kinds:      []engine.LookupKind{engine.LookupKindPackage},
+		lookupFn: func(_ context.Context, _ engine.LookupRequest) (engine.LookupResult, error) {
+			return engine.LookupResult{}, serr.New(serr.CodeInvalidRequest, "invalid package name")
+		},
+	}
+	pLook := New(config.Default(), []engine.Engine{npmInvalid}, fakeNorm{}, nil, s2, &fakeMetrics{}, nil)
+	_, err := pLook.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindPackage, Ecosystem: "npm", Target: "."})
+	if code, ok := serr.CodeOf(err); !ok || code != serr.CodeInvalidRequest {
+		t.Fatalf("Lookup invalid target err = %v, want INVALID_REQUEST", err)
+	}
+	if ci := s2.Circuit("npm"); ci.State != "half_open" {
+		t.Fatalf("invalid request must not trip half_open circuit to open: %+v", ci)
+	}
+
+	// Local Acquire cancellation in Search releases half_open probe instead of tripping circuit.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ddgEng := &fakeEngine{id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true}
+	for range 3 {
+		s2.RecordOutcome("ddg", engine.StatusBlocked, 0)
+	}
+	clk = clk.Add(30 * time.Second) // ddg now half_open
+	pCancel := New(config.Default(), []engine.Engine{ddgEng}, fakeNorm{}, nil, s2, &fakeMetrics{}, nil)
+	pCancel.runSingleEngine(canceledCtx, engine.Query{Query: "test"}, ddgEng)
+	if ci := s2.Circuit("ddg"); ci.State != "half_open" {
+		t.Fatalf("local Acquire cancel must not trip half_open circuit: %+v", ci)
+	}
+	if ok, _ := s2.Allow("ddg"); !ok {
+		t.Fatalf("expected half_open probe released after local Acquire error")
+	}
+
+	// 3. ensureSafeSpillRoot refuses symlinked parent directories + ReapSpillDir prunes expired dirs (P2-5).
+	tmp := t.TempDir()
+	realParent := filepath.Join(tmp, "real-parent")
+	if err := os.MkdirAll(realParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symParent := filepath.Join(tmp, "sym-parent")
+	if err := os.Symlink(realParent, symParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureSafeSpillRoot(filepath.Join(symParent, "nested", "spill")); err == nil {
+		t.Fatalf("expected symlinked parent ancestor to be refused before MkdirAll")
+	}
+
+	reapRoot := filepath.Join(tmp, "reap-spill")
+	oldBatch := filepath.Join(reapRoot, "batch-20200101T000000Z-aaaa")
+	newBatch := filepath.Join(reapRoot, "batch-20990101T000000Z-bbbb")
+	if err := os.MkdirAll(oldBatch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(newBatch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(oldBatch, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	ReapSpillDir(reapRoot, 24*time.Hour, 256*1024*1024)
+	if _, err := os.Stat(oldBatch); !os.IsNotExist(err) {
+		t.Fatalf("expected expired spill dir to be reaped")
+	}
+	if _, err := os.Stat(newBatch); err != nil {
+		t.Fatalf("expected fresh spill dir to remain: %v", err)
 	}
 }

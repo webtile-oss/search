@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -36,20 +37,72 @@ func defaultLimit(maxResults, def, maxCap int) int {
 	return maxResults
 }
 
+func byokParseCap(q engine.Query, def, maxCap int) int {
+	limit := defaultLimit(q.MaxResults, def, maxCap)
+	if len(q.IncludeDomains) > 0 || len(q.ExcludeDomains) > 0 {
+		expanded := max(limit*2, 15)
+		if expanded > maxCap {
+			expanded = maxCap
+		}
+		return expanded
+	}
+	return limit
+}
+
+func buildScopedWebQuery(query string, includeDomains []string) string {
+	q := strings.TrimSpace(query)
+	if q == "" || len(includeDomains) == 0 || strings.Contains(strings.ToLower(q), "site:") {
+		return q
+	}
+	var domains []string
+	seen := make(map[string]bool, 5)
+	for _, raw := range includeDomains {
+		d := strings.ToLower(strings.TrimSpace(raw))
+		d = strings.TrimPrefix(d, "*.")
+		d = strings.TrimPrefix(d, ".")
+		if h, _, ok := strings.Cut(d, ":"); ok {
+			d = h
+		}
+		d = strings.TrimRight(d, ".")
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		domains = append(domains, d)
+		if len(domains) >= 5 {
+			break
+		}
+	}
+	if len(domains) == 0 {
+		return q
+	}
+	if len(domains) == 1 {
+		return q + " site:" + domains[0]
+	}
+	return q + " (site:" + strings.Join(domains, " OR site:") + ")"
+}
+
 func classifyHTTPOrDoerError(resp engine.HTTPResponse, err error, dur time.Duration, engineName string) (engine.Response, bool) {
 	if err != nil {
+		msg := serr.SanitizeErrorMessage(err.Error())
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return engine.Response{Status: engine.StatusTimeout, Reason: err.Error(), Duration: dur}, true
+			return engine.Response{Status: engine.StatusTimeout, Reason: msg, Duration: dur}, true
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return engine.Response{Status: engine.StatusTimeout, Reason: msg, Duration: dur}, true
 		}
 		if code, ok := serr.CodeOf(err); ok {
 			switch code {
 			case serr.CodeUpstreamTimeout:
-				return engine.Response{Status: engine.StatusTimeout, Reason: err.Error(), Duration: dur}, true
+				return engine.Response{Status: engine.StatusTimeout, Reason: msg, Duration: dur}, true
 			case serr.CodeRateLimited, serr.CodeQueueTimeout:
-				return engine.Response{Status: engine.StatusRateLimited, Reason: err.Error(), Duration: dur}, true
+				return engine.Response{Status: engine.StatusRateLimited, Reason: msg, Duration: dur}, true
+			case serr.CodeForbiddenHost, serr.CodeSSRFBlocked:
+				return engine.Response{Status: engine.StatusBlocked, Reason: msg, Duration: dur}, true
 			}
 		}
-		return engine.Response{Status: engine.StatusError, Reason: err.Error(), Duration: dur}, true
+		return engine.Response{Status: engine.StatusError, Reason: msg, Duration: dur}, true
 	}
 
 	switch {
@@ -66,7 +119,7 @@ func classifyHTTPOrDoerError(resp engine.HTTPResponse, err error, dur time.Durat
 			RetryAfter: parseRetryAfter(resp.Headers),
 			Duration:   dur,
 		}, true
-	case resp.StatusCode < 200 || resp.StatusCode >= 400:
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return engine.Response{
 			Status:   engine.StatusError,
 			Reason:   fmt.Sprintf("unexpected HTTP %d from %s", resp.StatusCode, engineName),

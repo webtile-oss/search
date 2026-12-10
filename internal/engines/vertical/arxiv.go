@@ -76,9 +76,13 @@ func (a *ArXiv) Search(ctx context.Context, q engine.Query) engine.Response {
 	}
 	maxRes := normalizeMaxResults(q.MaxResults)
 	params := url.Values{}
-	params.Set("search_query", "all:"+queryStr)
-	params.Set("start", "0")
-	params.Set("max_results", strconv.Itoa(maxRes))
+	if arxivID, ok := normalizeArXivID(queryStr); ok {
+		params.Set("id_list", arxivID)
+	} else {
+		params.Set("search_query", "all:"+queryStr)
+		params.Set("start", "0")
+		params.Set("max_results", strconv.Itoa(maxRes))
+	}
 	reqURL := "https://" + arxivHost + "/api/query?" + params.Encode()
 
 	resp, status, reason, dur := doGet(ctx, a.base.doer, reqURL, []string{arxivHost}, a.base.defaultHeaders("application/atom+xml"), 0, false)

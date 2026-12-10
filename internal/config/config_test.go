@@ -3,8 +3,11 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestDefaultAndValidate(t *testing.T) {
@@ -40,13 +43,39 @@ func TestDefaultAndValidate(t *testing.T) {
 	if err := byokSock.Validate(); err != nil {
 		t.Fatalf("socket-only with BYOK key should validate: %v", err)
 	}
+
+	// ValidateBase succeeds for BYOK without auth token, while ValidateListener fails.
+	if err := byokNoAuth.ValidateBase(); err != nil {
+		t.Fatalf("ValidateBase should ignore TCP listener auth: %v", err)
+	}
+	if err := byokNoAuth.ValidateListener(); err == nil {
+		t.Fatalf("ValidateListener must reject BYOK TCP without auth token")
+	}
+
+	// Bad listen format must fail ValidateListener.
+	badListen := cfg
+	badListen.ListenAddr = "not-host-port"
+	badListen.AuthToken = "tok"
+	if err := badListen.ValidateListener(); err == nil {
+		t.Fatalf("expected invalid ListenAddr format to fail")
+	}
+
+	// ContactEmail CR/LF injection must fail ValidateBase.
+	badEmail := cfg
+	badEmail.ContactEmail = "ops@example.com\r\nX-Evil: 1"
+	if err := badEmail.ValidateBase(); err == nil {
+		t.Fatalf("expected CR/LF in ContactEmail to fail ValidateBase")
+	}
 }
 
 func TestLoadCredentialsFilePermissionsAndParsing(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	p := filepath.Join(dir, "credentials.toml")
-	content := "# comment\ngithub_token = \"ghp_test\"\nsearxng_url = 'http://127.0.0.1:8080'\n"
+	content := "# comment\n" +
+		"github_token = \"ghp_test#frag\" # inline comment\n" +
+		"searxng_url = 'http://127.0.0.1:8080' # literal inline comment\n" +
+		"exa_api_key = \"exa_key\"#tight comment\n"
 	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +83,7 @@ func TestLoadCredentialsFilePermissionsAndParsing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCredentialsFile 0600 failed: %v", err)
 	}
-	if creds.GitHubToken != "ghp_test" || creds.SearXNGURL != "http://127.0.0.1:8080" {
+	if creds.GitHubToken != "ghp_test#frag" || creds.SearXNGURL != "http://127.0.0.1:8080" || creds.ExaAPIKey != "exa_key" {
 		t.Fatalf("unexpected creds: %+v", creds)
 	}
 
@@ -63,9 +92,28 @@ func TestLoadCredentialsFilePermissionsAndParsing(t *testing.T) {
 		if err := os.WriteFile(loose, []byte(content), 0o644); err != nil { //nolint:gosec // Intentionally testing 0644 permission rejection.
 			t.Fatal(err)
 		}
+		if err := os.Chmod(loose, 0o644); err != nil { //nolint:gosec // Override host umask (e.g. 0077) to verify 0644 rejection.
+			t.Fatal(err)
+		}
 		if _, err := LoadCredentialsFile(loose); err == nil {
 			t.Fatalf("expected 0644 credentials file to be rejected")
 		}
+
+		sym := filepath.Join(dir, "sym.toml")
+		if err := os.Symlink(p, sym); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadCredentialsFile(sym); err == nil {
+			t.Fatalf("expected symlinked credentials file to be rejected")
+		}
+	}
+
+	big := filepath.Join(dir, "big.toml")
+	if err := os.WriteFile(big, []byte(strings.Repeat("# a\n", 40000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCredentialsFile(big); err == nil {
+		t.Fatalf("expected oversized credentials file to be rejected")
 	}
 }
 
@@ -80,9 +128,127 @@ func TestSecurityFingerprintChangesOnKeyOrEgress(t *testing.T) {
 	if a.SecurityFingerprint() == b.SecurityFingerprint() {
 		t.Fatalf("egress change must alter fingerprint")
 	}
+
 	c := Default()
 	c.Credentials.ExaAPIKey = "secret-1"
+	c.Credentials.Sources = map[string]string{"exa": "env"}
 	if a.SecurityFingerprint() == c.SecurityFingerprint() {
-		t.Fatalf("credential change must alter fingerprint")
+		t.Fatalf("credential addition must alter fingerprint")
+	}
+
+	// Secret value change with identical key name and source must NOT alter fingerprint (SPEC §3.2).
+	cSame := Default()
+	cSame.Credentials.ExaAPIKey = "different-secret-value-2"
+	cSame.Credentials.Sources = map[string]string{"exa": "env"}
+	if c.SecurityFingerprint() != cSame.SecurityFingerprint() {
+		t.Fatalf("changing secret value alone must not affect fingerprint")
+	}
+
+	// Changing credential provenance/source must alter fingerprint.
+	cSrc := Default()
+	cSrc.Credentials.ExaAPIKey = "secret-1"
+	cSrc.Credentials.Sources = map[string]string{"exa": "credentials.toml"}
+	if c.SecurityFingerprint() == cSrc.SecurityFingerprint() {
+		t.Fatalf("changing credential source must alter fingerprint")
+	}
+
+	// Changing WGConfigPath must alter fingerprint.
+	d := Default()
+	d.WGConfigPath = "/etc/wireguard/other.conf"
+	if a.SecurityFingerprint() == d.SecurityFingerprint() {
+		t.Fatalf("changing WGConfigPath must alter fingerprint")
+	}
+}
+
+func TestConfigTOMLLayeringSaveAndEnvOverrides(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "webtile", "search", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tomlBody := `# Webtile Search config
+egress = "wireguard" # inline comment
+tls_profile = "firefox"
+allow_private = true
+cache_mb = 32
+cache_ttl_web = "10m"
+cache_ttl_vertical = "45m"
+max_body_mb = 8
+daemon_idle = "15m"
+contact_email = "team@example.com"
+allowed_hosts = ["alpha.local", "beta.local"]
+log_queries = true
+spill_dir = "/tmp/spill-custom"
+enable_gdelt = true
+marginalia_public = true
+github_token_source = "env"
+update_check = "on"
+`
+	if err := os.WriteFile(cfgPath, []byte(tomlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test SaveConfigKey updates existing key cleanly while preserving others.
+	if err := SaveConfigKey(cfgPath, "egress", "direct"); err != nil {
+		t.Fatalf("SaveConfigKey update failed: %v", err)
+	}
+	if err := SaveConfigKey(cfgPath, "listen", "127.0.0.1:4999"); err != nil {
+		t.Fatalf("SaveConfigKey append failed: %v", err)
+	}
+
+	// Load via LoadFromEnv with XDG_CONFIG_HOME / WEBTILE_SEARCH_CONFIG_FILE and env overrides.
+	t.Setenv("WEBTILE_SEARCH_CONFIG_FILE", cfgPath)
+	t.Setenv("WEBTILE_SEARCH_CREDENTIALS_FILE", filepath.Join(dir, "missing-creds.toml"))
+	t.Setenv("WEBTILE_SEARCH_ALLOWED_HOSTS", "env1.local, env2.local")
+	t.Setenv("WEBTILE_SEARCH_LOG_QUERIES", "false")
+	t.Setenv("WEBTILE_SEARCH_SPILL_DIR", filepath.Join(dir, "env-spill"))
+	t.Setenv("WEBTILE_SEARCH_MAX_BODY_MB", "12")
+	t.Setenv("WEBTILE_SEARCH_CACHE_TTL_VERTICAL", "20m")
+
+	loaded, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv failed: %v", err)
+	}
+	if loaded.Egress != EgressDirect {
+		t.Fatalf("Egress = %q, want direct (from SaveConfigKey)", loaded.Egress)
+	}
+	if loaded.ListenAddr != "127.0.0.1:4999" {
+		t.Fatalf("ListenAddr = %q, want 127.0.0.1:4999", loaded.ListenAddr)
+	}
+	if loaded.TLSProfile != TLSProfileFirefox || !loaded.AllowPrivate || loaded.CacheMB != 32 {
+		t.Fatalf("config.toml values not applied: %+v", loaded)
+	}
+	if loaded.CacheTTLWeb != 10*time.Minute || loaded.DaemonIdle != 15*time.Minute {
+		t.Fatalf("config.toml durations mismatch: web=%v idle=%v", loaded.CacheTTLWeb, loaded.DaemonIdle)
+	}
+	if !loaded.EnableGDELT || !loaded.MarginaliaPublic || loaded.GitHubTokenSrc != GitHubTokenSourceEnv || loaded.UpdateCheckEnv != "on" {
+		t.Fatalf("config.toml flags mismatch: %+v", loaded)
+	}
+	if !reflect.DeepEqual(loaded.AllowedHosts, []string{"env1.local", "env2.local"}) {
+		t.Fatalf("AllowedHosts = %v, want [env1.local env2.local]", loaded.AllowedHosts)
+	}
+	if loaded.LogQueries {
+		t.Fatalf("expected WEBTILE_SEARCH_LOG_QUERIES=false to override config.toml")
+	}
+	if loaded.SpillDir != filepath.Join(dir, "env-spill") {
+		t.Fatalf("SpillDir = %q", loaded.SpillDir)
+	}
+	if loaded.MaxBodyMB != 12 || loaded.CacheTTLVertical != 20*time.Minute {
+		t.Fatalf("env overrides failed: maxBodyMB=%d ttlVert=%v", loaded.MaxBodyMB, loaded.CacheTTLVertical)
+	}
+
+	if runtime.GOOS != "windows" {
+		// Symlinked config.toml must be refused.
+		symCfg := filepath.Join(dir, "sym-config.toml")
+		if err := os.Symlink(cfgPath, symCfg); err != nil {
+			t.Fatal(err)
+		}
+		var dst Config
+		if err := LoadConfigFile(&dst, symCfg); err == nil {
+			t.Fatalf("expected symlinked config.toml to be refused")
+		}
+		if err := SaveConfigKey(symCfg, "egress", "direct"); err == nil {
+			t.Fatalf("expected SaveConfigKey to refuse symlinked target")
+		}
 	}
 }

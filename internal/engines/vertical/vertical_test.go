@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -907,5 +908,103 @@ func TestStatusMappingsAcrossEngines(t *testing.T) {
 				t.Errorf("RetryAfter = %v, want %v", res.RetryAfter, tc.wantRetry)
 			}
 		})
+	}
+}
+
+func TestExactDOIArXivEcoPrefixesDotRejectionAndSecretRedaction(t *testing.T) {
+	t.Parallel()
+
+	// 1. arXiv Search with exact ID sends id_list=.
+	var arxivURL string
+	ax := vertical.NewArXiv(&mockDoer{handler: func(req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		arxivURL = req.URL
+		return engine.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>`)}, nil
+	}}, baseTestConfig())
+	ax.Search(context.Background(), engine.Query{Query: "arXiv:2401.12345v2"})
+	if !strings.Contains(arxivURL, "id_list=2401.12345v2") || strings.Contains(arxivURL, "search_query=") {
+		t.Fatalf("arXiv exact ID search URL = %q, want id_list=2401.12345v2", arxivURL)
+	}
+
+	// 2. OpenAlex Search with exact DOI hits free singleton endpoint and returns StatusEmpty on 404.
+	var oaURL string
+	oaStatus := http.StatusOK
+	oa := vertical.NewOpenAlex(&mockDoer{handler: func(req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		oaURL = req.URL
+		if oaStatus == http.StatusNotFound {
+			return engine.HTTPResponse{StatusCode: http.StatusNotFound}, nil
+		}
+		return engine.HTTPResponse{
+			StatusCode: http.StatusOK,
+			Body:       []byte(`{"id":"https://openalex.org/W1","doi":"https://doi.org/10.1038/nature12373","title":"Paper"}`),
+		}, nil
+	}}, baseTestConfig())
+	srOA := oa.Search(context.Background(), engine.Query{Query: "doi:10.1038/nature12373"})
+	if srOA.Status != engine.StatusOK || len(srOA.Hits) != 1 || !strings.Contains(oaURL, "/works/https://doi.org/10.1038/nature12373") {
+		t.Fatalf("OpenAlex DOI search = %+v url=%q", srOA, oaURL)
+	}
+	oaStatus = http.StatusNotFound
+	if srOA404 := oa.Search(context.Background(), engine.Query{Query: "10.1038/nature12373"}); srOA404.Status != engine.StatusEmpty {
+		t.Fatalf("OpenAlex DOI 404 status = %q, want empty", srOA404.Status)
+	}
+
+	// 3. Ecosystem prefixes stripped in npm/crates/gopkg Search.
+	var seenNPM, seenCrates, seenGo string
+	npm := vertical.NewNPM(&mockDoer{handler: func(req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		seenNPM = req.URL
+		return engine.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"objects":[]}`)}, nil
+	}}, baseTestConfig())
+	npm.Search(context.Background(), engine.Query{Query: "npm:zod"})
+	if u, _ := url.Parse(seenNPM); u.Query().Get("text") != "zod" {
+		t.Fatalf("npm stripped query = %q, want zod", u.Query().Get("text"))
+	}
+
+	cr := vertical.NewCrates(&mockDoer{handler: func(req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		seenCrates = req.URL
+		return engine.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"crates":[]}`)}, nil
+	}}, baseTestConfig())
+	cr.Search(context.Background(), engine.Query{Query: "cargo:serde"})
+	if u, _ := url.Parse(seenCrates); u.Query().Get("q") != "serde" {
+		t.Fatalf("crates stripped query = %q, want serde", u.Query().Get("q"))
+	}
+
+	gp := vertical.NewGoPkg(&mockDoer{handler: func(req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		seenGo = req.URL
+		return engine.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"results":[]}`)}, nil
+	}}, baseTestConfig())
+	gp.Search(context.Background(), engine.Query{Query: "go:golang.org/x/net"})
+	if u, _ := url.Parse(seenGo); u.Query().Get("q") != "golang.org/x/net" {
+		t.Fatalf("gopkg stripped query = %q, want golang.org/x/net", u.Query().Get("q"))
+	}
+
+	// 4. Reject "." and ".." in npm.Lookup and pypi.Lookup with CodeInvalidRequest.
+	py := vertical.NewPyPI(newMockDoer(nil), baseTestConfig())
+	for _, badTarget := range []string{".", "..", "@scope/.."} {
+		_, err := npm.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindPackage, Ecosystem: "npm", Target: badTarget})
+		if code, ok := serr.CodeOf(err); !ok || code != serr.CodeInvalidRequest {
+			t.Fatalf("npm.Lookup(%q) err = %v, want INVALID_REQUEST", badTarget, err)
+		}
+	}
+	for _, badTarget := range []string{".", ".."} {
+		_, err := py.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindPackage, Ecosystem: "pypi", Target: badTarget})
+		if code, ok := serr.CodeOf(err); !ok || code != serr.CodeInvalidRequest {
+			t.Fatalf("pypi.Lookup(%q) err = %v, want INVALID_REQUEST", badTarget, err)
+		}
+	}
+
+	// 5. OpenAlex (api_key=...) and StackExchange (key=...) transport errors NEVER leak secrets in Reason.
+	cfgSec := baseTestConfig()
+	cfgSec.Credentials.OpenAlexAPIKey = "oa-secret-999"
+	cfgSec.Credentials.StackAppsKey = "se-secret-888"
+	oaSec := vertical.NewOpenAlex(&mockDoer{handler: func(req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		return engine.HTTPResponse{}, &url.Error{Op: "Get", URL: req.URL, Err: errors.New("dial failed for " + req.URL)}
+	}}, cfgSec)
+	if r := oaSec.Search(context.Background(), engine.Query{Query: "quantum"}); strings.Contains(r.Reason, "oa-secret-999") {
+		t.Fatalf("OpenAlex leaked api_key in Reason: %q", r.Reason)
+	}
+	seSec := vertical.NewStackExchange(&mockDoer{handler: func(req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		return engine.HTTPResponse{}, &url.Error{Op: "Get", URL: req.URL, Err: errors.New("dial failed for " + req.URL)}
+	}}, cfgSec)
+	if r := seSec.Search(context.Background(), engine.Query{Query: "go"}); strings.Contains(r.Reason, "se-secret-888") {
+		t.Fatalf("StackExchange leaked key in Reason: %q", r.Reason)
 	}
 }

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -266,5 +267,120 @@ func TestDoSingleflightCancelSafety(t *testing.T) {
 	}
 	if !errors.Is(err3, context.Canceled) || !fnCanceled.Load() {
 		t.Fatalf("all-cancel failed: err=%v fnCanceled=%v", err3, fnCanceled.Load())
+	}
+}
+
+func TestHalfOpenProbeReleaseAndSafetyExpiry(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := New(10, 10, 2,
+		WithNow(func() time.Time { return now }),
+		WithJitter(func(base time.Duration) time.Duration { return base }),
+	)
+
+	// Open the circuit.
+	for range 3 {
+		s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+	}
+	now = now.Add(30 * time.Second)
+	if ok, _ := s.Allow("ddg"); !ok {
+		t.Fatal("expected half-open probe allowed")
+	}
+	if ok, _ := s.Allow("ddg"); ok {
+		t.Fatal("expected concurrent half-open probe denied while in-flight")
+	}
+
+	// Releasing probe (e.g. local Acquire timeout) must clear probeInFlight without recording failure.
+	s.ReleaseProbe("ddg")
+	if c := s.Circuit("ddg"); c.State != "half_open" {
+		t.Fatalf("expected state to remain half_open after ReleaseProbe, got %+v", c)
+	}
+	if ok, _ := s.Allow("ddg"); !ok {
+		t.Fatal("expected probe allowed again immediately after ReleaseProbe")
+	}
+
+	// Leaked probe expires after probeSafetyExpiry (60s) so engine cannot permanently wedge.
+	now = now.Add(60 * time.Second)
+	if ok, _ := s.Allow("ddg"); !ok {
+		t.Fatal("expected leaked half-open probe to expire after 60s")
+	}
+}
+
+func TestStackExchangeOKBackoffAnd30mLadderConsistency(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := New(10, 10, 2,
+		WithNow(func() time.Time { return now }),
+		WithJitter(func(base time.Duration) time.Duration { return base }),
+	)
+
+	// HTTP 200 with backoff=12s must enforce retryUntil while keeping circuit closed.
+	s.RecordOutcome("stackexchange", engine.StatusOK, 12*time.Second)
+	if c := s.Circuit("stackexchange"); c.State != "closed" || c.CooldownRemaining != 12*time.Second {
+		t.Fatalf("Circuit after OK+backoff = %+v, want closed with 12s CooldownRemaining", c)
+	}
+	if ok, retry := s.Allow("stackexchange"); ok || retry != 12*time.Second {
+		t.Fatalf("Allow after OK+backoff = (%v, %v), want (false, 12s)", ok, retry)
+	}
+	now = now.Add(12 * time.Second)
+	if ok, _ := s.Allow("stackexchange"); !ok {
+		t.Fatal("expected Allow after backoff elapsed")
+	}
+	s.RecordOutcome("stackexchange", engine.StatusOK, 0)
+	if c := s.Circuit("stackexchange"); c.CooldownRemaining != 0 {
+		t.Fatalf("expected CooldownRemaining cleared on OK without backoff, got %+v", c)
+	}
+
+	// Backoff ladder climbs all the way to 30m (1800s).
+	for range 3 {
+		s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+	}
+	wantDurations := []time.Duration{
+		30 * time.Second,
+		60 * time.Second,
+		120 * time.Second,
+		300 * time.Second,
+		600 * time.Second,
+		1200 * time.Second,
+		1800 * time.Second,
+		1800 * time.Second,
+	}
+	for i, want := range wantDurations {
+		c := s.Circuit("ddg")
+		if c.State != "open" || c.CooldownRemaining != want {
+			t.Fatalf("step %d: circuit = %+v, want open %v", i, c, want)
+		}
+		now = now.Add(want)
+		if ok, _ := s.Allow("ddg"); !ok {
+			t.Fatalf("step %d: expected probe allowed after %v", i, want)
+		}
+		if i < len(wantDurations)-1 {
+			s.RecordOutcome("ddg", engine.StatusError, 0)
+		}
+	}
+
+	// RetryAfter > maxBackoff clamps to 30m and Circuit() matches Allow().
+	s.RecordOutcome("se2", engine.StatusRateLimited, 2*time.Hour)
+	c2 := s.Circuit("se2")
+	if c2.CooldownRemaining != 30*time.Minute {
+		t.Fatalf("clamped CooldownRemaining = %v, want 30m", c2.CooldownRemaining)
+	}
+	if ok, retry := s.Allow("se2"); ok || retry != 30*time.Minute {
+		t.Fatalf("Allow clamped = (%v, %v), want (false, 30m)", ok, retry)
+	}
+}
+
+func TestDoSingleflightPanicRecovery(t *testing.T) {
+	s := New(4, 4, 2)
+	_, err := s.DoSingleflight(context.Background(), "panic-key", func(context.Context) (any, error) {
+		panic("boom")
+	})
+	if err == nil || !strings.Contains(err.Error(), "singleflight panic") {
+		t.Fatalf("expected panic converted to error, got %v", err)
+	}
+	// Flight entry must have been removed so subsequent calls with the same key run normally.
+	val, err := s.DoSingleflight(context.Background(), "panic-key", func(context.Context) (any, error) {
+		return "recovered", nil
+	})
+	if err != nil || val != "recovered" {
+		t.Fatalf("subsequent DoSingleflight = (%v, %v), want (recovered, nil)", val, err)
 	}
 }

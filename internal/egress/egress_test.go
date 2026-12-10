@@ -168,4 +168,77 @@ func TestCheckDuplicateWGKeys(t *testing.T) {
 			t.Fatal("duplicate output leaked private key")
 		}
 	}
+
+	// Distinct PrivateKeys sharing the exact same [Peer] PublicKey must produce ZERO duplicate warnings.
+	peerBase := t.TempDir()
+	privA := genTestKey(t)
+	privB := genTestKey(t)
+	sharedPeerPub := genTestKey(t)
+	for _, tc := range []struct {
+		product string
+		priv    string
+	}{
+		{"scrape", privA},
+		{"search", privB},
+	} {
+		dir := filepath.Join(peerBase, "webtile", tc.product)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		p := filepath.Join(dir, "wg.conf")
+		if err := os.WriteFile(p, []byte(sampleWGConfig(tc.priv, sharedPeerPub)), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+	peerDups, err := CheckDuplicateWGKeys(peerBase)
+	if err != nil {
+		t.Fatalf("CheckDuplicateWGKeys shared peer pub failed: %v", err)
+	}
+	if len(peerDups) != 0 {
+		t.Fatalf("distinct PrivateKeys with shared Peer PublicKey produced false duplicate warnings: %v", peerDups)
+	}
+
+	// Verify 0644 files are ignored by hashWGConfigPrivateKey on Unix.
+	if runtime.GOOS != "windows" {
+		looseDir := t.TempDir()
+		for _, product := range []string{"scrape", "search"} {
+			dir := filepath.Join(looseDir, "webtile", product)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			p := filepath.Join(dir, "wg.conf")
+			if err := os.WriteFile(p, []byte(sampleWGConfig(sharedPriv, pub)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o644); err != nil { //nolint:gosec // Deliberate loose permissions to verify rejection.
+				t.Fatal(err)
+			}
+		}
+		looseDups, err := CheckDuplicateWGKeys(looseDir)
+		if err != nil {
+			t.Fatalf("CheckDuplicateWGKeys loose failed: %v", err)
+		}
+		if len(looseDups) != 0 {
+			t.Fatalf("expected 0644 wg.conf files to be ignored, got %v", looseDups)
+		}
+	}
+}
+
+func TestNewWireGuardControllerZerosPrivateKey(t *testing.T) {
+	priv := genTestKey(t)
+	pub := genTestKey(t)
+	cfg, err := ParseWireGuardConfig(strings.NewReader(sampleWGConfig(priv, pub)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := NewWireGuardController(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("NewWireGuardController failed: %v", err)
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	var zeros [32]byte
+	if cfg.PrivateKey.b != zeros {
+		t.Fatalf("expected cfg.PrivateKey to be zeroed after NewWireGuardController")
+	}
 }

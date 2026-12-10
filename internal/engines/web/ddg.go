@@ -79,7 +79,7 @@ func (d *DDG) Search(ctx context.Context, q engine.Query) engine.Response {
 	}
 
 	form := url.Values{}
-	form.Set("q", q.Query)
+	form.Set("q", buildScopedWebQuery(q.Query, q.IncludeDomains))
 	if df := ddgTimeRange(q.TimeRange); df != "" {
 		form.Set("df", df)
 	}
@@ -125,7 +125,7 @@ func (d *DDG) Search(ctx context.Context, q engine.Query) engine.Response {
 			RetryAfter: parseRetryAfter(resp.Headers),
 			Duration:   dur,
 		}
-	case resp.StatusCode < 200 || resp.StatusCode >= 400:
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return engine.Response{
 			Status:   engine.StatusError,
 			Reason:   fmt.Sprintf("unexpected HTTP %d", resp.StatusCode),
@@ -134,8 +134,8 @@ func (d *DDG) Search(ctx context.Context, q engine.Query) engine.Response {
 	}
 
 	hits, status, reason := ParseDDGHTML(resp.Body)
-	if q.MaxResults > 0 && len(hits) > q.MaxResults {
-		hits = hits[:q.MaxResults]
+	if limit := webParseCap(q); limit > 0 && len(hits) > limit {
+		hits = hits[:limit]
 	}
 	return engine.Response{
 		Status:   status,
@@ -162,11 +162,6 @@ func ddgTimeRange(tr engine.TimeRange) string {
 
 // ParseDDGHTML parses DuckDuckGo HTML search responses and detects CAPTCHA blocks and DOM drift (M3).
 func ParseDDGHTML(body []byte) (hits []engine.RawHit, status engine.Status, reason string) {
-	lower := strings.ToLower(string(body))
-	if containsDDGBlockMarker(lower) {
-		return nil, engine.StatusBlocked, "DuckDuckGo anomaly or CAPTCHA challenge detected"
-	}
-
 	doc, err := html.Parse(bytes.NewReader(body))
 	if err != nil {
 		return nil, engine.StatusParseDrift, fmt.Sprintf("HTML parse error: %v", err)
@@ -197,6 +192,10 @@ func ParseDDGHTML(body []byte) (hits []engine.RawHit, status engine.Status, reas
 	if len(parsedHits) > 0 {
 		return parsedHits, engine.StatusOK, ""
 	}
+	lower := strings.ToLower(string(body))
+	if containsDDGBlockMarker(lower) {
+		return nil, engine.StatusBlocked, "DuckDuckGo anomaly or CAPTCHA challenge detected"
+	}
 	if hasNoResultsMarker || strings.Contains(lower, "no results") {
 		return nil, engine.StatusEmpty, "no results"
 	}
@@ -209,8 +208,11 @@ func ParseDDGHTML(body []byte) (hits []engine.RawHit, status engine.Status, reas
 func containsDDGBlockMarker(lower string) bool {
 	return strings.Contains(lower, "anomaly-modal") ||
 		strings.Contains(lower, "bots use duckduckgo too") ||
-		strings.Contains(lower, "captcha") ||
-		strings.Contains(lower, "please complete the following challenge")
+		strings.Contains(lower, "challenge-form") ||
+		strings.Contains(lower, "please complete the following challenge") ||
+		strings.Contains(lower, "sorry, but this didn't work") ||
+		strings.Contains(lower, "cc=botnet") ||
+		strings.Contains(lower, "anomaly.js")
 }
 
 func isDDGResultContainer(n *html.Node) bool {

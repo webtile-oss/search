@@ -59,10 +59,24 @@ type Client struct {
 	version         string
 	defaultMaxBytes int64
 	stdSender       sender
+	publicStdSender sender
 	tierBSender     sender
 	tierBIdentity   http.Header
 	pinnedSender    sender
 	pinnedHostErr   error
+}
+
+type forcePublicOnlyKey struct{}
+
+// WithForcePublicOnly marks ctx so Client.Do enforces a public-only PinnedDialer (AllowPrivate=false)
+// regardless of global cfg.AllowPrivate.
+func WithForcePublicOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forcePublicOnlyKey{}, true)
+}
+
+func isForcePublicOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(forcePublicOnlyKey{}).(bool)
+	return v
 }
 
 var _ engine.HTTPDoer = (*Client)(nil)
@@ -94,6 +108,11 @@ func NewContext(ctx context.Context, cfg config.Config, egressCtrl engine.Egress
 	pinnedDialer := netutil.NewPinnedDialer(cachedResolver, egressCtrl, cfg.AllowPrivate)
 
 	stdS := newStdSender(pinnedDialer)
+	publicStdS := stdS
+	if cfg.AllowPrivate {
+		publicDialer := netutil.NewPinnedDialer(cachedResolver, egressCtrl, false)
+		publicStdS = newStdSender(publicDialer)
+	}
 
 	var tierBS sender
 	var tierBIdent http.Header
@@ -124,6 +143,7 @@ func NewContext(ctx context.Context, cfg config.Config, egressCtrl engine.Egress
 		version:         o.version,
 		defaultMaxBytes: maxBytes,
 		stdSender:       stdS,
+		publicStdSender: publicStdS,
 		tierBSender:     tierBS,
 		tierBIdentity:   tierBIdent,
 	}
@@ -151,6 +171,9 @@ func NewContext(ctx context.Context, cfg config.Config, egressCtrl engine.Egress
 func (c *Client) Close() {
 	if c.stdSender != nil {
 		c.stdSender.Close()
+	}
+	if c.publicStdSender != nil && c.publicStdSender != c.stdSender {
+		c.publicStdSender.Close()
 	}
 	if c.tierBSender != nil && c.tierBSender != c.stdSender {
 		c.tierBSender.Close()
@@ -181,9 +204,14 @@ func (c *Client) Do(ctx context.Context, req engine.HTTPRequest) (engine.HTTPRes
 		maxBytes = c.defaultMaxBytes
 	}
 
-	noRedirects := req.NoRedirects || req.Tier == engine.TierC
+	forcePublic := isForcePublicOnly(ctx)
+	if forcePublic && req.PinnedHost {
+		return engine.HTTPResponse{}, serr.New(serr.CodeSSRFBlocked, "pinned host is forbidden for public-only requests")
+	}
 
-	s, headers, err := c.selectTransport(req)
+	noRedirects := req.NoRedirects || req.Tier == engine.TierC || hasCredentialHeaders(req.Headers)
+
+	s, headers, err := c.selectTransport(req, forcePublic)
 	if err != nil {
 		return engine.HTTPResponse{}, err
 	}
@@ -227,7 +255,10 @@ func (c *Client) Do(ctx context.Context, req engine.HTTPRequest) (engine.HTTPRes
 			if !netutil.HostAllowed(next.Hostname(), req.AllowedHosts) {
 				return engine.HTTPResponse{}, serr.New(serr.CodeForbiddenHost, "redirect host "+next.Hostname()+" is not in engine allowlist")
 			}
-			if !strings.EqualFold(current.Hostname(), next.Hostname()) {
+			if strings.EqualFold(current.Scheme, "https") && strings.EqualFold(next.Scheme, "http") && hasSensitiveHeaders(headers) {
+				return engine.HTTPResponse{}, serr.New(serr.CodeForbiddenHost, "refusing HTTPS to HTTP downgrade redirect with sensitive headers")
+			}
+			if !strings.EqualFold(current.Hostname(), next.Hostname()) || !strings.EqualFold(current.Scheme, next.Scheme) {
 				stripSensitiveHeaders(headers)
 			}
 			if resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusSeeOther {
@@ -260,14 +291,23 @@ func (c *Client) Do(ctx context.Context, req engine.HTTPRequest) (engine.HTTPRes
 	}
 }
 
-func (c *Client) selectTransport(req engine.HTTPRequest) (sender, http.Header, error) {
+func (c *Client) selectTransport(req engine.HTTPRequest, forcePublic bool) (sender, http.Header, error) {
 	switch req.Tier {
 	case "", engine.TierA:
+		if forcePublic && c.publicStdSender != nil {
+			return c.publicStdSender, c.tierAHeaders(req.Headers), nil
+		}
 		return c.stdSender, c.tierAHeaders(req.Headers), nil
 	case engine.TierB:
+		if forcePublic && c.cfg.AllowPrivate && c.publicStdSender != nil {
+			return c.publicStdSender, c.tierBHeaders(req.Headers), nil
+		}
 		return c.tierBSender, c.tierBHeaders(req.Headers), nil
 	case engine.TierC:
 		s := c.stdSender
+		if forcePublic && c.publicStdSender != nil {
+			s = c.publicStdSender
+		}
 		if req.PinnedHost {
 			if c.pinnedSender == nil {
 				return nil, nil, c.pinnedHostErr
@@ -317,11 +357,21 @@ func mergeCallerHeaders(dst, caller http.Header) {
 }
 
 func readResponseBody(resp *http.Response, maxBytes int64) ([]byte, error) {
-	encoding := resp.Header.Get("Content-Encoding")
+	encoding := strings.Join(headerValuesFold(resp.Header, "Content-Encoding"), ",")
 	if strings.TrimSpace(encoding) == "" && resp.ContentLength > maxBytes {
 		return nil, serr.New(serr.CodeBodyTooLarge, "response Content-Length exceeds limit")
 	}
 	return readBoundedBody(resp.Body, encoding, maxBytes)
+}
+
+func headerValuesFold(h http.Header, target string) []string {
+	var out []string
+	for k, vals := range h {
+		if strings.EqualFold(k, target) {
+			out = append(out, vals...)
+		}
+	}
+	return out
 }
 
 func newStdSender(dialer netutil.ContextDialer) sender {
@@ -350,7 +400,10 @@ func newTLSSender(profile profiles.ClientProfile, dialer netutil.ContextDialer) 
 		tlsclient.WithNotFollowRedirects(),
 		tlsclient.WithDisableHttp3(),
 		tlsclient.WithTimeoutMilliseconds(0),
-		tlsclient.WithTransportOptions(&tlsclient.TransportOptions{IdleConnTimeout: &idle}),
+		tlsclient.WithTransportOptions(&tlsclient.TransportOptions{
+			IdleConnTimeout:    &idle,
+			DisableCompression: true,
+		}),
 	)
 	if err != nil {
 		return nil, err
@@ -458,13 +511,56 @@ func isRedirectStatus(code int) bool {
 	}
 }
 
+func hasCredentialHeaders(h http.Header) bool {
+	for k, vals := range h {
+		if len(vals) == 0 {
+			continue
+		}
+		switch strings.ToLower(k) {
+		case "authorization", "api-key", "x-api-key", "x-subscription-token":
+			for _, v := range vals {
+				if strings.TrimSpace(v) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasSensitiveHeaders(h http.Header) bool {
+	if hasCredentialHeaders(h) {
+		return true
+	}
+	for k, vals := range h {
+		if strings.EqualFold(k, "Cookie") && len(vals) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func stripSensitiveHeaders(h http.Header) {
-	for _, key := range []string{"Authorization", "Cookie", "X-Api-Key", "X-Subscription-Token", "Api-Key"} {
-		h.Del(key)
+	for k := range h {
+		switch strings.ToLower(k) {
+		case "authorization", "cookie", "x-api-key", "x-subscription-token", "api-key":
+			delete(h, k)
+		}
 	}
 }
 
+// SanitizeError strips URL query/fragment/userinfo and secret query parameters from transport errors.
+func SanitizeError(err error) error {
+	return serr.SanitizeError(err)
+}
+
+// SanitizeErrorMessage strips URL query/fragment/userinfo and secret query parameters from error text.
+func SanitizeErrorMessage(msg string) string {
+	return serr.SanitizeErrorMessage(msg)
+}
+
 func classifyError(ctx context.Context, err error) error {
+	err = serr.SanitizeError(err)
 	var se *serr.Error
 	if errors.As(err, &se) {
 		return err

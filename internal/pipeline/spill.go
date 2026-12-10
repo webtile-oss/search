@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -66,11 +67,36 @@ func spillBatchToFiles(res *engine.BatchResult, spillRoot string, retention time
 	return nil
 }
 
+// ReapSpillDir prunes expired batch spill directories and enforces maxBytes on spillRoot
+// if spillRoot exists as a safe non-symlink directory (M4).
+func ReapSpillDir(spillRoot string, maxAge time.Duration, maxBytes int64) {
+	if strings.TrimSpace(spillRoot) == "" {
+		return
+	}
+	info, err := os.Lstat(spillRoot) //nolint:gosec // Caller-configured spill root validated as real directory below.
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	if err := checkSpillAncestors(spillRoot); err != nil {
+		return
+	}
+	if maxAge <= 0 {
+		maxAge = defaultSpillRetention
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultSpillMaxBytes
+	}
+	pruneExpiredSpillDirs(spillRoot, time.Now().Add(-maxAge))
+	enforceSpillMaxBytes(spillRoot, maxBytes, "")
+}
+
 func ensureSafeSpillRoot(spillRoot string) error {
+	if err := checkSpillAncestors(spillRoot); err != nil {
+		return err
+	}
 	info, err := os.Lstat(spillRoot)
 	if err != nil {
 		if os.IsNotExist(err) {
-			// Check ancestor symlinks only on immediate parent if it exists, then create 0700.
 			if err := os.MkdirAll(spillRoot, 0o700); err != nil {
 				return serr.Wrap(serr.CodeInternal, "create spill root", err)
 			}
@@ -90,6 +116,37 @@ func ensureSafeSpillRoot(spillRoot string) error {
 	}
 	if info.Mode().Perm() != 0o700 {
 		_ = os.Chmod(spillRoot, 0o700) //nolint:gosec // spillRoot is validated as a directory requiring 0700 owner-only access.
+	}
+	return nil
+}
+
+func checkSpillAncestors(spillRoot string) error {
+	cleanRoot := filepath.Clean(spillRoot)
+	cleanTmp := filepath.Clean(os.TempDir())
+
+	for cur := cleanRoot; cur != ""; {
+		if cleanTmp != "" && cur == cleanTmp {
+			break
+		}
+		if runtime.GOOS == "darwin" && (cur == "/var" || cur == "/tmp" || cur == "/etc") {
+			break
+		}
+		info, err := os.Lstat(cur) //nolint:gosec // Walking ancestors to refuse symlink traversal before MkdirAll.
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return serr.New(serr.CodeInvalidRequest, "refusing symlinked spill directory: "+cur)
+			}
+			if !info.IsDir() {
+				return serr.New(serr.CodeInvalidRequest, "spill path is not a directory: "+cur)
+			}
+		} else if !os.IsNotExist(err) {
+			return serr.Wrap(serr.CodeInternal, "stat spill ancestor", err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
 	}
 	return nil
 }
@@ -244,12 +301,18 @@ func trimBatchToBudget(res *engine.BatchResult, maxTotalChars int) {
 		return
 	}
 
-	// Pass 1: trim snippets down to 120 chars and drop structured payloads.
+	// Pass 1: copy each item's Results slice before mutating snippets/structured payloads (P1-2/P1-4).
 	for i := range res.Items {
-		for j := range res.Items[i].Results {
-			res.Items[i].Results[j].Structured = nil
-			res.Items[i].Results[j].Snippet = trimRunes(res.Items[i].Results[j].Snippet, 120)
+		if len(res.Items[i].Results) == 0 {
+			continue
 		}
+		cp := make([]engine.ResultItem, len(res.Items[i].Results))
+		for j, r := range res.Items[i].Results {
+			r.Structured = nil
+			r.Snippet = trimRunes(r.Snippet, 120)
+			cp[j] = r
+		}
+		res.Items[i].Results = cp
 	}
 	if serializedLen(res) <= maxTotalChars {
 		return

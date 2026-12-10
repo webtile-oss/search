@@ -81,7 +81,7 @@ func (*Normalizer) Normalize(rawURL string) (engine.NormalizedURL, error) {
 	return engine.NormalizedURL{
 		Canonical:   canon,
 		CanonicalID: canonID,
-		Domain:      strings.ToLower(parsed.Hostname()),
+		Domain:      strings.TrimRight(strings.ToLower(parsed.Hostname()), "."),
 		Cloaked:     cloaked,
 	}, nil
 }
@@ -102,7 +102,7 @@ func parseStrictHTTPURL(raw string) (*url.URL, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, serr.New(serr.CodeInvalidURL, "URL scheme must be http or https")
 	}
-	hostname := strings.ToLower(u.Hostname())
+	hostname := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	if hostname == "" {
 		return nil, serr.New(serr.CodeInvalidURL, "URL host is required")
 	}
@@ -116,7 +116,7 @@ func parseStrictHTTPURL(raw string) (*url.URL, error) {
 }
 
 func isBraveCloaked(u *url.URL) bool {
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	if host != "brave.com" && !strings.HasSuffix(host, ".brave.com") {
 		return false
 	}
@@ -124,7 +124,7 @@ func isBraveCloaked(u *url.URL) bool {
 }
 
 func unwrapRedirectURL(u *url.URL) (string, bool) {
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 
 	switch {
 	case host == "duckduckgo.com" || strings.HasSuffix(host, ".duckduckgo.com"):
@@ -167,10 +167,31 @@ func unwrapRedirectURL(u *url.URL) (string, bool) {
 }
 
 func isGoogleHost(host string) bool {
-	if strings.HasPrefix(host, "google.") {
+	h := strings.TrimRight(strings.ToLower(host), ".")
+	for _, sub := range []string{"www.", "m.", "encrypted."} {
+		if strings.HasPrefix(h, sub) {
+			h = h[len(sub):]
+			break
+		}
+	}
+	if !strings.HasPrefix(h, "google.") {
+		return false
+	}
+	rest := h[len("google."):]
+	if rest == "com" || isASCIIAlpha2(rest) {
 		return true
 	}
-	return strings.Contains(host, ".google.")
+	if cc, ok := strings.CutPrefix(rest, "co."); ok && isASCIIAlpha2(cc) {
+		return true
+	}
+	if cc, ok := strings.CutPrefix(rest, "com."); ok && isASCIIAlpha2(cc) {
+		return true
+	}
+	return false
+}
+
+func isASCIIAlpha2(s string) bool {
+	return len(s) == 2 && s[0] >= 'a' && s[0] <= 'z' && s[1] >= 'a' && s[1] <= 'z'
 }
 
 func decodeBase64URL(s string) (string, bool) {
@@ -204,7 +225,7 @@ func extractYahooRU(path string) (string, bool) {
 
 func canonicalizeURL(u *url.URL) {
 	u.Scheme = strings.ToLower(u.Scheme)
-	hostname := strings.ToLower(u.Hostname())
+	hostname := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	port := u.Port()
 	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
 		port = ""

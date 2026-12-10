@@ -85,7 +85,7 @@ func (p *PyPI) Lookup(ctx context.Context, req engine.LookupRequest) (engine.Loo
 		return engine.LookupResult{}, serr.New(serr.CodeInvalidRequest, "pypi lookup requires ecosystem pypi")
 	}
 	pkg := strings.TrimSpace(req.Target)
-	if pkg == "" || strings.ContainsAny(pkg, "/\\ \t\n\r?#") {
+	if pkg == "" || pkg == "." || pkg == ".." || strings.ContainsAny(pkg, "/\\ \t\n\r?#") {
 		return engine.LookupResult{}, serr.New(serr.CodeInvalidRequest, "invalid pypi package name")
 	}
 

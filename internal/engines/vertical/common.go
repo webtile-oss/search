@@ -79,26 +79,48 @@ func doGet(ctx context.Context, doer engine.HTTPDoer, rawURL string, allowedHost
 }
 
 func classifyTransportError(err error) (engine.Status, string) {
+	msg := serr.SanitizeErrorMessage(err.Error())
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return engine.StatusTimeout, err.Error()
+		return engine.StatusTimeout, msg
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		return engine.StatusTimeout, err.Error()
+		return engine.StatusTimeout, msg
 	}
 	if code, ok := serr.CodeOf(err); ok {
 		switch code {
 		case serr.CodeUpstreamTimeout:
-			return engine.StatusTimeout, err.Error()
+			return engine.StatusTimeout, msg
 		case serr.CodeQueueTimeout, serr.CodeRateLimited:
-			return engine.StatusRateLimited, err.Error()
+			return engine.StatusRateLimited, msg
 		case serr.CodeForbiddenHost, serr.CodeSSRFBlocked:
-			return engine.StatusBlocked, err.Error()
+			return engine.StatusBlocked, msg
 		default:
-			return engine.StatusError, err.Error()
+			return engine.StatusError, msg
 		}
 	}
-	return engine.StatusError, err.Error()
+	return engine.StatusError, msg
+}
+
+func stripEcosystemPrefix(query, eco string) string {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" || eco == "" {
+		return trimmed
+	}
+	prefix := strings.ToLower(eco) + ":"
+	fields := strings.Fields(trimmed)
+	out := make([]string, 0, len(fields))
+	for _, tok := range fields {
+		if strings.HasPrefix(strings.ToLower(tok), prefix) {
+			rest := strings.TrimSpace(tok[len(prefix):])
+			if rest != "" {
+				out = append(out, rest)
+			}
+			continue
+		}
+		out = append(out, tok)
+	}
+	return strings.Join(out, " ")
 }
 
 func classifyHTTPStatus(resp engine.HTTPResponse) (engine.Status, time.Duration, string) {

@@ -3,11 +3,13 @@ package byok
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/serr"
 )
 
 type fakeDoer struct {
@@ -129,5 +131,68 @@ func TestTierCAdaptersAuthAndSecurity(t *testing.T) {
 		if req.AllowedHosts[0] == "192.168.1.50" && !strings.Contains(req.URL, "format=json") {
 			t.Fatalf("searxng url missing format=json: %s", req.URL)
 		}
+	}
+}
+
+func TestBYOKErrorClassification304AndSecretRedaction(t *testing.T) {
+	cfg := config.Default()
+	cfg.Credentials.KagiAPIKey = "kagi-secret"
+	cfg.Credentials.MojeekAPIKey = "mojeek-top-secret-xyz"
+	cfg.Credentials.SearXNGURL = "http://127.0.0.1:8080"
+
+	// Kagi redirect refusal (CodeForbiddenHost) maps to StatusBlocked.
+	kagi := NewKagi(&fakeDoer{fn: func(_ context.Context, _ engine.HTTPRequest) (engine.HTTPResponse, error) {
+		return engine.HTTPResponse{}, serr.New(serr.CodeForbiddenHost, "redirects are refused for this request")
+	}}, cfg)
+	if resp := kagi.Search(context.Background(), engine.Query{Query: "go"}); resp.Status != engine.StatusBlocked {
+		t.Fatalf("Kagi redirect refusal status = %q, want blocked", resp.Status)
+	}
+
+	// HTTP 304 maps to StatusError (not StatusParseDrift).
+	kagi304 := NewKagi(&fakeDoer{fn: func(_ context.Context, _ engine.HTTPRequest) (engine.HTTPResponse, error) {
+		return engine.HTTPResponse{StatusCode: http.StatusNotModified, Body: []byte("not json")}, nil
+	}}, cfg)
+	if resp := kagi304.Search(context.Background(), engine.Query{Query: "go"}); resp.Status != engine.StatusError {
+		t.Fatalf("Kagi HTTP 304 status = %q, want error", resp.Status)
+	}
+
+	// Mojeek transport error never exposes api_key query secret in Reason.
+	mojeek := NewMojeekAPI(&fakeDoer{fn: func(_ context.Context, req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		return engine.HTTPResponse{}, &url.Error{
+			Op:  "Get",
+			URL: req.URL,
+			Err: serr.New(serr.CodeFetchFailed, "dial tcp failed for "+req.URL),
+		}
+	}}, cfg)
+	mResp := mojeek.Search(context.Background(), engine.Query{Query: "golang"})
+	if mResp.Status != engine.StatusError {
+		t.Fatalf("Mojeek status = %q, want error", mResp.Status)
+	}
+	if strings.Contains(mResp.Reason, "mojeek-top-secret-xyz") {
+		t.Fatalf("Mojeek Reason leaked API key: %q", mResp.Reason)
+	}
+
+	// SearXNG rejects URLs with userinfo or query parameters.
+	badUser := config.Default()
+	badUser.Credentials.SearXNGURL = "http://user:pass@127.0.0.1:8080"
+	if NewSearXNG(&fakeDoer{}, badUser).Enabled() {
+		t.Fatalf("SearXNG with userinfo must be disabled")
+	}
+	badQuery := config.Default()
+	badQuery.Credentials.SearXNGURL = "http://127.0.0.1:8080/?q=foo"
+	if NewSearXNG(&fakeDoer{}, badQuery).Enabled() {
+		t.Fatalf("SearXNG with query must be disabled")
+	}
+
+	// SearXNG domain scoping adds site: and raises parse cap.
+	var capturedURL string
+	sx := NewSearXNG(&fakeDoer{fn: func(_ context.Context, req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		capturedURL = req.URL
+		return engine.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"results":[]}`)}, nil
+	}}, cfg)
+	sx.Search(context.Background(), engine.Query{Query: "context", IncludeDomains: []string{"go.dev"}})
+	u, _ := url.Parse(capturedURL)
+	if got := u.Query().Get("q"); got != "context site:go.dev" {
+		t.Fatalf("SearXNG scoped query = %q, want %q", got, "context site:go.dev")
 	}
 }

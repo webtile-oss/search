@@ -75,7 +75,7 @@ func (n *NPM) Search(ctx context.Context, q engine.Query) engine.Response {
 	ctx, cancel := withRequestTimeout(ctx, q.TimeoutMs)
 	defer cancel()
 
-	queryStr := strings.TrimSpace(q.Query)
+	queryStr := stripEcosystemPrefix(q.Query, "npm")
 	if queryStr == "" {
 		return engine.Response{Status: engine.StatusError, Reason: "empty query"}
 	}
@@ -172,7 +172,7 @@ func (n *NPM) Lookup(ctx context.Context, req engine.LookupRequest) (engine.Look
 		return engine.LookupResult{}, serr.New(serr.CodeInvalidRequest, "npm lookup requires ecosystem npm")
 	}
 	pkg := strings.TrimSpace(req.Target)
-	if pkg == "" || strings.ContainsAny(pkg, " \t\n\r?#") {
+	if !isValidNPMPackageName(pkg) {
 		return engine.LookupResult{}, serr.New(serr.CodeInvalidRequest, "invalid npm package name")
 	}
 	escaped := escapeNPMPackage(pkg)
@@ -277,6 +277,18 @@ func (n *NPM) Lookup(ctx context.Context, req engine.LookupRequest) (engine.Look
 		SourceEngine: n.ID(),
 		DurationMs:   time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func isValidNPMPackageName(pkg string) bool {
+	if pkg == "" || pkg == "." || pkg == ".." || strings.ContainsAny(pkg, " \t\n\r?#\\") {
+		return false
+	}
+	for _, seg := range strings.Split(pkg, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func escapeNPMPackage(pkg string) string {

@@ -98,7 +98,7 @@ func (m *Mwmbl) Search(ctx context.Context, q engine.Query) engine.Response {
 
 	u, _ := url.Parse(mwmblEndpoint)
 	params := u.Query()
-	params.Set("s", q.Query)
+	params.Set("s", buildScopedWebQuery(q.Query, q.IncludeDomains))
 	u.RawQuery = params.Encode()
 
 	headers := make(http.Header)
@@ -131,7 +131,7 @@ func (m *Mwmbl) Search(ctx context.Context, q engine.Query) engine.Response {
 			RetryAfter: parseRetryAfter(resp.Headers),
 			Duration:   dur,
 		}
-	case resp.StatusCode < 200 || resp.StatusCode >= 400:
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return engine.Response{
 			Status:   engine.StatusError,
 			Reason:   fmt.Sprintf("unexpected HTTP %d", resp.StatusCode),
@@ -148,10 +148,7 @@ func (m *Mwmbl) Search(ctx context.Context, q engine.Query) engine.Response {
 		}
 	}
 
-	limit := q.MaxResults
-	if limit <= 0 {
-		limit = 10
-	}
+	limit := webParseCap(q)
 
 	hits := make([]engine.RawHit, 0, minInt(len(items), limit))
 	for _, it := range items {

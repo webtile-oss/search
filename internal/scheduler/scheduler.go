@@ -5,6 +5,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -19,7 +20,8 @@ const (
 	defaultMaxVertical   = 16
 	defaultMaxPerEngine  = 2
 	defaultFailureThresh = 3
-	maxBackoff           = 300 * time.Second
+	maxBackoff           = 30 * time.Minute
+	probeSafetyExpiry    = 60 * time.Second
 	circuitStateClosed   = "closed"
 	circuitStateOpen     = "open"
 	circuitStateHalfOpen = "half_open"
@@ -30,6 +32,9 @@ var backoffLadder = []time.Duration{
 	60 * time.Second,
 	120 * time.Second,
 	300 * time.Second,
+	600 * time.Second,
+	1200 * time.Second,
+	1800 * time.Second,
 }
 
 // Option configures optional Scheduler behavior (clock, jitter, failure threshold, metrics).
@@ -210,6 +215,7 @@ type engineState struct {
 	openUntil           time.Time
 	retryUntil          time.Time
 	probeInFlight       bool
+	probeStartedAt      time.Time
 }
 
 type flightCall struct {
@@ -388,22 +394,46 @@ func (s *Scheduler) Allow(engineID string) (bool, time.Duration) {
 
 	if es.state == circuitStateOpen {
 		if now.Before(es.openUntil) {
-			return false, es.openUntil.Sub(now)
+			rem := es.openUntil.Sub(now)
+			if es.retryUntil.After(es.openUntil) {
+				rem = es.retryUntil.Sub(now)
+			}
+			return false, rem
 		}
 		es.state = circuitStateHalfOpen
 		es.probeInFlight = false
+		es.probeStartedAt = time.Time{}
 		s.recordCircuitLocked(engineID, es.state)
 	}
 	if es.state == circuitStateHalfOpen && es.probeInFlight {
-		return false, time.Second
+		if !es.probeStartedAt.IsZero() && !now.Before(es.probeStartedAt.Add(probeSafetyExpiry)) {
+			es.probeInFlight = false
+			es.probeStartedAt = time.Time{}
+		} else {
+			return false, time.Second
+		}
 	}
 	if now.Before(es.retryUntil) {
 		return false, es.retryUntil.Sub(now)
 	}
 	if es.state == circuitStateHalfOpen {
 		es.probeInFlight = true
+		es.probeStartedAt = now
 	}
 	return true, 0
+}
+
+// ReleaseProbe clears a half-open probe reservation without recording a failure (used when
+// Acquire fails locally, the caller cancels, or a request fails local validation).
+func (s *Scheduler) ReleaseProbe(engineID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	es := s.engineLocked(engineID)
+	if es.state == circuitStateHalfOpen {
+		es.probeInFlight = false
+		es.probeStartedAt = time.Time{}
+	}
 }
 
 // RecordOutcome updates the circuit breaker and Retry-After cooldown for engineID.
@@ -419,8 +449,16 @@ func (s *Scheduler) RecordOutcome(engineID string, status engine.Status, retryAf
 		es.consecutiveFailures = 0
 		es.backoffLevel = 0
 		es.probeInFlight = false
-		es.retryUntil = time.Time{}
+		es.probeStartedAt = time.Time{}
 		es.openUntil = time.Time{}
+		if retryAfter > 0 {
+			clamped := min(retryAfter, maxBackoff)
+			if until := now.Add(clamped); until.After(es.retryUntil) {
+				es.retryUntil = until
+			}
+		} else {
+			es.retryUntil = time.Time{}
+		}
 		if es.state != circuitStateClosed {
 			es.state = circuitStateClosed
 			s.recordCircuitLocked(engineID, es.state)
@@ -432,10 +470,11 @@ func (s *Scheduler) RecordOutcome(engineID string, status engine.Status, retryAf
 	case engine.StatusBlocked, engine.StatusRateLimited, engine.StatusParseDrift, engine.StatusTimeout, engine.StatusError:
 		es.consecutiveFailures++
 		if retryAfter > 0 {
-			if until := now.Add(retryAfter); until.After(es.retryUntil) {
+			clamped := min(retryAfter, maxBackoff)
+			if until := now.Add(clamped); until.After(es.retryUntil) {
 				es.retryUntil = until
 			}
-			s.tripOpenLocked(engineID, es, now, retryAfter)
+			s.tripOpenLocked(engineID, es, now, clamped)
 			return
 		}
 		if es.state == circuitStateHalfOpen || es.consecutiveFailures >= s.failureThreshold {
@@ -461,6 +500,7 @@ func (s *Scheduler) tripOpenLocked(engineID string, es *engineState, now time.Ti
 
 	es.state = circuitStateOpen
 	es.probeInFlight = false
+	es.probeStartedAt = time.Time{}
 	es.openUntil = now.Add(cooldown)
 	s.recordCircuitLocked(engineID, es.state)
 }
@@ -472,16 +512,30 @@ func (s *Scheduler) Circuit(engineID string) engine.CircuitInfo {
 
 	now := s.now()
 	es := s.engineLocked(engineID)
+	maxUntil := es.openUntil
+	if es.retryUntil.After(maxUntil) {
+		maxUntil = es.retryUntil
+	}
+	var rem time.Duration
+	if now.Before(maxUntil) {
+		rem = maxUntil.Sub(now)
+	}
 	if es.state == circuitStateOpen {
 		if now.Before(es.openUntil) {
 			return engine.CircuitInfo{
 				State:             circuitStateOpen,
-				CooldownRemaining: es.openUntil.Sub(now),
+				CooldownRemaining: rem,
 			}
 		}
-		return engine.CircuitInfo{State: circuitStateHalfOpen}
+		return engine.CircuitInfo{
+			State:             circuitStateHalfOpen,
+			CooldownRemaining: rem,
+		}
 	}
-	return engine.CircuitInfo{State: es.state}
+	return engine.CircuitInfo{
+		State:             es.state,
+		CooldownRemaining: rem,
+	}
 }
 
 // DoSingleflight coalesces concurrent calls sharing key. Canceling one waiter's ctx does
@@ -517,18 +571,28 @@ func (s *Scheduler) DoSingleflight(ctx context.Context, key string, fn func(ctx 
 }
 
 func (s *Scheduler) runFlight(ctx context.Context, key string, call *flightCall, fn func(ctx context.Context) (any, error)) {
-	val, err := fn(ctx)
+	var (
+		val any
+		err error
+	)
+	defer func() {
+		if r := recover(); r != nil {
+			val = nil
+			err = serr.New(serr.CodeInternal, fmt.Sprintf("singleflight panic: %v", r))
+		}
+		s.sfMu.Lock()
+		if s.flights[key] == call {
+			delete(s.flights, key)
+		}
+		call.val = val
+		call.err = err
+		s.sfMu.Unlock()
 
-	s.sfMu.Lock()
-	if s.flights[key] == call {
-		delete(s.flights, key)
-	}
-	call.val = val
-	call.err = err
-	s.sfMu.Unlock()
+		call.cancel()
+		close(call.done)
+	}()
 
-	call.cancel()
-	close(call.done)
+	val, err = fn(ctx)
 }
 
 func (s *Scheduler) releaseFlight(key string, call *flightCall) {

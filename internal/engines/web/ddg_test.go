@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +82,19 @@ func TestParseDDGHTML(t *testing.T) {
 			t.Fatalf("status=%q hits=%d, want parse_drift/0", status, len(hits))
 		}
 	})
+
+	t.Run("does not false-positive block on captcha search query results", func(t *testing.T) {
+		captchaQueryHTML := `<!DOCTYPE html><html><body>
+		<input name="q" value="cloudflare turnstile captcha"/>
+		<div class="result web-result">
+		  <a class="result__a" href="https://developers.cloudflare.com/turnstile/">Cloudflare Turnstile Captcha Alternative</a>
+		  <div class="result__snippet">Smart captcha replacement without puzzles.</div>
+		</div></body></html>`
+		hits, status, reason := ParseDDGHTML([]byte(captchaQueryHTML))
+		if status != engine.StatusOK || len(hits) != 1 {
+			t.Fatalf("status=%q len=%d reason=%q, want ok/1", status, len(hits), reason)
+		}
+	})
 }
 
 func TestDDGSearch(t *testing.T) {
@@ -134,6 +148,42 @@ func TestDDGSearch(t *testing.T) {
 		resp := d.Search(context.Background(), engine.Query{Query: "golang", MaxResults: 1})
 		if resp.Status != engine.StatusOK || len(resp.Hits) != 1 {
 			t.Fatalf("status=%q len=%d, want ok/1", resp.Status, len(resp.Hits))
+		}
+	})
+
+	t.Run("HTTP 304 maps to StatusError not StatusParseDrift", func(t *testing.T) {
+		d := NewDDG(&fakeDoer{fn: func(_ context.Context, _ engine.HTTPRequest) (engine.HTTPResponse, error) {
+			return engine.HTTPResponse{StatusCode: http.StatusNotModified, Body: []byte("not modified")}, nil
+		}})
+		resp := d.Search(context.Background(), engine.Query{Query: "golang"})
+		if resp.Status != engine.StatusError {
+			t.Fatalf("status = %q, want error", resp.Status)
+		}
+	})
+
+	t.Run("domain-scoped query adds site: and raises parse cap", func(t *testing.T) {
+		var sentBody string
+		d := NewDDG(&fakeDoer{fn: func(_ context.Context, req engine.HTTPRequest) (engine.HTTPResponse, error) {
+			sentBody = string(req.Body)
+			var b strings.Builder
+			b.WriteString("<html><body>")
+			for i := range 20 {
+				b.WriteString(`<div class="result web-result"><a class="result__a" href="https://go.dev/p/` + string(rune('a'+i)) + `">Title</a></div>`)
+			}
+			b.WriteString("</body></html>")
+			return engine.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(b.String())}, nil
+		}})
+		resp := d.Search(context.Background(), engine.Query{
+			Query:          "context",
+			IncludeDomains: []string{"go.dev", "pkg.go.dev"},
+			MaxResults:     3,
+		})
+		if resp.Status != engine.StatusOK || len(resp.Hits) != 15 {
+			t.Fatalf("status=%q len=%d, want ok/15", resp.Status, len(resp.Hits))
+		}
+		vals, _ := url.ParseQuery(sentBody)
+		if got := vals.Get("q"); got != "context (site:go.dev OR site:pkg.go.dev)" {
+			t.Fatalf("scoped query = %q", got)
 		}
 	})
 }

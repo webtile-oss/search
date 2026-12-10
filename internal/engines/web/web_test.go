@@ -7,6 +7,7 @@ import (
 
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/serr"
 )
 
 func TestRegisterAllExcludesRemovedEngines(t *testing.T) {
@@ -120,5 +121,26 @@ func TestMwmbl(t *testing.T) {
 	}
 	if resp.Hits[0].Title != "Mwmbl Doc" || resp.Hits[0].Snippet != "Open search index." {
 		t.Fatalf("unexpected hit: %+v", resp.Hits[0])
+	}
+}
+
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "i/o timeout" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return true }
+
+func TestClassifyDoerErrorMappings(t *testing.T) {
+	st, _ := classifyDoerError(serr.New(serr.CodeForbiddenHost, "forbidden"))
+	if st != engine.StatusBlocked {
+		t.Fatalf("CodeForbiddenHost -> %q, want blocked", st)
+	}
+	st, _ = classifyDoerError(serr.New(serr.CodeSSRFBlocked, "ssrf"))
+	if st != engine.StatusBlocked {
+		t.Fatalf("CodeSSRFBlocked -> %q, want blocked", st)
+	}
+	st, _ = classifyDoerError(timeoutNetErr{})
+	if st != engine.StatusTimeout {
+		t.Fatalf("net.Error timeout -> %q, want timeout", st)
 	}
 }

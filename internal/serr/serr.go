@@ -7,6 +7,9 @@ package serr
 import (
 	"errors"
 	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
 )
 
 // Code is a stable, machine-readable wire error identifier.
@@ -100,4 +103,98 @@ func HTTPStatus(code Code) int {
 	default:
 		return http.StatusInternalServerError
 	}
+}
+
+var (
+	urlInMsgPattern    = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	secretParamPattern = regexp.MustCompile(`(?i)\b(api_key|apikey|key|token|access_token|subscription_token)=[^\s&"']+`)
+)
+
+// SanitizeError strips query strings, fragments, userinfo, and secret query parameters from
+// *url.Error and *Error chains so API keys in query strings cannot leak into error messages.
+func SanitizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	_, clean := sanitizeErrNode(err)
+	return clean
+}
+
+func sanitizeErrNode(err error) (bool, error) {
+	if err == nil {
+		return false, nil
+	}
+	switch e := err.(type) { //nolint:errorlint // Deliberately inspecting the outermost node before walking Unwrap().
+	case *url.Error:
+		copyUE := *e
+		copyUE.URL = sanitizeURLString(e.URL)
+		_, inner := sanitizeErrNode(e.Err)
+		copyUE.Err = inner
+		return true, &copyUE
+	case *Error:
+		copySE := *e
+		copySE.Message = SanitizeErrorMessage(e.Message)
+		_, inner := sanitizeErrNode(e.Err)
+		copySE.Err = inner
+		return true, &copySE
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		innerChanged, sanitizedInner := sanitizeErrNode(inner)
+		msg := err.Error()
+		cleanMsg := SanitizeErrorMessage(msg)
+		if innerChanged || cleanMsg != msg {
+			return true, &sanitizedWrapper{msg: cleanMsg, err: sanitizedInner}
+		}
+		return false, err
+	}
+	msg := err.Error()
+	clean := SanitizeErrorMessage(msg)
+	if clean == msg {
+		return false, err
+	}
+	return true, errors.New(clean)
+}
+
+type sanitizedWrapper struct {
+	msg string
+	err error
+}
+
+func (s *sanitizedWrapper) Error() string { return s.msg }
+func (s *sanitizedWrapper) Unwrap() error { return s.err }
+
+func sanitizeURLString(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return SanitizeErrorMessage(raw)
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// SanitizeErrorMessage removes URL query/fragment/userinfo components and secret query parameters
+// from a human-readable error message.
+func SanitizeErrorMessage(msg string) string {
+	if msg == "" {
+		return ""
+	}
+	out := urlInMsgPattern.ReplaceAllStringFunc(msg, func(match string) string {
+		trimmed := strings.TrimRight(match, ".,;:)")
+		suffix := match[len(trimmed):]
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return match
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		return u.String() + suffix
+	})
+	return secretParamPattern.ReplaceAllString(out, "$1=[REDACTED]")
 }

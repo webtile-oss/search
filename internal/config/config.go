@@ -4,11 +4,13 @@ package config
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -112,6 +114,7 @@ type Config struct {
 	AllowPrivate     bool
 	Egress           EgressMode
 	WGConfigPath     string
+	ConfigPath       string
 	CredentialsPath  string
 	Credentials      Credentials
 	MarginaliaPublic bool
@@ -149,6 +152,7 @@ func Default() Config {
 		AllowPrivate:     false,
 		Egress:           EgressDirect,
 		WGConfigPath:     safeDirPath(cfgDir, "wg.conf"),
+		ConfigPath:       safeDirPath(cfgDir, "config.toml"),
 		CredentialsPath:  safeDirPath(cfgDir, "credentials.toml"),
 		MarginaliaPublic: false, // Settled owner decision D3 (opt-in only).
 		EnableGDELT:      false, // M1: off by default unless requested or enabled.
@@ -182,9 +186,20 @@ func defaultRuntimeDir(cacheDir string) string {
 	return ""
 }
 
-// LoadFromEnv loads credentials.toml (if present and 0600) and applies WEBTILE_SEARCH_* overrides onto Default().
+// LoadFromEnv loads config.toml (if present), credentials.toml (if present and 0600),
+// and applies WEBTILE_SEARCH_* overrides onto Default().
 func LoadFromEnv() (Config, error) {
 	cfg := Default()
+	if p := strings.TrimSpace(os.Getenv(brand.EnvVar("CONFIG_FILE"))); p != "" {
+		cfg.ConfigPath = p
+	}
+	if cfg.ConfigPath != "" {
+		if err := LoadConfigFile(&cfg, cfg.ConfigPath); err != nil {
+			if !os.IsNotExist(err) {
+				return cfg, err
+			}
+		}
+	}
 	if p := strings.TrimSpace(os.Getenv(brand.EnvVar("CREDENTIALS_FILE"))); p != "" {
 		cfg.CredentialsPath = p
 	}
@@ -238,6 +253,33 @@ func applyEnv(cfg *Config) error {
 			return serr.Wrap(serr.CodeInvalidRequest, "invalid WEBTILE_SEARCH_CACHE_TTL", err)
 		}
 		cfg.CacheTTLWeb = d
+	}
+	if v, ok := strEnv("CACHE_TTL_VERTICAL"); ok && v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return serr.Wrap(serr.CodeInvalidRequest, "invalid WEBTILE_SEARCH_CACHE_TTL_VERTICAL", err)
+		}
+		cfg.CacheTTLVertical = d
+	}
+	if v, ok := strEnv("MAX_BODY_MB"); ok && v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return serr.Wrap(serr.CodeInvalidRequest, "invalid WEBTILE_SEARCH_MAX_BODY_MB", err)
+		}
+		cfg.MaxBodyMB = n
+	}
+	if v, ok := strEnv("ALLOWED_HOSTS"); ok {
+		cfg.AllowedHosts = splitCommaList(v)
+	}
+	if v, ok := strEnv("LOG_QUERIES"); ok && v != "" {
+		b, err := parseBool(v)
+		if err != nil {
+			return serr.Wrap(serr.CodeInvalidRequest, "invalid WEBTILE_SEARCH_LOG_QUERIES", err)
+		}
+		cfg.LogQueries = b
+	}
+	if v, ok := strEnv("SPILL_DIR"); ok && v != "" {
+		cfg.SpillDir = v
 	}
 	if v, ok := strEnv("GO_MEM_LIMIT"); ok && v != "" {
 		cfg.GoMemLimit = v
@@ -350,29 +392,14 @@ func applyEnv(cfg *Config) error {
 	return nil
 }
 
-// LoadCredentialsFile reads a flat key = "value" credentials.toml file, refusing non-regular files,
-// oversized files (>128 KiB), or group/other-readable permissions on Unix (M5).
+// LoadCredentialsFile reads a flat key = "value" credentials.toml file, refusing symlinks,
+// non-regular files, oversized files (>128 KiB), or group/other-readable permissions on Unix (M5).
 func LoadCredentialsFile(path string) (Credentials, error) {
 	var creds Credentials
-	info, err := os.Lstat(path) //nolint:gosec // Caller-configured credentials path; validated below as regular 0600 file.
+	data, err := readRegularFileBounded(path, 128*1024, true, "credentials file")
 	if err != nil {
 		return creds, err
 	}
-	if !info.Mode().IsRegular() {
-		return creds, serr.New(serr.CodeInvalidRequest, "credentials file must be a regular file (not a symlink or directory)")
-	}
-	if info.Size() > 128*1024 {
-		return creds, serr.New(serr.CodeBodyTooLarge, "credentials file exceeds 128 KiB")
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return creds, serr.New(serr.CodeInvalidRequest, fmt.Sprintf("credentials file %s has mode %04o; must be 0600", path, info.Mode().Perm()))
-	}
-
-	f, err := os.Open(path) //nolint:gosec // Path is validated above and caller-configured.
-	if err != nil {
-		return creds, err
-	}
-	defer func() { _ = f.Close() }()
 
 	creds.Sources = make(map[string]string)
 	setCred := func(name string, dst *string, val string) {
@@ -381,11 +408,15 @@ func LoadCredentialsFile(path string) (Credentials, error) {
 			creds.Sources[name] = "credentials.toml"
 		}
 	}
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	lineNo := 0
 	for sc.Scan() {
 		lineNo++
-		line := strings.TrimSpace(sc.Text())
+		rawLine := sc.Text()
+		if lineNo == 1 {
+			rawLine = strings.TrimPrefix(rawLine, "\uFEFF")
+		}
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
 			continue
 		}
@@ -394,9 +425,9 @@ func LoadCredentialsFile(path string) (Credentials, error) {
 			return creds, serr.New(serr.CodeInvalidRequest, fmt.Sprintf("credentials file line %d: expected key = value", lineNo))
 		}
 		key := strings.ToLower(strings.TrimSpace(k))
-		val := strings.TrimSpace(v)
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			val = val[1 : len(val)-1]
+		val, err := parseTOMLValue(v)
+		if err != nil {
+			return creds, serr.New(serr.CodeInvalidRequest, fmt.Sprintf("credentials file line %d: %v", lineNo, err))
 		}
 		switch key {
 		case "github_token":
@@ -433,10 +464,460 @@ func LoadCredentialsFile(path string) (Credentials, error) {
 	return creds, nil
 }
 
-// Validate checks bounds and security invariants (including M5 BYOK TCP auth and non-loopback auth).
-func (c Config) Validate() error {
+// LoadConfigFile reads a flat key = value config.toml file into cfg, refusing symlinks,
+// non-regular files, and oversized (>128 KiB) files.
+func LoadConfigFile(cfg *Config, path string) error {
+	if cfg == nil {
+		return serr.New(serr.CodeInvalidRequest, "config destination is nil")
+	}
+	data, err := readRegularFileBounded(path, 128*1024, false, "config file")
+	if err != nil {
+		return err
+	}
+
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		rawLine := sc.Text()
+		if lineNo == 1 {
+			rawLine = strings.TrimPrefix(rawLine, "\uFEFF")
+		}
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: expected key = value", lineNo))
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "allowed_hosts" {
+			hosts, err := parseTOMLStringList(v)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
+			}
+			cfg.AllowedHosts = hosts
+			continue
+		}
+		val, err := parseTOMLValue(v)
+		if err != nil {
+			return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
+		}
+		switch key {
+		case "listen":
+			cfg.ListenAddr = val
+		case "socket":
+			cfg.SocketPath = val
+		case "egress":
+			cfg.Egress = EgressMode(strings.ToLower(val))
+		case "wg_config":
+			cfg.WGConfigPath = val
+		case "tls_profile":
+			cfg.TLSProfile = TLSProfile(strings.ToLower(val))
+		case "allow_private":
+			b, err := parseBool(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
+			}
+			cfg.AllowPrivate = b
+		case "cache_mb":
+			n, err := strconv.Atoi(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: invalid cache_mb", lineNo))
+			}
+			cfg.CacheMB = n
+		case "cache_ttl_web":
+			d, err := time.ParseDuration(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: invalid cache_ttl_web", lineNo))
+			}
+			cfg.CacheTTLWeb = d
+		case "cache_ttl_vertical":
+			d, err := time.ParseDuration(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: invalid cache_ttl_vertical", lineNo))
+			}
+			cfg.CacheTTLVertical = d
+		case "max_body_mb":
+			n, err := strconv.Atoi(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: invalid max_body_mb", lineNo))
+			}
+			cfg.MaxBodyMB = n
+		case "daemon_idle":
+			d, err := time.ParseDuration(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: invalid daemon_idle", lineNo))
+			}
+			cfg.DaemonIdle = d
+		case "contact_email":
+			cfg.ContactEmail = val
+		case "log_queries":
+			b, err := parseBool(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
+			}
+			cfg.LogQueries = b
+		case "spill_dir":
+			cfg.SpillDir = val
+		case "enable_gdelt":
+			b, err := parseBool(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
+			}
+			cfg.EnableGDELT = b
+		case "marginalia_public":
+			b, err := parseBool(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
+			}
+			cfg.MarginaliaPublic = b
+		case "github_token_source":
+			cfg.GitHubTokenSrc = GitHubTokenSource(strings.ToLower(val))
+		case "update_check":
+			lv := strings.ToLower(strings.TrimSpace(val))
+			switch lv {
+			case "on", "true", "1", "yes":
+				cfg.UpdateCheckEnv = "on"
+			case "off", "false", "0", "no":
+				cfg.UpdateCheckEnv = "off"
+			default:
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: update_check must be on or off", lineNo))
+			}
+		default:
+			return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: unknown key %q", lineNo, key))
+		}
+	}
+	return sc.Err()
+}
+
+// SaveConfigKey atomically sets or updates key = value in a 0600 config.toml inside a 0700 directory,
+// refusing symlinked targets or symlinked parent directories.
+func SaveConfigKey(path, key, value string) error {
+	path = strings.TrimSpace(path)
+	key = strings.ToLower(strings.TrimSpace(key))
+	if path == "" {
+		return serr.New(serr.CodeInvalidRequest, "config path is empty")
+	}
+	if key == "" || strings.ContainsAny(key, " \t\r\n=#[]\"'") {
+		return serr.New(serr.CodeInvalidRequest, "invalid config key")
+	}
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return serr.New(serr.CodeInvalidRequest, "config value contains invalid control character")
+	}
+
+	dir := filepath.Dir(path)
+	if err := ensureSafeConfigDir(dir); err != nil {
+		return err
+	}
+
+	var lines []string
+	if info, err := os.Lstat(path); err == nil { //nolint:gosec // Caller-configured path validated below as regular file.
+		if !info.Mode().IsRegular() {
+			return serr.New(serr.CodeInvalidRequest, "config file must be a regular file (not a symlink or directory)")
+		}
+		raw, err := readRegularFileBounded(path, 128*1024, false, "config file")
+		if err != nil {
+			return err
+		}
+		rawStr := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		rawStr = strings.TrimSuffix(rawStr, "\n")
+		if rawStr != "" {
+			lines = strings.Split(rawStr, "\n")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	formatted := key + " = " + formatTOMLValue(key, value)
+	replaced := false
+	for i, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "[") {
+			continue
+		}
+		if k, _, ok := strings.Cut(trimmed, "="); ok && strings.EqualFold(strings.TrimSpace(k), key) {
+			lines[i] = formatted
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		lines = append(lines, formatted)
+	}
+	out := strings.Join(lines, "\n") + "\n"
+
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.WriteString(out); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil { //nolint:gosec // Temp file created inside verified directory.
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func ensureSafeConfigDir(dir string) error {
+	cleanDir := filepath.Clean(dir)
+	cleanTmp := filepath.Clean(os.TempDir())
+	for cur := cleanDir; cur != "" && cur != cleanTmp; {
+		info, err := os.Lstat(cur) //nolint:gosec // Validating directory ancestors against symlinks.
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return serr.New(serr.CodeInvalidRequest, "refusing symlinked config directory: "+cur)
+			}
+			if !info.IsDir() {
+				return serr.New(serr.CodeInvalidRequest, "config parent is not a directory: "+cur)
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(cleanDir) //nolint:gosec // Verified directory creation.
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return serr.New(serr.CodeInvalidRequest, "config directory must be a real directory")
+	}
+	return nil
+}
+
+func formatTOMLValue(key, value string) string {
+	switch key {
+	case "allow_private", "log_queries", "enable_gdelt", "marginalia_public":
+		if b, err := parseBool(value); err == nil {
+			return strconv.FormatBool(b)
+		}
+	case "cache_mb", "max_body_mb":
+		if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
+			return strconv.Itoa(n)
+		}
+	}
+	return strconv.Quote(value)
+}
+
+func parseTOMLValue(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if s[0] == '"' {
+		escaped := false
+		for i := 1; i < len(s); i++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if s[i] == '\\' {
+				escaped = true
+				continue
+			}
+			if s[i] == '"' {
+				rest := strings.TrimSpace(s[i+1:])
+				if rest != "" && !strings.HasPrefix(rest, "#") {
+					return "", fmt.Errorf("unexpected trailing characters after string")
+				}
+				val, err := strconv.Unquote(s[:i+1])
+				if err != nil {
+					return "", fmt.Errorf("invalid double-quoted string: %w", err)
+				}
+				return val, nil
+			}
+		}
+		return "", fmt.Errorf("unterminated double-quoted string")
+	}
+	if s[0] == '\'' {
+		end := strings.IndexByte(s[1:], '\'')
+		if end < 0 {
+			return "", fmt.Errorf("unterminated single-quoted string")
+		}
+		closeIdx := 1 + end
+		rest := strings.TrimSpace(s[closeIdx+1:])
+		if rest != "" && !strings.HasPrefix(rest, "#") {
+			return "", fmt.Errorf("unexpected trailing characters after literal string")
+		}
+		return s[1:closeIdx], nil
+	}
+	if hash := strings.IndexByte(s, '#'); hash >= 0 {
+		s = s[:hash]
+	}
+	return strings.TrimSpace(s), nil
+}
+
+func parseTOMLStringList(raw string) ([]string, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "[") {
+		val, err := parseTOMLValue(s)
+		if err != nil {
+			return nil, err
+		}
+		return splitCommaList(val), nil
+	}
+	inDouble := false
+	inSingle := false
+	escaped := false
+	closeIdx := -1
+	for i := 1; i < len(s); i++ {
+		ch := s[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ']':
+			closeIdx = i
+		}
+		if closeIdx >= 0 {
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return nil, fmt.Errorf("unterminated array")
+	}
+	rest := strings.TrimSpace(s[closeIdx+1:])
+	if rest != "" && !strings.HasPrefix(rest, "#") {
+		return nil, fmt.Errorf("unexpected trailing characters after array")
+	}
+	inner := strings.TrimSpace(s[1:closeIdx])
+	if inner == "" {
+		return nil, nil
+	}
+	var out []string
+	var cur strings.Builder
+	inDouble = false
+	inSingle = false
+	escaped = false
+	flush := func() error {
+		tok := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if tok == "" {
+			return nil
+		}
+		val, err := parseTOMLValue(tok)
+		if err != nil {
+			return err
+		}
+		if val != "" {
+			out = append(out, val)
+		}
+		return nil
+	}
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if inDouble {
+			cur.WriteByte(ch)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			cur.WriteByte(ch)
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDouble = true
+			cur.WriteByte(ch)
+		case '\'':
+			inSingle = true
+			cur.WriteByte(ch)
+		case ',':
+			if err := flush(); err != nil {
+				return nil, err
+			}
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func splitCommaList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// ValidateBase checks non-listener bounds and security invariants.
+func (c Config) ValidateBase() error {
 	if c.CacheMB < 0 || c.CacheMB > 256 {
 		return serr.New(serr.CodeInvalidRequest, "cache-mb must be between 0 and 256")
+	}
+	if c.CacheTTLWeb < 0 || c.CacheTTLVertical < 0 || c.DaemonIdle < 0 {
+		return serr.New(serr.CodeInvalidRequest, "durations must be non-negative")
+	}
+	if c.SpillMaxBytes < 0 || c.SpillRetention < 0 {
+		return serr.New(serr.CodeInvalidRequest, "spill retention and byte limit must be non-negative")
 	}
 	if c.MaxWeb < 1 || c.MaxWeb > 128 {
 		return serr.New(serr.CodeInvalidRequest, "max-web must be between 1 and 128")
@@ -452,6 +933,11 @@ func (c Config) Validate() error {
 	}
 	if c.DNSCacheEntries < 0 || c.DNSCacheEntries > 65536 {
 		return serr.New(serr.CodeInvalidRequest, "dns-cache must be between 0 and 65536")
+	}
+	for _, r := range c.ContactEmail {
+		if r < 0x20 || r == 0x7f {
+			return serr.New(serr.CodeInvalidRequest, "contact-email must not contain control characters")
+		}
 	}
 	switch c.TLSProfile {
 	case TLSProfileChrome, TLSProfileFirefox, TLSProfileStd:
@@ -473,16 +959,37 @@ func (c Config) Validate() error {
 	default:
 		return serr.New(serr.CodeInvalidRequest, "log-level must be debug, info, warn, or error")
 	}
-	if c.ListenAddr != "" && !strings.EqualFold(c.ListenAddr, "off") {
-		if !IsLoopbackListen(c.ListenAddr) && c.AuthToken == "" {
-			return serr.New(serr.CodeInvalidRequest, "non-loopback --listen requires --auth-token or WEBTILE_SEARCH_AUTH_TOKEN")
-		}
-		// M5: If paid BYOK keys are configured on a TCP listener (even loopback), require auth token.
-		if c.Credentials.HasPaidBYOK() && c.AuthToken == "" {
-			return serr.New(serr.CodeInvalidRequest, "TCP listener with paid BYOK keys configured requires --auth-token or WEBTILE_SEARCH_AUTH_TOKEN (or use --listen off with Unix socket)")
-		}
+	return nil
+}
+
+// ValidateListener checks TCP listener format and authentication invariants (M5).
+func (c Config) ValidateListener() error {
+	if c.ListenAddr == "" || strings.EqualFold(c.ListenAddr, "off") {
+		return nil
+	}
+	_, portStr, err := net.SplitHostPort(c.ListenAddr)
+	if err != nil {
+		return serr.New(serr.CodeInvalidRequest, "listen must be host:port or off")
+	}
+	if _, err := strconv.ParseUint(portStr, 10, 16); err != nil {
+		return serr.New(serr.CodeInvalidRequest, "listen port must be 0 to 65535")
+	}
+	if !IsLoopbackListen(c.ListenAddr) && c.AuthToken == "" {
+		return serr.New(serr.CodeInvalidRequest, "non-loopback --listen requires --auth-token or WEBTILE_SEARCH_AUTH_TOKEN")
+	}
+	// M5: If paid BYOK keys are configured on a TCP listener (even loopback), require auth token.
+	if c.Credentials.HasPaidBYOK() && c.AuthToken == "" {
+		return serr.New(serr.CodeInvalidRequest, "TCP listener with paid BYOK keys configured requires --auth-token or WEBTILE_SEARCH_AUTH_TOKEN (or use --listen off with Unix socket)")
 	}
 	return nil
+}
+
+// Validate checks bounds and security invariants (including M5 BYOK TCP auth and non-loopback auth).
+func (c Config) Validate() error {
+	if err := c.ValidateBase(); err != nil {
+		return err
+	}
+	return c.ValidateListener()
 }
 
 // IsLoopbackListen reports whether addr binds strictly to a loopback host.
@@ -524,23 +1031,46 @@ func (c Credentials) ConfiguredCredentialNames() []string {
 }
 
 // SecurityFingerprint computes a non-reversible digest of security-relevant daemon settings so
-// attaching clients can refuse mismatched daemons (M5) without exposing secret values.
+// attaching clients can refuse mismatched daemons (M5) without exposing or hashing secret values (SPEC §3.2).
 func (c Config) SecurityFingerprint() string {
-	mac := hmac.New(sha256.New, []byte("webtile-search-daemon-fp-v1"))
-	_, _ = fmt.Fprintf(mac, "egress=%s|allow_private=%t|marginalia_pub=%t|tls=%s|ghsrc=%s|contact=%t|creds=%s",
-		c.Egress, c.AllowPrivate, c.MarginaliaPublic, c.TLSProfile, c.GitHubTokenSrc, c.ContactEmail != "",
-		strings.Join(c.Credentials.ConfiguredCredentialNames(), ","))
-	// Also bind a hash of key material without exposing any secret.
-	for _, s := range []string{
-		c.Credentials.GitHubToken, c.Credentials.OpenAlexAPIKey, c.Credentials.MarginaliaAPIKey,
-		c.Credentials.StackAppsKey, c.Credentials.SearXNGURL, c.Credentials.KagiAPIKey,
-		c.Credentials.ExaAPIKey, c.Credentials.TavilyAPIKey, c.Credentials.BraveAPIKey,
-		c.Credentials.SerperAPIKey, c.Credentials.ParallelAPIKey, c.Credentials.MojeekAPIKey,
-		c.ContactEmail,
-	} {
-		sum := sha256.Sum256([]byte(s))
-		_, _ = mac.Write(sum[:4])
+	credNames := c.Credentials.ConfiguredCredentialNames()
+	credSpecs := make([]string, 0, len(credNames))
+	for _, name := range credNames {
+		credSpecs = append(credSpecs, name+":"+c.Credentials.SourceOf(name))
 	}
+
+	hosts := make([]string, 0, len(c.AllowedHosts))
+	for _, h := range c.AllowedHosts {
+		if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" {
+			hosts = append(hosts, trimmed)
+		}
+	}
+	sort.Strings(hosts)
+
+	var searxHost string
+	if raw := strings.TrimSpace(c.Credentials.SearXNGURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			searxHost = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		}
+	}
+
+	mac := hmac.New(sha256.New, []byte("webtile-search-daemon-fp-v2"))
+	_, _ = fmt.Fprintf(
+		mac,
+		"egress=%s|wg=%s|allow_private=%t|tls=%s|auth=%t|hosts=%s|marginalia_pub=%t|gdelt=%t|ghsrc=%s|contact=%t|searxng=%s|creds=%s",
+		c.Egress,
+		c.WGConfigPath,
+		c.AllowPrivate,
+		c.TLSProfile,
+		c.AuthToken != "",
+		strings.Join(hosts, ","),
+		c.MarginaliaPublic,
+		c.EnableGDELT,
+		c.GitHubTokenSrc,
+		c.ContactEmail != "",
+		searxHost,
+		strings.Join(credSpecs, ","),
+	)
 	return hex.EncodeToString(mac.Sum(nil))[:24]
 }
 

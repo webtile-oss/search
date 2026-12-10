@@ -170,5 +170,5 @@ func PoliteUserAgent(ver, contactEmail string) string {
 	if contact == "" {
 		contact = BrandEmail
 	}
-	return BinaryName + "/" + ver + " (+mailto:" + contact + "; " + BrandSiteURL + ")"
+	return BinaryName + "/" + ver + " (+mailto:" + contact + "; " + SiteURL + ")"
 }

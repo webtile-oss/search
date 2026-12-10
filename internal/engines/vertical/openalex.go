@@ -83,6 +83,9 @@ func (o *OpenAlex) Search(ctx context.Context, q engine.Query) engine.Response {
 	if queryStr == "" {
 		return engine.Response{Status: engine.StatusError, Reason: "empty query"}
 	}
+	if doi, ok := normalizeDOI(queryStr); ok {
+		return o.searchSingletonDOI(ctx, doi, q.MaxSnippetChars)
+	}
 	maxRes := normalizeMaxResults(q.MaxResults)
 	params := url.Values{}
 	params.Set("search", queryStr)
@@ -156,6 +159,63 @@ func (o *OpenAlex) Search(ctx context.Context, q engine.Query) engine.Response {
 		return engine.Response{Status: engine.StatusParseDrift, Reason: "openalex results missing required fields", Duration: dur}
 	}
 	return engine.Response{Status: engine.StatusOK, Hits: hits, Duration: dur}
+}
+
+func (o *OpenAlex) searchSingletonDOI(ctx context.Context, doi string, maxSnippet int) engine.Response {
+	reqURL := fmt.Sprintf("https://%s/works/https://doi.org/%s", openAlexHost, escapeDOISegments(doi))
+	if o.base.contactEmail != "" {
+		reqURL += "?mailto=" + url.QueryEscape(o.base.contactEmail)
+	}
+
+	resp, status, reason, dur := doGet(ctx, o.base.doer, reqURL, []string{openAlexHost}, o.base.defaultHeaders("application/json"), 0, false)
+	if status != engine.StatusOK {
+		return engine.Response{Status: status, Reason: reason, Duration: dur}
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return engine.Response{Status: engine.StatusEmpty, Duration: dur}
+	}
+	if st, retryAfter, r := classifyHTTPStatus(resp); st != engine.StatusOK {
+		return engine.Response{Status: st, RetryAfter: retryAfter, Reason: r, Duration: dur}
+	}
+
+	var w openAlexWork
+	if err := decodeJSONObject(resp.Body, &w); err != nil {
+		return engine.Response{Status: engine.StatusParseDrift, Reason: "invalid openalex singleton JSON: " + err.Error(), Duration: dur}
+	}
+	title := w.bestTitle()
+	hitURL := w.bestURL()
+	if title == "" || hitURL == "" {
+		return engine.Response{Status: engine.StatusEmpty, Duration: dur}
+	}
+	abstract := reconstructAbstract(w.AbstractInvertedIndex)
+	authors := w.authorNames(5)
+	snippet := abstract
+	if snippet == "" && len(authors) > 0 {
+		snippet = strings.Join(authors, ", ")
+		if w.PublicationYear > 0 {
+			snippet += fmt.Sprintf(" (%d)", w.PublicationYear)
+		}
+	}
+	return engine.Response{
+		Status:   engine.StatusOK,
+		Duration: dur,
+		Hits: []engine.RawHit{{
+			URL:         hitURL,
+			Title:       title,
+			Snippet:     truncateText(snippet, maxSnippet),
+			PublishedAt: w.PublicationDate,
+			Vertical:    engine.VerticalPapers,
+			License:     "CC0-1.0",
+			Attribution: "OpenAlex (CC0-1.0)",
+			Structured: map[string]any{
+				"openAlexId":   w.ID,
+				"doi":          w.DOI,
+				"year":         w.PublicationYear,
+				"citedByCount": w.CitedByCount,
+				"authors":      authors,
+			},
+		}},
+	}
 }
 
 // Lookup resolves a paper by DOI or OpenAlex work ID (W...) using free singleton endpoints.

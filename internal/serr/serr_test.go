@@ -3,6 +3,8 @@ package serr
 import (
 	"errors"
 	"net/http"
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -23,6 +25,7 @@ func TestErrorAndHTTPStatus(t *testing.T) {
 	cases := map[Code]int{
 		CodeInvalidRequest:       http.StatusBadRequest,
 		CodeInvalidFilter:        http.StatusBadRequest,
+		CodeInvalidURL:           http.StatusBadRequest,
 		CodeUnauthorized:         http.StatusUnauthorized,
 		CodeForbiddenHost:        http.StatusForbidden,
 		CodeSSRFBlocked:          http.StatusForbidden,
@@ -42,5 +45,25 @@ func TestErrorAndHTTPStatus(t *testing.T) {
 		if got := HTTPStatus(code); got != want {
 			t.Errorf("HTTPStatus(%s) = %d, want %d", code, got, want)
 		}
+	}
+}
+
+func TestSanitizeErrorStripsSecrets(t *testing.T) {
+	t.Parallel()
+	rawErr := &url.Error{
+		Op:  "Get",
+		URL: "https://api.mojeek.com/search?api_key=super-secret-123&q=golang",
+		Err: Wrap(CodeSSRFBlocked, "blocked host", errors.New("dial failed for api_key=super-secret-123")),
+	}
+	sanitized := SanitizeError(rawErr)
+	msg := sanitized.Error()
+	if strings.Contains(msg, "super-secret-123") {
+		t.Fatalf("SanitizeError leaked secret: %q", msg)
+	}
+	if !strings.Contains(msg, "https://api.mojeek.com/search") {
+		t.Fatalf("expected sanitized URL scheme/host/path to remain: %q", msg)
+	}
+	if code, ok := CodeOf(sanitized); !ok || code != CodeSSRFBlocked {
+		t.Fatalf("expected wrapped CodeSSRFBlocked to survive sanitization, got (%q, %v)", code, ok)
 	}
 }

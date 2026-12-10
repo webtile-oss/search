@@ -156,6 +156,31 @@ func TestRoute(t *testing.T) {
 			t.Fatalf("docs vertical missing ddg or github: %v", info.SelectedEngines)
 		}
 	})
+
+	t.Run("explicit news vertical includes default-disabled gdelt unless excluded", func(t *testing.T) {
+		info, _ := Route(engine.Query{Query: "semiconductor news", Vertical: engine.VerticalNews}, all)
+		if !slices.Contains(info.SelectedEngines, "gdelt") {
+			t.Fatalf("expected gdelt on explicit vertical=news, got %v", info.SelectedEngines)
+		}
+		infoExcl, _ := Route(engine.Query{Query: "semiconductor news", Vertical: engine.VerticalNews, ExcludeEngines: []string{"gdelt"}}, all)
+		if slices.Contains(infoExcl.SelectedEngines, "gdelt") {
+			t.Fatalf("expected excluded gdelt omitted on vertical=news, got %v", infoExcl.SelectedEngines)
+		}
+	})
+
+	t.Run("RoutePlan records short-circuit metadata and strips ecosystem prefixes", func(t *testing.T) {
+		rr := RoutePlan(engine.Query{Query: "npm:zod schema", Vertical: engine.VerticalAuto}, all)
+		if !rr.ShortCircuit || rr.ShortCircuitEco != "npm" || rr.NormalizedQuery != "zod schema" {
+			t.Fatalf("unexpected RoutePlan for npm:zod: %+v", rr)
+		}
+		if len(rr.WebFallback) == 0 {
+			t.Fatalf("expected WebFallback engines for npm: short-circuit")
+		}
+		rrPy := RoutePlan(engine.Query{Query: "pypi:httpx", Vertical: engine.VerticalAuto}, all)
+		if !rrPy.ShortCircuit || rrPy.ShortCircuitEco != "pypi" || !slices.Equal(rrPy.WebFallbackDomains, []string{"pypi.org"}) {
+			t.Fatalf("unexpected RoutePlan for pypi:httpx: %+v", rrPy)
+		}
+	})
 }
 
 func TestExtractDocsPackageHint(t *testing.T) {
