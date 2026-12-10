@@ -1,0 +1,24 @@
+# Build outputs
+bin/
+dist/
+licenses/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local editor, tool, and Joxo collaboration state (never committed to public OSS repos)
+.DS_Store
+.gitnexus/
+.joxo/
+.agents/
+.claude/
+.codex/
+.gemini/
+.pi/
+.mcp.json
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+JOXO.md
+JOXO_CONTEXT.md

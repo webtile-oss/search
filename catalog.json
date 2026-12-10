@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "brand": "Webtile",
+  "company": "Webtile Studios",
+  "domain": "webtile.sh",
+  "products": [
+    {
+      "id": "scrape",
+      "name": "Scrape",
+      "title": "Webtile Scrape",
+      "binary": "webtile-scrape",
+      "repo": "webtile-oss/scrape",
+      "site_url": "https://webtile.sh/scrape/",
+      "default_port": 4242,
+      "summary": "Single-binary web scraper and native MCP server."
+    },
+    {
+      "id": "focus",
+      "name": "Focus",
+      "title": "Webtile Focus",
+      "binary": "webtile-focus",
+      "repo": "webtile-oss/focus",
+      "site_url": "https://webtile.sh/focus/",
+      "default_port": 4243,
+      "summary": "Single-binary LSP code intelligence and native MCP server."
+    },
+    {
+      "id": "search",
+      "name": "Search",
+      "title": "Webtile Search",
+      "binary": "webtile-search",
+      "repo": "webtile-oss/search",
+      "site_url": "https://webtile.sh/search/",
+      "default_port": 4244,
+      "summary": "Single-binary web and vertical search engine and native MCP server."
+    }
+  ]
+}
