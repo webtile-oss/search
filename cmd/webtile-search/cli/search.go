@@ -162,15 +162,12 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 	var queryText string
 	if len(pos) == 1 && pos[0] == "-" {
-		raw, err := io.ReadAll(io.LimitReader(stdin, 4096))
+		var err error
+		queryText, err = readStdinQuery(ctx, stdin)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: read stdin query: %v\n", brand.BinaryName, err)
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return ExitInterrupted
-			}
-			return ExitFailure
+			return exitForError(ctx, err)
 		}
-		queryText = strings.TrimSpace(string(raw))
 	} else {
 		queryText = strings.TrimSpace(strings.Join(pos, " "))
 	}
@@ -234,6 +231,30 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		return ExitPartial
 	}
 	return ExitOK
+}
+
+func readStdinQuery(ctx context.Context, stdin io.Reader) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan readResult, 1)
+	go func() {
+		data, err := io.ReadAll(io.LimitReader(stdin, 4096))
+		ch <- readResult{data: data, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.err != nil {
+			return "", res.err
+		}
+		return strings.TrimSpace(string(res.data)), nil
+	}
 }
 
 func validateBatchEngineLists(req engine.BatchRequest) error {

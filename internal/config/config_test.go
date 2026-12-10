@@ -252,3 +252,101 @@ update_check = "on"
 		}
 	}
 }
+
+func TestStackExchangeProvenanceFingerprintAndEmptyAllowedHosts(t *testing.T) {
+	// P2-2: ConfiguredCredentialNames emits "stackexchange" matching Sources["stackexchange"].
+	a := Default()
+	a.Credentials.StackAppsKey = "se-key"
+	a.Credentials.Sources = map[string]string{"stackexchange": "env"}
+	names := a.Credentials.ConfiguredCredentialNames()
+	if !reflect.DeepEqual(names, []string{"stackexchange"}) {
+		t.Fatalf("ConfiguredCredentialNames = %v, want [stackexchange]", names)
+	}
+	if got := a.Credentials.SourceOf("stackexchange"); got != "env" {
+		t.Fatalf("SourceOf(stackexchange) = %q, want env", got)
+	}
+
+	b := Default()
+	b.Credentials.StackAppsKey = "se-key"
+	b.Credentials.Sources = map[string]string{"stackexchange": "credentials.toml"}
+	if a.SecurityFingerprint() == b.SecurityFingerprint() {
+		t.Fatalf("changing StackAppsKey provenance must change SecurityFingerprint")
+	}
+
+	// P2-6: WEBTILE_SEARCH_ALLOWED_HOSTS="" clears allowed_hosts from config.toml.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("allowed_hosts = [\"fromfile.local\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WEBTILE_SEARCH_CONFIG_FILE", cfgPath)
+	t.Setenv("WEBTILE_SEARCH_CREDENTIALS_FILE", filepath.Join(dir, "missing.toml"))
+	t.Setenv("WEBTILE_SEARCH_ALLOWED_HOSTS", "")
+	loaded, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv failed: %v", err)
+	}
+	if len(loaded.AllowedHosts) != 0 {
+		t.Fatalf("expected empty WEBTILE_SEARCH_ALLOWED_HOSTS to clear config.toml allowed_hosts, got %v", loaded.AllowedHosts)
+	}
+}
+
+func TestSaveConfigKeySymlinkedAncestorsAndDuplicateKeys(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// P2-3: duplicate keys are deduplicated when saving.
+	dupCfg := filepath.Join(dir, "dup.toml")
+	dupBody := "# header\negress = \"wireguard\"\nlisten = \"127.0.0.1:4244\"\negress = \"wireguard\"\n"
+	if err := os.WriteFile(dupCfg, []byte(dupBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveConfigKey(dupCfg, "egress", "direct"); err != nil {
+		t.Fatalf("SaveConfigKey on duplicate keys failed: %v", err)
+	}
+	raw, err := os.ReadFile(dupCfg) //nolint:gosec // test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(string(raw), "egress ="); count != 1 {
+		t.Fatalf("expected exactly 1 egress line after SaveConfigKey, got %d in:\n%s", count, string(raw))
+	}
+	var parsed Config
+	if err := LoadConfigFile(&parsed, dupCfg); err != nil {
+		t.Fatalf("LoadConfigFile failed: %v", err)
+	}
+	if parsed.Egress != EgressDirect || parsed.ListenAddr != "127.0.0.1:4244" {
+		t.Fatalf("unexpected parsed config after dedup save: %+v", parsed)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// P2-3: symlinked ancestor directory must be refused both for existing nested dir and new deeper dir.
+	realParent := filepath.Join(dir, "real-parent")
+	realNested := filepath.Join(realParent, "nested")
+	if err := os.MkdirAll(realNested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symParent := filepath.Join(dir, "sym-parent")
+	if err := os.Symlink(realParent, symParent); err != nil {
+		t.Fatal(err)
+	}
+
+	existingBehindSym := filepath.Join(symParent, "nested", "config.toml")
+	if err := SaveConfigKey(existingBehindSym, "egress", "direct"); err == nil {
+		t.Fatalf("expected SaveConfigKey to refuse existing dir behind symlink ancestor")
+	}
+	if _, err := os.Stat(filepath.Join(realNested, "config.toml")); !os.IsNotExist(err) {
+		t.Fatalf("SaveConfigKey wrote file through symlinked ancestor")
+	}
+
+	newDeeperBehindSym := filepath.Join(symParent, "nested", "deeper", "config.toml")
+	if err := SaveConfigKey(newDeeperBehindSym, "egress", "direct"); err == nil {
+		t.Fatalf("expected SaveConfigKey to refuse new subdir under symlink ancestor")
+	}
+	if _, err := os.Stat(filepath.Join(realNested, "deeper")); !os.IsNotExist(err) {
+		t.Fatalf("SaveConfigKey created directory through symlinked ancestor")
+	}
+}

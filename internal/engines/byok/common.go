@@ -51,11 +51,11 @@ func byokParseCap(q engine.Query, def, maxCap int) int {
 
 func buildScopedWebQuery(query string, includeDomains []string) string {
 	q := strings.TrimSpace(query)
-	if q == "" || len(includeDomains) == 0 || strings.Contains(strings.ToLower(q), "site:") {
+	if q == "" || len(includeDomains) == 0 || hasSiteOperator(q) {
 		return q
 	}
 	var domains []string
-	seen := make(map[string]bool, 5)
+	seen := make(map[string]bool, len(includeDomains))
 	for _, raw := range includeDomains {
 		d := strings.ToLower(strings.TrimSpace(raw))
 		d = strings.TrimPrefix(d, "*.")
@@ -69,17 +69,34 @@ func buildScopedWebQuery(query string, includeDomains []string) string {
 		}
 		seen[d] = true
 		domains = append(domains, d)
-		if len(domains) >= 5 {
-			break
-		}
 	}
-	if len(domains) == 0 {
+	if len(domains) == 0 || len(domains) > 5 {
 		return q
 	}
 	if len(domains) == 1 {
 		return q + " site:" + domains[0]
 	}
 	return q + " (site:" + strings.Join(domains, " OR site:") + ")"
+}
+
+func hasSiteOperator(q string) bool {
+	lower := strings.ToLower(q)
+	offset := 0
+	for {
+		idx := strings.Index(lower[offset:], "site:")
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		if pos == 0 {
+			return true
+		}
+		prev := lower[pos-1]
+		if prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' || prev == '(' || prev == '-' {
+			return true
+		}
+		offset = pos + len("site:")
+	}
 }
 
 func classifyHTTPOrDoerError(resp engine.HTTPResponse, err error, dur time.Duration, engineName string) (engine.Response, bool) {

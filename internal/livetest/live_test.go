@@ -432,11 +432,40 @@ func isTransientReason(reason string) bool {
 		"fetch_failed", "egress_unavailable",
 		"blocked", "challenge", "anomaly", "cooldown_skipped",
 		"connection refused", "no such host", "network is unreachable",
-		"tls handshake", "eof", "temporarily unavailable",
+		"tls handshake", "temporarily unavailable",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
+	if strings.Contains(lower, "eof") &&
+		!strings.Contains(lower, "invalid ") &&
+		!strings.Contains(lower, "json:") &&
+		!strings.Contains(lower, "parse") &&
+		!strings.Contains(lower, "xml") {
+		return true
+	}
 	return false
+}
+
+func TestIsTransientReasonParseEOF(t *testing.T) {
+	t.Parallel()
+	for _, parseErr := range []string{
+		"invalid openalex work JSON: unexpected EOF",
+		"json: unexpected EOF",
+		"parse drift: unexpected EOF",
+		"invalid arXiv Atom XML: unexpected EOF",
+	} {
+		if isTransientReason(parseErr) {
+			t.Fatalf("parse error %q must NOT be treated as transient", parseErr)
+		}
+	}
+	for _, trans := range []string{
+		"fetch_failed: unexpected EOF",
+		"EOF",
+	} {
+		if !isTransientReason(trans) {
+			t.Fatalf("transport error %q should be treated as transient", trans)
+		}
+	}
 }

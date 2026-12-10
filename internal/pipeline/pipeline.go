@@ -32,7 +32,7 @@ var (
 	_ engine.Service = (*Pipeline)(nil)
 
 	paperDOIRegex   = regexp.MustCompile(`(?i)^10\.\d{4,9}/\S+$`)
-	paperArxivRegex = regexp.MustCompile(`(?i)^arxiv:\d{4}\.\d{4,5}(?:v\d+)?$`)
+	paperArxivRegex = regexp.MustCompile(`(?i)^(?:arxiv:\s*(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?|(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?|https?://arxiv\.org/(?:abs|pdf)/(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?(?:\.pdf)?/?)$`)
 )
 
 // Option configures optional dependencies on Pipeline.
@@ -825,6 +825,7 @@ func (p *Pipeline) Lookup(ctx context.Context, req engine.LookupRequest) (engine
 	candidates := p.lookupCandidates(req)
 	var finalRes engine.LookupResult
 	var lastErr error
+	var lastLocalErr error
 	foundEngine := false
 
 	for _, id := range candidates {
@@ -848,7 +849,8 @@ func (p *Pipeline) Lookup(ctx context.Context, req engine.LookupRequest) (engine
 			if err != nil {
 				if isLocalRequestErr(err) {
 					releaseProbe(p.sched, le.ID())
-					return engine.LookupResult{}, err
+					lastLocalErr = err
+					continue
 				}
 				lastErr = err
 				p.sched.RecordOutcome(le.ID(), classifyAcquireError(err), 0)
@@ -860,7 +862,8 @@ func (p *Pipeline) Lookup(ctx context.Context, req engine.LookupRequest) (engine
 			res, err := le.Lookup(tctx, req)
 			if err != nil {
 				if isLocalRequestErr(err) {
-					return engine.LookupResult{}, err
+					lastLocalErr = err
+					continue
 				}
 				lastErr = err
 				continue
@@ -888,6 +891,9 @@ func (p *Pipeline) Lookup(ctx context.Context, req engine.LookupRequest) (engine
 			DurationMs:   dur.Milliseconds(),
 		}
 	} else if finalRes.Status == "" {
+		if lastErr == nil && lastLocalErr != nil {
+			return engine.LookupResult{}, lastLocalErr
+		}
 		src := ""
 		if len(candidates) > 0 {
 			src = candidates[0]

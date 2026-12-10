@@ -196,3 +196,18 @@ func TestBYOKErrorClassification304AndSecretRedaction(t *testing.T) {
 		t.Fatalf("SearXNG scoped query = %q, want %q", got, "context site:go.dev")
 	}
 }
+
+func TestBYOKBuildScopedWebQuery(t *testing.T) {
+	if got := buildScopedWebQuery("golang", []string{"a.com", "b.com", "c.com", "d.com", "e.com"}); got != "golang (site:a.com OR site:b.com OR site:c.com OR site:d.com OR site:e.com)" {
+		t.Fatalf("5 domains = %q", got)
+	}
+	if got := buildScopedWebQuery("golang", []string{"a.com", "b.com", "c.com", "d.com", "e.com", "f.com"}); got != "golang" {
+		t.Fatalf("6 domains should return unscoped query, got %q", got)
+	}
+	if got := buildScopedWebQuery("website: example", []string{"example.com"}); got != "website: example site:example.com" {
+		t.Fatalf("website: substring must not block site: scoping, got %q", got)
+	}
+	if got := buildScopedWebQuery("golang -site:reddit.com", []string{"go.dev"}); got != "golang -site:reddit.com" {
+		t.Fatalf("-site: operator must be preserved, got %q", got)
+	}
+}

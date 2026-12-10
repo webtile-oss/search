@@ -582,13 +582,17 @@ func scrubbedDaemonEnv(cfg config.Config) []string {
 		}
 	}
 	add("AUTH_TOKEN", cfg.AuthToken)
-	if len(cfg.AllowedHosts) > 0 {
-		add("ALLOWED_HOSTS", strings.Join(cfg.AllowedHosts, ","))
-	}
+	out = append(out, brand.EnvVar("ALLOWED_HOSTS")+"="+strings.Join(cfg.AllowedHosts, ","))
 	add("CACHE_MB", strconv.Itoa(cfg.CacheMB))
 	if cfg.CacheTTLWeb > 0 {
 		add("CACHE_TTL", cfg.CacheTTLWeb.String())
 	}
+	add("CACHE_TTL_VERTICAL", cfg.CacheTTLVertical.String())
+	if cfg.MaxBodyMB > 0 {
+		add("MAX_BODY_MB", strconv.Itoa(cfg.MaxBodyMB))
+	}
+	add("SPILL_DIR", cfg.SpillDir)
+	add("CONFIG_FILE", cfg.ConfigPath)
 	add("GO_MEM_LIMIT", cfg.GoMemLimit)
 	add("MAX_WEB", strconv.Itoa(cfg.MaxWeb))
 	add("MAX_VERTICAL", strconv.Itoa(cfg.MaxVertical))

@@ -406,12 +406,14 @@ func truncateBytesUTF8(s string, maxBytes int) string {
 		return s
 	}
 	if maxBytes <= 3 {
+		cut := 0
 		for i := range s {
 			if i > maxBytes {
-				return s[:i]
+				break
 			}
+			cut = i
 		}
-		return ""
+		return s[:cut]
 	}
 	limit := maxBytes - 3
 	cut := 0

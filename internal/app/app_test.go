@@ -3,12 +3,15 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -434,13 +437,41 @@ func TestRunServeReapsExpiredSpillDirOnStartup(t *testing.T) {
 	}
 }
 
+type cancelRecordingDoer struct {
+	startedOnce   sync.Once
+	startedCh     chan struct{}
+	calls         atomic.Int32
+	canceled      atomic.Bool
+	completedNano atomic.Int64
+	closed        atomic.Bool
+	closedNano    atomic.Int64
+	ctxErr        atomic.Value
+}
+
+func (d *cancelRecordingDoer) Do(ctx context.Context, _ engine.HTTPRequest) (engine.HTTPResponse, error) {
+	d.calls.Add(1)
+	d.startedOnce.Do(func() { close(d.startedCh) })
+	<-ctx.Done()
+	if errors.Is(ctx.Err(), context.Canceled) {
+		d.canceled.Store(true)
+	}
+	d.ctxErr.Store(ctx.Err())
+	d.completedNano.Store(time.Now().UnixNano())
+	return engine.HTTPResponse{}, ctx.Err()
+}
+
+func (d *cancelRecordingDoer) Close() error {
+	d.closed.Store(true)
+	d.closedNano.Store(time.Now().UnixNano())
+	return nil
+}
+
 func TestRunMCPStandaloneCleansUpOnImmediateEOF(t *testing.T) {
 	dir := t.TempDir()
 	cfgHome := filepath.Join(dir, "cfg")
 	if err := os.MkdirAll(filepath.Join(cfgHome, "webtile", "search"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Opt into update-check with offline/blocked state so Notifier.Check runs in background.
 	t.Setenv("XDG_CONFIG_HOME", cfgHome)
 	t.Setenv("WEBTILE_SEARCH_UPDATE_CHECK", "on")
 
@@ -471,9 +502,35 @@ func TestRunMCPStandaloneCleansUpOnImmediateEOF(t *testing.T) {
 	cfg.UpdateCheckEnv = "on"
 	cfg.SpillDir = filepath.Join(dir, "spill")
 
+	stub := &cancelRecordingDoer{startedCh: make(chan struct{})}
 	var logBuf bytes.Buffer
-	rt := &app.Runtime{LogOut: &logBuf}
-	if err := rt.RunMCP(t.Context(), cfg, true); err != nil {
-		t.Logf("RunMCP returned: %v (expected clean or EOF exit)", err)
+	rt := app.NewRuntimeWithOptions(
+		app.WithRuntimeHTTPDoer(stub),
+		app.WithRuntimeUpdateStatePath(filepath.Join(cfgHome, "webtile", "search", "update-check.json")),
+	)
+	rt.LogOut = &logBuf
+
+	runErr := rt.RunMCP(t.Context(), cfg, true)
+	returnedNano := time.Now().UnixNano()
+	if runErr != nil {
+		t.Fatalf("RunMCP returned unexpected error on immediate EOF: %v", runErr)
+	}
+	if stub.calls.Load() < 1 {
+		t.Fatalf("expected injected HTTPDoer to be invoked by Notifier.Check, got %d calls", stub.calls.Load())
+	}
+	if !stub.canceled.Load() {
+		t.Fatalf("expected Notifier.Check context to be canceled (ctx.Err=%v)", stub.ctxErr.Load())
+	}
+	completed := stub.completedNano.Load()
+	if completed == 0 || completed > returnedNano {
+		t.Fatalf("expected Notifier.Check to complete before RunMCP returned (completed=%d returned=%d)", completed, returnedNano)
+	}
+	if !stub.closed.Load() {
+		t.Fatalf("expected st.Close() to run before RunMCP returned")
+	}
+	closed := stub.closedNano.Load()
+	if closed < completed || closed > returnedNano {
+		t.Fatalf("expected st.Close() to run after Notifier.Check completed and before RunMCP returned (completed=%d closed=%d returned=%d)",
+			completed, closed, returnedNano)
 	}
 }

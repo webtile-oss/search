@@ -631,22 +631,25 @@ func SaveConfigKey(path, key, value string) error {
 	}
 
 	formatted := key + " = " + formatTOMLValue(key, value)
+	filtered := make([]string, 0, len(lines)+1)
 	replaced := false
-	for i, rawLine := range lines {
+	for _, rawLine := range lines {
 		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "[") {
-			continue
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, "[") {
+			if k, _, ok := strings.Cut(trimmed, "="); ok && strings.EqualFold(strings.TrimSpace(k), key) {
+				if !replaced {
+					filtered = append(filtered, formatted)
+					replaced = true
+				}
+				continue
+			}
 		}
-		if k, _, ok := strings.Cut(trimmed, "="); ok && strings.EqualFold(strings.TrimSpace(k), key) {
-			lines[i] = formatted
-			replaced = true
-			break
-		}
+		filtered = append(filtered, rawLine)
 	}
 	if !replaced {
-		lines = append(lines, formatted)
+		filtered = append(filtered, formatted)
 	}
-	out := strings.Join(lines, "\n") + "\n"
+	out := strings.Join(filtered, "\n") + "\n"
 
 	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
 	if err != nil {
@@ -680,7 +683,13 @@ func SaveConfigKey(path, key, value string) error {
 func ensureSafeConfigDir(dir string) error {
 	cleanDir := filepath.Clean(dir)
 	cleanTmp := filepath.Clean(os.TempDir())
-	for cur := cleanDir; cur != "" && cur != cleanTmp; {
+	for cur := cleanDir; cur != ""; {
+		if cleanTmp != "" && cur == cleanTmp {
+			break
+		}
+		if runtime.GOOS == "darwin" && (cur == "/var" || cur == "/tmp" || cur == "/etc") {
+			break
+		}
 		info, err := os.Lstat(cur) //nolint:gosec // Validating directory ancestors against symlinks.
 		if err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
@@ -689,9 +698,7 @@ func ensureSafeConfigDir(dir string) error {
 			if !info.IsDir() {
 				return serr.New(serr.CodeInvalidRequest, "config parent is not a directory: "+cur)
 			}
-			break
-		}
-		if !os.IsNotExist(err) {
+		} else if !os.IsNotExist(err) {
 			return err
 		}
 		parent := filepath.Dir(cur)
@@ -1017,7 +1024,7 @@ func (c Credentials) ConfiguredCredentialNames() []string {
 	add("github", c.GitHubToken)
 	add("openalex", c.OpenAlexAPIKey)
 	add("marginalia", c.MarginaliaAPIKey)
-	add("stackapps", c.StackAppsKey)
+	add("stackexchange", c.StackAppsKey)
 	add("searxng", c.SearXNGURL)
 	add("kagi", c.KagiAPIKey)
 	add("exa", c.ExaAPIKey)

@@ -34,6 +34,7 @@ fi
 
 WORK=$(mktemp -d -p "$TMPDIR" installtest.XXXXXX)
 SERVER_PID=""
+SPACE_DAEMON_PID=""
 SEARCH_ASSET=""
 SEARCH_ASSET_V2=""
 SCRAPE_ASSET=""
@@ -48,6 +49,10 @@ rm_file() {
 # cleanup removes only files and directories created by this test run (never rm -rf).
 # shellcheck disable=SC2329 # cleanup runs from the EXIT trap.
 cleanup() {
+  if [ -n "$SPACE_DAEMON_PID" ]; then
+    kill "$SPACE_DAEMON_PID" 2>/dev/null || true
+    wait "$SPACE_DAEMON_PID" 2>/dev/null || true
+  fi
   if [ -n "$SERVER_PID" ]; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -115,6 +120,9 @@ cleanup() {
     "$WORK/bin_u_uninst/webtile-scrape" \
     "$WORK/bin_u_gobin/go/bin/webtile-search" \
     "$WORK/bin_u_star/webtile-search" \
+    "$WORK/bin_u_fifo/webtile-search" \
+    "$WORK/bin space dir/webtile-search" \
+    "$WORK/space_stub/main.go" \
     "$WORK/home_setup/.profile" \
     "$WORK/home_setup/.bashrc" \
     "$WORK/home_path/.bashrc" \
@@ -128,6 +136,8 @@ cleanup() {
     "$WORK/home_u_sym/.bashrc" \
     "$WORK/home_u_sym/.bash_profile" \
     "$WORK/home_u_sym/real_profile" \
+    "$WORK/home_u_perm/.bashrc" \
+    "$WORK/home_u_perm/.bash_profile" \
     "$WORK/star_sums/checksums.txt" \
     "$WORK/star_sums/${SEARCH_ASSET:-none}" \
     "$WORK/home_root/.bashrc" \
@@ -180,12 +190,16 @@ cleanup() {
     "$WORK/bin_u_gobin/go" \
     "$WORK/bin_u_gobin" \
     "$WORK/bin_u_star" \
+    "$WORK/bin_u_fifo" \
+    "$WORK/bin space dir" \
+    "$WORK/space_stub" \
     "$WORK/home_setup" \
     "$WORK/home_path" \
     "$WORK/home_nomod" \
     "$WORK/home_u_setup" \
     "$WORK/home_u_uninst" \
     "$WORK/home_u_sym" \
+    "$WORK/home_u_perm" \
     "$WORK/star_sums" \
     "$WORK/home_root" \
     "$WORK"
@@ -616,5 +630,74 @@ env NO_SETUP=1 VERSION="$VER" BASE_URL="$BASE/star_sums" INSTALL_DIR="$WORK/bin_
   sh "$UNIFIED_SCRIPT" --products search > "$WORK/out.log" 2>&1 \
   || fail "case 21 '*' checksum prefix failed: $(cat "$WORK/out.log")"
 [ -x "$WORK/bin_u_star/webtile-search" ] || fail "case 21 binary missing"
+
+# Case 22: preserve 0600 shell profile permissions under umask 0022 on uninstall PATH cleanup
+mkdir -p "$WORK/home_u_perm"
+printf '# private profile\n' > "$WORK/home_u_perm/$BASH_PROFILE_NAME"
+chmod 600 "$WORK/home_u_perm/$BASH_PROFILE_NAME"
+(
+  umask 0022
+  env VERSION="$VER" BASE_URL="$BASE/multi" HOME="$WORK/home_u_perm" SHELL=/bin/bash \
+    sh "$UNIFIED_SCRIPT" --products search --dir "$WORK/bin_u_uninst" --add-to-path --no-setup > "$WORK/out.log" 2>&1 \
+    || fail "case 22 install failed: $(cat "$WORK/out.log")"
+  env HOME="$WORK/home_u_perm" SHELL=/bin/bash \
+    sh "$UNIFIED_SCRIPT" --uninstall search --dir "$WORK/bin_u_uninst" --yes > "$WORK/out.log" 2>&1 \
+    || fail "case 22 uninstall failed: $(cat "$WORK/out.log")"
+)
+PERM_MODE=$(python3 -c 'import os, stat, sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$WORK/home_u_perm/$BASH_PROFILE_NAME")
+[ "$PERM_MODE" = "0o600" ] || fail "case 22 changed 0600 profile mode to $PERM_MODE under umask 0022"
+grep -Fqx -- '# private profile' "$WORK/home_u_perm/$BASH_PROFILE_NAME" || fail "case 22 lost existing profile content"
+
+# Case 23: stop_daemon_for_bin stops a daemon installed in a directory path containing spaces
+if command -v go >/dev/null 2>&1; then
+  mkdir -p "$WORK/space_stub" "$WORK/bin space dir"
+  cat > "$WORK/space_stub/main.go" <<'GOEOF'
+package main
+
+import (
+	"os"
+	"time"
+)
+
+var marker = "github.com/webtile-oss/search"
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		time.Sleep(30 * time.Second)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "marker" {
+		println(marker)
+	}
+}
+GOEOF
+  go build -o "$WORK/bin space dir/webtile-search" "$WORK/space_stub/main.go"
+  "$WORK/bin space dir/webtile-search" serve --listen off >/dev/null 2>&1 &
+  SPACE_DAEMON_PID=$!
+  sleep 0.1
+  kill -0 "$SPACE_DAEMON_PID" 2>/dev/null || fail "case 23 test daemon failed to start"
+  env HOME="$WORK/home_u_perm" SHELL=/bin/bash \
+    sh "$UNIFIED_SCRIPT" --uninstall search --dir "$WORK/bin space dir" --yes --no-modify-path > "$WORK/out.log" 2>&1 \
+    || fail "case 23 uninstall failed: $(cat "$WORK/out.log")"
+  i=0
+  while [ "$i" -lt 20 ]; do
+    if ! kill -0 "$SPACE_DAEMON_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+  if kill -0 "$SPACE_DAEMON_PID" 2>/dev/null; then
+    fail "case 23 stop_daemon_for_bin did not stop daemon in path with spaces"
+  fi
+  SPACE_DAEMON_PID=""
+fi
+
+# Case 24: FIFO at dest does not hang grep during --uninstall
+mkdir -p "$WORK/bin_u_fifo"
+mkfifo "$WORK/bin_u_fifo/webtile-search"
+if sh "$UNIFIED_SCRIPT" --uninstall search --dir "$WORK/bin_u_fifo" --yes > "$WORK/out.log" 2>&1; then
+  fail "case 24 --uninstall removed FIFO without FORCE=1"
+fi
+[ -p "$WORK/bin_u_fifo/webtile-search" ] || fail "case 24 unexpectedly removed FIFO"
 
 echo "install_test.sh: ALL CASES PASSED"

@@ -181,6 +181,27 @@ func TestRoute(t *testing.T) {
 			t.Fatalf("unexpected RoutePlan for pypi:httpx: %+v", rrPy)
 		}
 	})
+
+	t.Run("Go compiler directives are not hijacked as go: package short-circuits", func(t *testing.T) {
+		for _, q := range []string{
+			"what does go:embed do in golang",
+			"go:embed tutorial",
+			"go:generate example",
+			"go:build linux",
+			"go:cgo_import_dynamic usage",
+		} {
+			rr := RoutePlan(engine.Query{Query: q, Vertical: engine.VerticalAuto}, all)
+			if rr.ShortCircuit || rr.ShortCircuitEco != "" {
+				t.Fatalf("query %q unexpectedly short-circuited: %+v", q, rr)
+			}
+			if rr.NormalizedQuery != q {
+				t.Fatalf("query %q unexpectedly stripped to %q", q, rr.NormalizedQuery)
+			}
+			if !slices.Contains(rr.Info.SelectedEngines, "ddg") {
+				t.Fatalf("query %q should route to web/code engines, got %v", q, rr.Info.SelectedEngines)
+			}
+		}
+	})
 }
 
 func TestExtractDocsPackageHint(t *testing.T) {

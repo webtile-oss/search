@@ -194,7 +194,6 @@ param(
     }
 
     function Test-IsReparsePoint([string]$Path) {
-        if (-not (Test-Path -LiteralPath $Path)) { return $false }
         $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
         if ($null -eq $item) { return $false }
         return [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
@@ -217,19 +216,60 @@ param(
         return $text.IndexOf("github.com/$Repo", [System.StringComparison]::Ordinal) -ge 0
     }
 
-    function Stop-WebtileDaemon([string]$BinaryName) {
-        $procName = $BinaryName -replace '\.exe$', ''
-        $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
-        foreach ($p in $procs) {
-            try {
-                $p.CloseMainWindow() | Out-Null
-                if (-not $p.WaitForExit(1500)) {
-                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-                    $p.WaitForExit(1500) | Out-Null
+    function Stop-WebtileDaemon([string]$DestPath) {
+        if ([string]::IsNullOrEmpty($DestPath)) { return }
+        $resolvedDest = $DestPath
+        try {
+            $resolvedDest = [System.IO.Path]::GetFullPath($DestPath)
+        }
+        catch {
+            $resolvedDest = $DestPath
+        }
+        $procName = [System.IO.Path]::GetFileNameWithoutExtension($resolvedDest)
+        $cimFailed = $false
+        try {
+            $exeFilter = ($procName + '.exe').Replace("'", "''")
+            $cimProcs = @(Get-CimInstance Win32_Process -Filter "Name = '$exeFilter'" -ErrorAction Stop)
+            foreach ($cp in $cimProcs) {
+                $exePath = [string]$cp.ExecutablePath
+                $cmdLine = [string]$cp.CommandLine
+                if (-not [string]::IsNullOrEmpty($exePath) -and (($exePath -ieq $resolvedDest) -or ($exePath -ieq $DestPath)) -and ($cmdLine -match '\bserve\b')) {
+                    try {
+                        $p = Get-Process -Id ([int]$cp.ProcessId) -ErrorAction SilentlyContinue
+                        if ($null -ne $p) {
+                            $p.CloseMainWindow() | Out-Null
+                            if (-not $p.WaitForExit(1500)) {
+                                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                                $p.WaitForExit(1500) | Out-Null
+                            }
+                        }
+                    }
+                    catch {
+                        # Ignore already-exited or inaccessible processes.
+                    }
                 }
             }
-            catch {
-                # Ignore already-exited or inaccessible processes.
+        }
+        catch {
+            $cimFailed = $true
+        }
+        if ($cimFailed) {
+            $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object {
+                $pPath = ''
+                try { $pPath = [string]$_.Path } catch { $pPath = '' }
+                -not [string]::IsNullOrEmpty($pPath) -and (($pPath -ieq $resolvedDest) -or ($pPath -ieq $DestPath))
+            })
+            foreach ($p in $procs) {
+                try {
+                    $p.CloseMainWindow() | Out-Null
+                    if (-not $p.WaitForExit(1500)) {
+                        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                        $p.WaitForExit(1500) | Out-Null
+                    }
+                }
+                catch {
+                    # Ignore already-exited or inaccessible processes.
+                }
             }
         }
     }
@@ -352,12 +392,13 @@ param(
             }
             foreach ($product in $toRemove) {
                 $dest = Join-Path $installDir "$($product.Binary).exe"
-                if (Test-Path -LiteralPath $dest -PathType Container) {
-                    throw "$dest is a folder; refusing to remove"
-                }
-                if (-not (Test-Path -LiteralPath $dest)) {
+                $item = Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+                if ($null -eq $item) {
                     Write-Output "$($product.Binary): not installed at $dest"
                     continue
+                }
+                if ($item.PSIsContainer) {
+                    throw "$dest is a folder; refusing to remove"
                 }
                 $safeToExec = $true
                 if (Test-IsReparsePoint $dest) {
@@ -389,7 +430,9 @@ param(
                         Write-Warning "setup --undo failed for $($product.Binary): $($_.Exception.Message)"
                     }
                 }
-                Stop-WebtileDaemon $product.Binary
+                if ($safeToExec) {
+                    Stop-WebtileDaemon $dest
+                }
                 Remove-Item -LiteralPath $dest -Force
                 Write-Output "removed $($product.Binary) from $dest"
             }

@@ -97,7 +97,6 @@
     }
 
     function Test-IsReparsePoint([string]$Path) {
-        if (-not (Test-Path -LiteralPath $Path)) { return $false }
         $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
         if ($null -eq $item) { return $false }
         return [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)

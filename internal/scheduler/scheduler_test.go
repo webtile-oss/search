@@ -384,3 +384,30 @@ func TestDoSingleflightPanicRecovery(t *testing.T) {
 		t.Fatalf("subsequent DoSingleflight = (%v, %v), want (recovered, nil)", val, err)
 	}
 }
+
+func TestDecreasingRetryAfterDoesNotShortenOpenUntil(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := New(10, 10, 2,
+		WithNow(func() time.Time { return now }),
+		WithJitter(func(base time.Duration) time.Duration { return base }),
+	)
+
+	s.RecordOutcome("ddg", engine.StatusRateLimited, 120*time.Second)
+	s.RecordOutcome("ddg", engine.StatusRateLimited, 5*time.Second)
+
+	now = now.Add(10 * time.Second)
+	ci := s.Circuit("ddg")
+	if ci.State != "open" || ci.CooldownRemaining != 110*time.Second {
+		t.Fatalf("Circuit after decreasing Retry-After = %+v, want open 110s", ci)
+	}
+	if ok, retry := s.Allow("ddg"); ok || retry != 110*time.Second {
+		t.Fatalf("Allow after decreasing Retry-After = (%v, %v), want (false, 110s)", ok, retry)
+	}
+
+	// Even when 60s backoff ladder triggers, openUntil must stay >= retryUntil (120s from t0 -> 110s remaining).
+	s.RecordOutcome("ddg", engine.StatusError, 2*time.Second)
+	ci = s.Circuit("ddg")
+	if ci.State != "open" || ci.CooldownRemaining != 110*time.Second {
+		t.Fatalf("Circuit after subsequent error = %+v, want open 110s", ci)
+	}
+}

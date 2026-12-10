@@ -733,6 +733,9 @@ func TestPipelineVerdictEmptyPlusFailLookupInvalidAndSpillParentSymlink(t *testi
 		s2.RecordOutcome("ddg", engine.StatusBlocked, 0)
 	}
 	clk = clk.Add(30 * time.Second) // ddg now half_open
+	if ok, _ := s2.Allow("ddg"); !ok {
+		t.Fatal("expected half_open probe allowed before runSingleEngine")
+	}
 	pCancel := New(config.Default(), []engine.Engine{ddgEng}, fakeNorm{}, nil, s2, &fakeMetrics{}, nil)
 	pCancel.runSingleEngine(canceledCtx, engine.Query{Query: "test"}, ddgEng)
 	if ci := s2.Circuit("ddg"); ci.State != "half_open" {
@@ -775,5 +778,103 @@ func TestPipelineVerdictEmptyPlusFailLookupInvalidAndSpillParentSymlink(t *testi
 	}
 	if _, err := os.Stat(newBatch); err != nil {
 		t.Fatalf("expected fresh spill dir to remain: %v", err)
+	}
+}
+
+func TestPipelineLookupPaperArXivVariantsAndInvalidMultiCandidate(t *testing.T) {
+	t.Parallel()
+
+	clk := time.Unix(1_700_000_000, 0)
+	sched := scheduler.New(4, 4, 2,
+		scheduler.WithNow(func() time.Time { return clk }),
+		scheduler.WithJitter(func(base time.Duration) time.Duration { return base }),
+	)
+
+	var oaCalls, crCalls, axCalls atomic.Int32
+	openalex := &fakeLookupEngine{
+		fakeEngine: fakeEngine{id: "openalex", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalPapers}, enabled: true},
+		kinds:      []engine.LookupKind{engine.LookupKindPaper},
+		lookupFn: func(_ context.Context, req engine.LookupRequest) (engine.LookupResult, error) {
+			oaCalls.Add(1)
+			return engine.LookupResult{}, serr.New(serr.CodeInvalidRequest, "not an openalex id or doi: "+req.Target)
+		},
+	}
+	crossref := &fakeLookupEngine{
+		fakeEngine: fakeEngine{id: "crossref", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalPapers}, enabled: true},
+		kinds:      []engine.LookupKind{engine.LookupKindPaper},
+		lookupFn: func(_ context.Context, req engine.LookupRequest) (engine.LookupResult, error) {
+			crCalls.Add(1)
+			return engine.LookupResult{}, serr.New(serr.CodeInvalidRequest, "not a doi: "+req.Target)
+		},
+	}
+	arxiv := &fakeLookupEngine{
+		fakeEngine: fakeEngine{id: "arxiv", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalPapers}, enabled: true},
+		kinds:      []engine.LookupKind{engine.LookupKindPaper},
+		lookupFn: func(_ context.Context, req engine.LookupRequest) (engine.LookupResult, error) {
+			axCalls.Add(1)
+			if req.Target == "not-a-paper-id" {
+				return engine.LookupResult{}, serr.New(serr.CodeInvalidRequest, "invalid arXiv identifier")
+			}
+			return engine.LookupResult{
+				Status:       engine.LookupStatusOK,
+				Kind:         engine.LookupKindPaper,
+				Target:       req.Target,
+				Title:        "Attention Is All You Need",
+				CanonicalURL: "https://arxiv.org/abs/" + req.Target,
+				SourceEngine: "arxiv",
+			}, nil
+		},
+	}
+
+	p := New(config.Default(), []engine.Engine{openalex, crossref, arxiv}, fakeNorm{}, nil, sched, &fakeMetrics{}, nil)
+
+	arxivTargets := []string{
+		"1706.03762",
+		"1706.03762v7",
+		"hep-th/9901001",
+		"https://arxiv.org/abs/1706.03762",
+	}
+	for _, target := range arxivTargets {
+		res, err := p.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindPaper, Target: target})
+		if err != nil {
+			t.Fatalf("Lookup(%q) unexpected err: %v", target, err)
+		}
+		if res.Status != engine.LookupStatusOK || res.SourceEngine != "arxiv" {
+			t.Fatalf("Lookup(%q) = %+v, want OK from arxiv", target, res)
+		}
+	}
+	if oaCalls.Load() != 0 || crCalls.Load() != 0 || int(axCalls.Load()) != len(arxivTargets) {
+		t.Fatalf("arXiv targets should route directly to arxiv without calling openalex/crossref: oa=%d cr=%d ax=%d",
+			oaCalls.Load(), crCalls.Load(), axCalls.Load())
+	}
+
+	// Malformed paper target falls through all 3 candidates and returns INVALID_REQUEST without tripping circuits.
+	for range 4 {
+		_, err := p.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindPaper, Target: "not-a-paper-id"})
+		if code, ok := serr.CodeOf(err); !ok || code != serr.CodeInvalidRequest {
+			t.Fatalf("Lookup(not-a-paper-id) err = %v, want INVALID_REQUEST", err)
+		}
+	}
+	for _, id := range []string{"openalex", "crossref", "arxiv"} {
+		if ci := sched.Circuit(id); ci.State != "closed" {
+			t.Fatalf("circuit %s = %+v, want closed after local INVALID_REQUEST", id, ci)
+		}
+	}
+
+	// Even when lookupCandidates yields a multi-candidate list where early candidates return INVALID_REQUEST,
+	// Lookup continues to later candidates instead of aborting on the first local error.
+	oaCalls.Store(0)
+	crCalls.Store(0)
+	axCalls.Store(0)
+	resFallback, err := p.Lookup(context.Background(), engine.LookupRequest{Kind: engine.LookupKindPaper, Target: "custom-arxiv-like-token"})
+	if err != nil {
+		t.Fatalf("Lookup(custom-arxiv-like-token) unexpected err: %v", err)
+	}
+	if resFallback.Status != engine.LookupStatusOK || resFallback.SourceEngine != "arxiv" {
+		t.Fatalf("Lookup(custom-arxiv-like-token) = %+v, want OK from arxiv", resFallback)
+	}
+	if oaCalls.Load() != 1 || crCalls.Load() != 1 || axCalls.Load() != 1 {
+		t.Fatalf("expected openalex->crossref->arxiv continuation on local errors, got oa=%d cr=%d ax=%d",
+			oaCalls.Load(), crCalls.Load(), axCalls.Load())
 	}
 }

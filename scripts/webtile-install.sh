@@ -309,13 +309,9 @@ remove_path_line_if_empty() {
   shell_profile
   if [ -f "$PROFILE_FILE" ] && grep -Fqx -- "$PATH_LINE" "$PROFILE_FILE"; then
     rp_tmp="$PROFILE_FILE.webtile-tmp.$$"
-    grep -Fvx -- "$PATH_LINE" "$PROFILE_FILE" > "$rp_tmp" || true
-    if [ -L "$PROFILE_FILE" ]; then
-      cat "$rp_tmp" > "$PROFILE_FILE"
-      rm -f -- "$rp_tmp"
-    else
-      mv -f "$rp_tmp" "$PROFILE_FILE"
-    fi
+    (umask 077 && grep -Fvx -- "$PATH_LINE" "$PROFILE_FILE" > "$rp_tmp") || true
+    cat "$rp_tmp" > "$PROFILE_FILE"
+    rm -f -- "$rp_tmp"
     printf 'removed %s PATH entry from %s\n' "$INSTALL_DIR" "$PROFILE_FILE"
   fi
 }
@@ -324,7 +320,18 @@ stop_daemon_for_bin() {
   sd_dest=$1
   sd_uid=$(id -u)
   sd_pids=$(ps -u "$sd_uid" -o pid=,args= 2>/dev/null | awk -v target="$sd_dest" '
-    $2 == target && ($3 == "serve" || $3 == "daemon") { print $1 }
+    {
+      pid = $1
+      line = $0
+      sub(/^[ \t]*[0-9]+[ \t]+/, "", line)
+      tlen = length(target)
+      if (substr(line, 1, tlen) == target) {
+        rest = substr(line, tlen + 1)
+        if (rest ~ /^[ \t]+(serve|daemon)([ \t]|$)/) {
+          print pid
+        }
+      }
+    }
   ') || true
   for sd_pid in $sd_pids; do
     kill -TERM "$sd_pid" 2>/dev/null || true
@@ -548,7 +555,7 @@ if [ "$UNINSTALL_SET" = 1 ]; then
         fi
         printf 'webtile-install: warning: removing %s owned by uid %s\n' "$dest" "$un_owner_uid" >&2
       fi
-      if ! LC_ALL=C grep -q -F "$marker" "$dest" 2>/dev/null; then
+      if [ ! -f "$dest" ] || ! LC_ALL=C grep -q -F "$marker" "$dest" 2>/dev/null; then
         safe_to_exec=0
         if [ "${FORCE:-0}" != 1 ]; then
           die "$dest does not carry $marker marker; refusing to remove (set FORCE=1 to override)"
@@ -697,7 +704,7 @@ install_product() {
         die "$ip_dest is owned by uid $ip_owner_uid (current uid $ip_cur_uid); remove it or set FORCE=1 to overwrite"
       fi
       printf 'webtile-install: warning: overwriting %s owned by uid %s\n' "$ip_dest" "$ip_owner_uid" >&2
-    elif ! LC_ALL=C grep -q -F "$ip_marker" "$ip_dest" 2>/dev/null; then
+    elif [ ! -f "$ip_dest" ] || ! LC_ALL=C grep -q -F "$ip_marker" "$ip_dest" 2>/dev/null; then
       if [ "${FORCE:-0}" != 1 ]; then
         die "$ip_dest already exists and does not appear to be $PROD_BIN; remove it or set FORCE=1 to overwrite"
       fi

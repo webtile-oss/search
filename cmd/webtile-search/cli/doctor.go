@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -252,7 +253,7 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 	}
 
 	if rawSearXNG := strings.TrimSpace(cfg.Credentials.SearXNGURL); rawSearXNG != "" {
-		report.SearXNG = inspectDoctorSearXNG(ctx, rawSearXNG, host.resolver)
+		report.SearXNG = inspectDoctorSearXNG(ctx, rawSearXNG, cfg.Egress, host.resolver)
 	}
 
 	// Read-only PATH detection for sibling Webtile tools.
@@ -300,7 +301,7 @@ func filterNonEmptySources(src map[string]string) map[string]string {
 	return out
 }
 
-func inspectDoctorSearXNG(ctx context.Context, rawURL string, resolver netutil.Resolver) *doctorSearXNGInfo {
+func inspectDoctorSearXNG(ctx context.Context, rawURL string, egressMode config.EgressMode, resolver netutil.Resolver) *doctorSearXNGInfo {
 	info := &doctorSearXNGInfo{Configured: true}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" || u.User != nil {
@@ -312,7 +313,14 @@ func inspectDoctorSearXNG(ctx context.Context, rawURL string, resolver netutil.R
 		info.Error = "SearXNG URL scheme must be http or https"
 		return info
 	}
-	info.Host = strings.ToLower(u.Hostname())
+	hostname := strings.ToLower(u.Hostname())
+	info.Host = hostname
+	if egressMode == config.EgressWireGuard {
+		if _, err := netip.ParseAddr(hostname); err != nil {
+			info.PinnedIPs = []string{"deferred (resolved via WireGuard tunnel at runtime)"}
+			return info
+		}
+	}
 	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	hp, err := netutil.NewHostPinnedDialer(resolveCtx, u.Hostname(), resolver, nil)

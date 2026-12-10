@@ -189,15 +189,33 @@ func BuildLocalStack(ctx context.Context, cfg config.Config, opts ...StackOption
 			if eg != nil {
 				_ = eg.Close()
 			}
+			if c, ok := o.httpDoer.(io.Closer); ok {
+				_ = c.Close()
+			}
 		},
 	}
 	return st, nil
 }
 
+// RuntimeOption configures optional overrides on Runtime (primarily for offline testing).
+type RuntimeOption func(*Runtime)
+
+// WithRuntimeHTTPDoer injects a custom engine.HTTPDoer for Runtime standalone, MCP, and update-check calls.
+func WithRuntimeHTTPDoer(doer engine.HTTPDoer) RuntimeOption {
+	return func(r *Runtime) { r.httpDoer = doer }
+}
+
+// WithRuntimeUpdateStatePath overrides the persisted update-check state path used by Runtime.
+func WithRuntimeUpdateStatePath(path string) RuntimeOption {
+	return func(r *Runtime) { r.updateStatePath = path }
+}
+
 // Runtime implements cli.Runtime backed by the real Webtile Search subsystems.
 type Runtime struct {
-	ExePath string
-	LogOut  io.Writer
+	ExePath         string
+	LogOut          io.Writer
+	httpDoer        engine.HTTPDoer
+	updateStatePath string
 }
 
 var _ cli.Runtime = (*Runtime)(nil)
@@ -211,10 +229,32 @@ func NewRuntime() *Runtime {
 	}
 }
 
+// NewRuntimeWithOptions returns a Runtime configured with optional overrides.
+func NewRuntimeWithOptions(opts ...RuntimeOption) *Runtime {
+	r := NewRuntime()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
+}
+
+func (r *Runtime) stackOptions() []StackOption {
+	opts := []StackOption{WithLogWriter(r.logWriter())}
+	if r.httpDoer != nil {
+		opts = append(opts, WithHTTPDoer(r.httpDoer))
+	}
+	if r.updateStatePath != "" {
+		opts = append(opts, WithUpdateStatePath(r.updateStatePath))
+	}
+	return opts
+}
+
 // GetService returns either an in-process standalone Service or a shared local daemon IPC client.
 func (r *Runtime) GetService(ctx context.Context, cfg config.Config, standalone bool) (engine.Service, func(), error) {
 	if standalone {
-		st, err := BuildLocalStack(ctx, cfg, WithLogWriter(r.logWriter()))
+		st, err := BuildLocalStack(ctx, cfg, r.stackOptions()...)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -234,7 +274,7 @@ func (r *Runtime) RunServe(ctx context.Context, cfg config.Config, idle time.Dur
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	st, err := BuildLocalStack(ctx, cfg, WithLogWriter(r.logWriter()))
+	st, err := BuildLocalStack(ctx, cfg, r.stackOptions()...)
 	if err != nil {
 		return err
 	}
@@ -295,7 +335,7 @@ func (r *Runtime) RunMCP(ctx context.Context, cfg config.Config, standalone bool
 	logger := newLogger(r.logWriter(), cfg.LogLevel)
 
 	if standalone {
-		st, err := BuildLocalStack(ctx, cfg, WithLogWriter(r.logWriter()))
+		st, err := BuildLocalStack(ctx, cfg, r.stackOptions()...)
 		if err != nil {
 			return err
 		}
@@ -335,7 +375,10 @@ func (r *Runtime) RunMCP(ctx context.Context, cfg config.Config, standalone bool
 	}()
 
 	var notifier engine.UpdateNoticeProvider
-	statePath, _ := updatecheck.SettingPath()
+	statePath := r.updateStatePath
+	if statePath == "" {
+		statePath, _ = updatecheck.SettingPath()
+	}
 	mode, _, _ := updatecheck.ResolveMode(cfg.UpdateCheckEnv, statePath)
 	if mode == updatecheck.ModeOn {
 		doer, cd, doerErr := r.httpDoerContext(bgCtx, cfg)
@@ -399,6 +442,13 @@ func (r *Runtime) HTTPDoer(cfg config.Config) (engine.HTTPDoer, func(), error) {
 }
 
 func (r *Runtime) httpDoerContext(ctx context.Context, cfg config.Config) (engine.HTTPDoer, func(), error) {
+	if r.httpDoer != nil {
+		return r.httpDoer, func() {
+			if c, ok := r.httpDoer.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}, nil
+	}
 	logger := newLogger(r.logWriter(), cfg.LogLevel)
 	eg, err := egress.NewController(ctx, cfg, logger)
 	if err != nil {

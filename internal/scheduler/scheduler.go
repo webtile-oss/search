@@ -501,7 +501,13 @@ func (s *Scheduler) tripOpenLocked(engineID string, es *engineState, now time.Ti
 	es.state = circuitStateOpen
 	es.probeInFlight = false
 	es.probeStartedAt = time.Time{}
-	es.openUntil = now.Add(cooldown)
+	until := now.Add(cooldown)
+	if until.After(es.openUntil) {
+		es.openUntil = until
+	}
+	if es.retryUntil.After(es.openUntil) {
+		es.openUntil = es.retryUntil
+	}
 	s.recordCircuitLocked(engineID, es.state)
 }
 

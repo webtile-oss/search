@@ -144,3 +144,23 @@ func TestClassifyDoerErrorMappings(t *testing.T) {
 		t.Fatalf("net.Error timeout -> %q, want timeout", st)
 	}
 }
+
+func TestBuildScopedWebQuery(t *testing.T) {
+	if got := buildScopedWebQuery("golang", []string{"go.dev"}); got != "golang site:go.dev" {
+		t.Fatalf("1 domain = %q", got)
+	}
+	five := []string{"a.com", "b.com", "c.com", "d.com", "e.com"}
+	if got := buildScopedWebQuery("golang", five); got != "golang (site:a.com OR site:b.com OR site:c.com OR site:d.com OR site:e.com)" {
+		t.Fatalf("5 domains = %q", got)
+	}
+	six := []string{"a.com", "b.com", "c.com", "d.com", "e.com", "f.com"}
+	if got := buildScopedWebQuery("golang", six); got != "golang" {
+		t.Fatalf("6 domains should return unscoped query, got %q", got)
+	}
+	if got := buildScopedWebQuery("website: example", []string{"example.com"}); got != "website: example site:example.com" {
+		t.Fatalf("website: substring must not block site: scoping, got %q", got)
+	}
+	if got := buildScopedWebQuery("golang site:go.dev", []string{"pkg.go.dev"}); got != "golang site:go.dev" {
+		t.Fatalf("existing site: operator must be preserved, got %q", got)
+	}
+}

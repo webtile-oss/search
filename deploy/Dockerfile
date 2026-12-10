@@ -48,4 +48,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD ["curl", "-fsS", "http://127.0.0.1:4244/health/liveness"]
 
 ENTRYPOINT ["/usr/local/bin/webtile-search"]
-CMD ["serve", "--listen", "0.0.0.0:4244"]
+CMD ["serve", "--listen", "0.0.0.0:4244", "--daemon-idle", "0"]

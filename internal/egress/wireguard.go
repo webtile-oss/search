@@ -20,7 +20,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/webtile-oss/search/internal/config"
@@ -406,7 +405,7 @@ func LoadWireGuardConfigMode(path string) (*WGConfig, os.FileMode, error) {
 		}
 	}
 
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // Operator-chosen WireGuard config file.
+	f, err := openWGFileReadOnly(path)
 	if err != nil {
 		return nil, 0, fmt.Errorf("open wireguard config: %w", err)
 	}
@@ -766,7 +765,7 @@ func hashWGConfigPrivateKey(path string) ([32]byte, bool) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxWireGuardConfigBytes {
 		return zero, false
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // Path validated above and re-checked via f.Stat().
+	f, err := openWGFileReadOnly(path)
 	if err != nil {
 		return zero, false
 	}

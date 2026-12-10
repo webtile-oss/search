@@ -315,12 +315,19 @@ func normalizeArXivID(raw string) (string, bool) {
 	case strings.HasPrefix(lower, "arxiv:"):
 		s = strings.TrimSpace(s[len("arxiv:"):])
 	case strings.HasPrefix(lower, "https://arxiv.org/abs/"):
-		s = strings.TrimPrefix(s, s[:len("https://arxiv.org/abs/")])
+		s = s[len("https://arxiv.org/abs/"):]
 	case strings.HasPrefix(lower, "http://arxiv.org/abs/"):
-		s = strings.TrimPrefix(s, s[:len("http://arxiv.org/abs/")])
+		s = s[len("http://arxiv.org/abs/"):]
 	case strings.HasPrefix(lower, "https://arxiv.org/pdf/"):
-		s = strings.TrimPrefix(s, s[:len("https://arxiv.org/pdf/")])
-		s = strings.TrimSuffix(s, ".pdf")
+		s = strings.Trim(s[len("https://arxiv.org/pdf/"):], "/")
+		if strings.HasSuffix(strings.ToLower(s), ".pdf") {
+			s = s[:len(s)-4]
+		}
+	case strings.HasPrefix(lower, "http://arxiv.org/pdf/"):
+		s = strings.Trim(s[len("http://arxiv.org/pdf/"):], "/")
+		if strings.HasSuffix(strings.ToLower(s), ".pdf") {
+			s = s[:len(s)-4]
+		}
 	}
 	s = strings.Trim(s, "/")
 	if s == "" || strings.ContainsAny(s, " \t\n\r?#") {

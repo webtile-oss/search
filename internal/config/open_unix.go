@@ -20,7 +20,7 @@ func readRegularFileBounded(path string, maxBytes int64, requirePrivatePerm bool
 		return nil, serr.New(serr.CodeInvalidRequest, label+" must be a regular file (not a symlink or directory)")
 	}
 
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // Path validated above and re-checked via f.Stat().
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0) //nolint:gosec // Path validated above and re-checked via f.Stat().
 	if err != nil {
 		return nil, err
 	}

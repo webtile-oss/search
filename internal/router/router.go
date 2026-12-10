@@ -311,49 +311,79 @@ func ecosystemEngineID(eco string) string {
 	}
 }
 
-func extractExplicitEcoPrefix(query string) (eco, pkg string, ok bool) {
-	for _, tok := range strings.Fields(query) {
-		tok = strings.Trim(tok, "\"'`,;!?()")
-		lower := strings.ToLower(tok)
-		for _, prefix := range []string{"npm:", "pypi:", "cargo:", "go:"} {
-			if strings.HasPrefix(lower, prefix) {
-				rest := strings.TrimSpace(tok[len(prefix):])
-				if rest != "" {
-					return strings.TrimSuffix(prefix, ":"), rest, true
-				}
+var goCompilerDirectives = map[string]bool{
+	"embed":              true,
+	"generate":           true,
+	"build":              true,
+	"noinline":           true,
+	"linkname":           true,
+	"nosplit":            true,
+	"wasmexport":         true,
+	"wasmimport":         true,
+	"norace":             true,
+	"notinheap":          true,
+	"uintptrescapes":     true,
+	"noescape":           true,
+	"nowritebarrier":     true,
+	"nowritebarrierrec":  true,
+	"yeswritebarrierrec": true,
+	"systemstack":        true,
+	"uintptrkeepalive":   true,
+	"keepalive":          true,
+	"nointerface":        true,
+	"registerparams":     true,
+}
+
+func isGoCompilerDirective(rest string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rest))
+	if lower == "" {
+		return false
+	}
+	if strings.HasPrefix(lower, "cgo_") {
+		return true
+	}
+	return goCompilerDirectives[lower]
+}
+
+func parseEcoPrefixToken(raw string) (eco, pkg string, ok bool) {
+	tok := strings.Trim(raw, "\"'`,;!?()")
+	lower := strings.ToLower(tok)
+	for _, prefix := range []string{"npm:", "pypi:", "cargo:", "go:"} {
+		if strings.HasPrefix(lower, prefix) {
+			rest := strings.TrimSpace(tok[len(prefix):])
+			if rest == "" || !isValidPkgToken(rest) {
+				return "", "", false
 			}
+			ecoName := strings.TrimSuffix(prefix, ":")
+			if ecoName == "go" && isGoCompilerDirective(rest) {
+				return "", "", false
+			}
+			return ecoName, rest, true
 		}
 	}
 	return "", "", false
 }
 
-// StripEcosystemPrefixes removes leading npm:/pypi:/cargo:/go: prefixes from query tokens
-// while preserving the rest of the query.
+func extractExplicitEcoPrefix(query string) (eco, pkg string, ok bool) {
+	fields := strings.Fields(query)
+	if len(fields) == 0 {
+		return "", "", false
+	}
+	return parseEcoPrefixToken(fields[0])
+}
+
+// StripEcosystemPrefixes removes a leading npm:/pypi:/cargo:/go: prefix from the leading
+// query token while preserving Go compiler directives and the rest of the query.
 func StripEcosystemPrefixes(query string) string {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
 		return ""
 	}
 	fields := strings.Fields(trimmed)
-	out := make([]string, 0, len(fields))
-	for _, tok := range fields {
-		lower := strings.ToLower(tok)
-		stripped := tok
-		for _, prefix := range []string{"npm:", "pypi:", "cargo:", "go:"} {
-			if strings.HasPrefix(lower, prefix) {
-				rest := strings.TrimSpace(tok[len(prefix):])
-				stripped = rest
-				break
-			}
-		}
-		if stripped != "" {
-			out = append(out, stripped)
-		}
+	if _, pkg, ok := parseEcoPrefixToken(fields[0]); ok {
+		fields[0] = pkg
 	}
-	if len(out) == 0 {
-		return trimmed
-	}
-	return strings.Join(out, " ")
+	return strings.Join(fields, " ")
 }
 
 func detectHeuristicVertical(query string) engine.Vertical {

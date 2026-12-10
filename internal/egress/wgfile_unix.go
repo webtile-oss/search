@@ -19,3 +19,7 @@ func checkWGFileOwner(info os.FileInfo) error {
 	}
 	return nil
 }
+
+func openWGFileReadOnly(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0) //nolint:gosec // Path validated via Lstat and re-checked via f.Stat().
+}

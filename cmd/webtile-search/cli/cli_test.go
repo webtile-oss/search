@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -725,5 +727,87 @@ func TestBatchInputTrailingJSONOversizedAndEngineValidation(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if code := Run(t.Context(), []string{"search", "--batch", badEngines}, nil, &out, &errOut, &fakeRuntime{}); code != ExitUsage {
 		t.Fatalf("contradictory batch item engines = %d, want ExitUsage (2)", code)
+	}
+}
+
+type failOnLookupResolver struct {
+	t *testing.T
+}
+
+func (f failOnLookupResolver) LookupNetIP(_ context.Context, _ string, host string) ([]netip.Addr, error) {
+	f.t.Errorf("host resolver must not be called for %q under WireGuard egress", host)
+	return nil, errors.New("unexpected host DNS lookup")
+}
+
+func TestDoctorWireGuardSearXNGDefersHostnameResolution(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	cfgBase := filepath.Join(root, "cfg")
+	host := doctorHost{
+		userConfigDir: func() (string, error) { return cfgBase, nil },
+		lookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
+		setupEnv: func() setup.Env {
+			return setup.Env{
+				Home:          filepath.Join(root, "home"),
+				UserConfigDir: func() (string, error) { return cfgBase, nil },
+				UserCacheDir:  func() (string, error) { return filepath.Join(root, "cache"), nil },
+				LookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
+				Executable:    func() (string, error) { return "/usr/local/bin/webtile-search", nil },
+			}
+		},
+		loadConfig: func() (config.Config, error) {
+			cfg := config.Default()
+			cfg.Egress = config.EgressWireGuard
+			cfg.Credentials.SearXNGURL = "https://searx.internal.example"
+			cfg.Credentials.Sources = map[string]string{"searxng": "env"}
+			return cfg, nil
+		},
+		resolver: failOnLookupResolver{t: t},
+	}
+
+	var out, errOut bytes.Buffer
+	code := executeDoctor(t.Context(), nil, host, &out, &errOut, &fakeRuntime{})
+	if code != ExitOK {
+		t.Fatalf("doctor = %d: %s\n%s", code, errOut.String(), out.String())
+	}
+	want := "OK searxng: host=searx.internal.example pinned_ips=deferred (resolved via WireGuard tunnel at runtime)"
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("expected %q in doctor output, got:\n%s", want, out.String())
+	}
+}
+
+func TestSearchStdinRespectsContextCancellation(t *testing.T) {
+	t.Parallel()
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(25*time.Millisecond, cancel)
+
+	rt := &fakeRuntime{
+		svc: &fakeService{
+			searchFn: func(_ context.Context, q engine.Query) (engine.SearchResult, error) {
+				t.Errorf("service.Search should not be called on canceled stdin read: %+v", q)
+				return engine.SearchResult{}, nil
+			},
+		},
+	}
+
+	var out, errOut bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- Run(ctx, []string{"search", "-"}, pr, &out, &errOut, rt)
+	}()
+
+	select {
+	case code := <-done:
+		if code != ExitInterrupted {
+			t.Fatalf("canceled stdin search = %d, want ExitInterrupted (130); stderr=%s", code, errOut.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("search - hung instead of returning ExitInterrupted on canceled context")
 	}
 }

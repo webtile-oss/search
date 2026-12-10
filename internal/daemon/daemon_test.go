@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -612,7 +613,11 @@ func TestScrubbedDaemonEnvDoesNotLeakFileCredentials(t *testing.T) {
 	t.Setenv("WEBTILE_FOREIGN_VAR", "must-be-stripped")
 
 	cfg := config.Default()
+	cfg.ConfigPath = "/home/user/.config/webtile/search/config.toml"
 	cfg.CredentialsPath = "/home/user/.config/webtile/search/credentials.toml"
+	cfg.SpillDir = "/home/user/.cache/webtile/search/spill"
+	cfg.CacheTTLVertical = 42 * time.Minute
+	cfg.MaxBodyMB = 16
 	cfg.AllowedHosts = []string{"custom.local"}
 	cfg.LogQueries = true
 	cfg.Credentials = config.Credentials{ //nolint:gosec // Intentional synthetic test fixture strings for env scrubbing test.
@@ -657,13 +662,33 @@ func TestScrubbedDaemonEnvDoesNotLeakFileCredentials(t *testing.T) {
 	if got := envMap["WEBTILE_SEARCH_STACKAPPS_KEY"]; got != "env-stackapps-secret" {
 		t.Fatalf("WEBTILE_SEARCH_STACKAPPS_KEY = %q, want env-stackapps-secret", got)
 	}
+	if got := envMap["WEBTILE_SEARCH_CONFIG_FILE"]; got != cfg.ConfigPath {
+		t.Fatalf("WEBTILE_SEARCH_CONFIG_FILE = %q, want %q", got, cfg.ConfigPath)
+	}
 	if got := envMap["WEBTILE_SEARCH_CREDENTIALS_FILE"]; got != cfg.CredentialsPath {
 		t.Fatalf("WEBTILE_SEARCH_CREDENTIALS_FILE = %q, want %q", got, cfg.CredentialsPath)
+	}
+	if got := envMap["WEBTILE_SEARCH_SPILL_DIR"]; got != cfg.SpillDir {
+		t.Fatalf("WEBTILE_SEARCH_SPILL_DIR = %q, want %q", got, cfg.SpillDir)
+	}
+	if got := envMap["WEBTILE_SEARCH_CACHE_TTL_VERTICAL"]; got != "42m0s" {
+		t.Fatalf("WEBTILE_SEARCH_CACHE_TTL_VERTICAL = %q, want 42m0s", got)
+	}
+	if got := envMap["WEBTILE_SEARCH_MAX_BODY_MB"]; got != "16" {
+		t.Fatalf("WEBTILE_SEARCH_MAX_BODY_MB = %q, want 16", got)
 	}
 	if got := envMap["WEBTILE_SEARCH_ALLOWED_HOSTS"]; got != "custom.local" {
 		t.Fatalf("WEBTILE_SEARCH_ALLOWED_HOSTS = %q, want custom.local", got)
 	}
 	if got := envMap["WEBTILE_SEARCH_LOG_QUERIES"]; got != "true" {
 		t.Fatalf("WEBTILE_SEARCH_LOG_QUERIES = %q, want true", got)
+	}
+
+	// Empty AllowedHosts must still emit WEBTILE_SEARCH_ALLOWED_HOSTS= so daemon clears config.toml defaults.
+	cfgEmptyHosts := cfg
+	cfgEmptyHosts.AllowedHosts = nil
+	envEmpty := scrubbedDaemonEnv(cfgEmptyHosts)
+	if !slices.Contains(envEmpty, "WEBTILE_SEARCH_ALLOWED_HOSTS=") {
+		t.Fatal("expected WEBTILE_SEARCH_ALLOWED_HOSTS= when AllowedHosts is empty")
 	}
 }
