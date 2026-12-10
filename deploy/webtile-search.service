@@ -1,0 +1,22 @@
+[Unit]
+Description=Webtile Search daemon
+Documentation=https://webtile.sh/search/
+
+[Service]
+ExecStart=%h/.local/bin/webtile-search serve
+Restart=on-failure
+MemoryMax=512M
+MemoryHigh=384M
+TasksMax=128
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+RuntimeDirectory=webtile/search
+RuntimeDirectoryMode=0700
+CacheDirectory=webtile/search
+CacheDirectoryMode=0700
+ReadWritePaths=-%h/.cache/webtile/search -%h/.config/webtile/search -%t/webtile/search
+
+[Install]
+WantedBy=default.target
