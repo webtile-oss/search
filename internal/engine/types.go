@@ -497,6 +497,7 @@ type Info struct {
 type SiblingStatus struct {
 	ScrapeDetected bool `json:"scrapeDetected"`
 	FocusDetected  bool `json:"focusDetected"`
+	TrackDetected  bool `json:"trackDetected"`
 }
 
 // EnginesResult is the response for the engines inspection tool and REST endpoint.

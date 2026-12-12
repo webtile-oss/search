@@ -220,7 +220,7 @@ func TestSearchBatchAndLookupAndEngines(t *testing.T) {
 			enginesFn: func(_ context.Context, v engine.Vertical) (engine.EnginesResult, error) {
 				return engine.EnginesResult{
 					Version:  "v0.1.0",
-					Siblings: engine.SiblingStatus{ScrapeDetected: true},
+					Siblings: engine.SiblingStatus{ScrapeDetected: true, TrackDetected: true},
 					Engines: []engine.Info{
 						{ID: "github", Tier: engine.TierA, Verticals: []engine.Vertical{v}, Enabled: true, CircuitState: "closed"},
 					},
@@ -253,8 +253,13 @@ func TestSearchBatchAndLookupAndEngines(t *testing.T) {
 
 	out.Reset()
 	code = Run(context.Background(), []string{"engines", "--vertical", "code", "--json"}, nil, &out, &errOut, rt)
-	if code != ExitOK || !strings.Contains(out.String(), `"github"`) {
+	if code != ExitOK || !strings.Contains(out.String(), `"github"`) || !strings.Contains(out.String(), `"trackDetected": true`) {
 		t.Fatalf("engines = %d out=%s err=%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	code = Run(context.Background(), []string{"engines", "--vertical", "code"}, nil, &out, &errOut, rt)
+	if code != ExitOK || !strings.Contains(out.String(), "siblings: scrape=true focus=false track=true") {
+		t.Fatalf("engines text = %d out=%s err=%s", code, out.String(), errOut.String())
 	}
 }
 
@@ -335,6 +340,9 @@ func TestDoctorDuplicateWGKeysNoSecretsAndFreeOnlyHints_M7_D1(t *testing.T) {
 			if bin == "webtile-scrape" {
 				return "/usr/local/bin/webtile-scrape", nil
 			}
+			if bin == "webtile-track" {
+				return "/usr/local/bin/webtile-track", nil
+			}
 			return "", exec.ErrNotFound
 		},
 		setupEnv: func() setup.Env {
@@ -380,7 +388,7 @@ func TestDoctorDuplicateWGKeysNoSecretsAndFreeOnlyHints_M7_D1(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 		t.Fatalf("unmarshal doctor JSON: %v", err)
 	}
-	if !rep.Siblings.ScrapeFound || rep.Siblings.FocusFound {
+	if !rep.Siblings.ScrapeFound || rep.Siblings.FocusFound || !rep.Siblings.TrackFound || rep.Siblings.TrackPath != "/usr/local/bin/webtile-track" {
 		t.Fatalf("unexpected siblings: %+v", rep.Siblings)
 	}
 	if len(rep.Egress.DuplicateKeyPaths) != 2 || rep.Egress.DuplicateWarning == "" {

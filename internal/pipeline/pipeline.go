@@ -1009,12 +1009,14 @@ func (p *Pipeline) Engines(_ context.Context, vertical engine.Vertical) (engine.
 
 	_, scrapeErr := p.lookPath(brand.ProductScrape.Binary)
 	_, focusErr := p.lookPath(brand.ProductFocus.Binary)
+	_, trackErr := p.lookPath(brand.ProductTrack.Binary)
 
 	return engine.EnginesResult{
 		Engines: list,
 		Siblings: engine.SiblingStatus{
 			ScrapeDetected: scrapeErr == nil,
 			FocusDetected:  focusErr == nil,
+			TrackDetected:  trackErr == nil,
 		},
 		EgressMode:   string(p.cfg.Egress),
 		CacheEnabled: p.cache != nil && p.cfg.CacheMB > 0,

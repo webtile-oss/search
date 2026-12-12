@@ -180,11 +180,13 @@ type HarnessStatus struct {
 	Err            error  `json:"-"`
 }
 
-// ValidHarnesses returns supported --harness values in canonical order.
+// ValidHarnesses returns supported --harness values in canonical order, including compatibility
+// aliases (such as "cursor" alongside "grok") so unified multi-product installs work with either name.
 func ValidHarnesses() []string {
-	names := make([]string, len(setupTools))
-	for i, tool := range setupTools {
-		names[i] = tool.name
+	names := make([]string, 0, len(setupTools)+1)
+	for _, tool := range setupTools {
+		names = append(names, tool.name)
+		names = append(names, tool.aliases...)
 	}
 	return names
 }
@@ -493,12 +495,11 @@ func (r setupRun) checkHarness(ctx context.Context, tool setupTool, isolatedErr 
 		SkillInstalled: r.userSkillInstalled(tool),
 	}
 
-	if tool.cursorJSONOnly {
-		return r.checkCursorHarness(st)
-	}
-
 	bin, err := r.env.lookPath(tool.bin)
 	if err != nil {
+		if tool.cursorFallback {
+			return r.checkCursorHarness(st)
+		}
 		st.Detail = "not installed"
 		return st
 	}
@@ -690,16 +691,17 @@ func selectSetupTools(list string) ([]setupTool, map[string]bool, error) {
 		if name == "all" {
 			return setupTools, map[string]bool{}, nil
 		}
-		idx := -1
-		for i, tool := range setupTools {
-			if tool.name == name {
-				idx = i
+		matched := ""
+		for _, tool := range setupTools {
+			if tool.matches(name) {
+				matched = tool.name
+				break
 			}
 		}
-		if idx < 0 {
-			return nil, nil, fmt.Errorf("unknown harness %q (expected claude, codex, cursor, pi, opencode, or all)", name)
+		if matched == "" {
+			return nil, nil, fmt.Errorf("unknown harness %q (expected %s, or all)", name, strings.Join(ValidHarnesses(), ", "))
 		}
-		wanted[name] = true
+		wanted[matched] = true
 	}
 	var selected []setupTool
 	for _, tool := range setupTools {
@@ -748,11 +750,11 @@ func sameFile(a, b string) bool {
 }
 
 func (r setupRun) planTool(ctx context.Context, tool setupTool) setupPlan {
-	if tool.cursorJSONOnly {
-		return r.planCursor(tool)
-	}
 	bin, err := r.env.lookPath(tool.bin)
 	if err != nil {
+		if tool.cursorFallback {
+			return r.planCursor(tool)
+		}
 		return setupPlan{label: tool.label, state: setupSkipped, detail: tool.bin + " is not on PATH"}
 	}
 	if r.dry {

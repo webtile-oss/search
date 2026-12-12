@@ -141,7 +141,10 @@ func (r setupRun) userSkillInstalled(tool setupTool) bool {
 }
 
 func (r setupRun) toolInstalled(tool setupTool) bool {
-	if tool.cursorJSONOnly {
+	if _, err := r.env.lookPath(tool.bin); err == nil {
+		return true
+	}
+	if tool.cursorFallback {
 		if r.env.Home == "" {
 			return false
 		}
@@ -152,8 +155,7 @@ func (r setupRun) toolInstalled(tool setupTool) bool {
 		}
 		return r.explicitTools[tool.name]
 	}
-	_, err := r.env.lookPath(tool.bin)
-	return err == nil
+	return false
 }
 
 func (r setupRun) planSkill(t skillTarget, want []byte) setupPlan {

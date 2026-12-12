@@ -555,8 +555,8 @@ func printLookupText(w io.Writer, res engine.LookupResult) {
 }
 
 func printEnginesText(w io.Writer, res engine.EnginesResult) {
-	_, _ = fmt.Fprintf(w, "version: %s | egress: %s | cache: %t | siblings: scrape=%t focus=%t\n\n",
-		res.Version, res.EgressMode, res.CacheEnabled, res.Siblings.ScrapeDetected, res.Siblings.FocusDetected)
+	_, _ = fmt.Fprintf(w, "version: %s | egress: %s | cache: %t | siblings: scrape=%t focus=%t track=%t\n\n",
+		res.Version, res.EgressMode, res.CacheEnabled, res.Siblings.ScrapeDetected, res.Siblings.FocusDetected, res.Siblings.TrackDetected)
 	for _, e := range res.Engines {
 		state := "disabled"
 		if e.Enabled {

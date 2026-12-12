@@ -14,15 +14,16 @@ Webtile Search is a self-hosted, single-binary Go search engine and native MCP s
 - **Best-effort zero-key general web search** via DuckDuckGo HTML (`--tls-profile chrome` default per **D2**), optional key-gated/opt-in Marginalia (`api2.marginalia-search.com`, **D3**), and optional anonymous Mwmbl—honestly reporting degraded/blocked status rather than faking empty results.
 - **Seamless self-hosted & BYOK expansion (Tier C):** Optional local/LAN/Tailscale SearXNG bridge and optional BYOK adapters (Kagi, Exa, Tavily, Brave API, Serper, Parallel, Mojeek API) fused through the same RRF ranker, cache, and MCP contract. When the zero-key web lane is unhealthy, `doctor` and `setup` may hint **free paths only** (local SearXNG URL, free Marginalia key), never paid APIs (**D1**).
 
-### 1.2 Complementary 3-Tile Webtile Suite (Zero Hard Coupling)
+### 1.2 Complementary 4-Tile Webtile Suite (Zero Hard Coupling)
 
 | Product | Binary / MCP Key | Default HTTP Port | Core Job | Explicit Non-Overlap |
 | --- | --- | :---: | --- | --- |
 | **Webtile Scrape** | `webtile-scrape` | `127.0.0.1:4242` | Fetch known URLs (1–100 at once) to clean Markdown/links/screenshots; HTTP/2 first, lazy Chromium CDP fallback; `map` via sitemaps/robots/links. | No web search discovery; no persistent disk cache; no local LSP. |
 | **Webtile Focus** | `webtile-focus` | `127.0.0.1:4243` | Local workspace LSP intelligence (`definition`, `references`, `hover`, `symbols`) and honest 3-state edit-introduced compiler `diagnostics`. | No web search; no URL fetching; no bundled style linters. |
-| **Webtile Search** | `webtile-search` | `127.0.0.1:4244` | External discovery & structured primary-source lookup: zero-key vertical APIs + best-effort web metasearch + optional SearXNG/BYOK, ranked with RRF in token-lean JSON/Markdown. | No Chromium / full-page scraping (delegated to `webtile-scrape`); no `sitemap.xml` mapping (`webtile-scrape map`); no local workspace LSP (`webtile-focus`); no built-in LLM synthesis. |
+| **Webtile Search** | `webtile-search` | `127.0.0.1:4244` | External discovery & structured primary-source lookup: zero-key vertical APIs + best-effort web metasearch + optional SearXNG/BYOK, ranked with RRF in token-lean JSON/Markdown. | No Chromium / full-page scraping (delegated to `webtile-scrape`); no `sitemap.xml` mapping (`webtile-scrape map`); no local workspace LSP (`webtile-focus`); no local bug-pattern store (`webtile-track`); no built-in LLM synthesis. |
+| **Webtile Track** | `webtile-track` | `127.0.0.1:4245` | Local codebase bug-pattern memory (`lookup`, `record`, `feedback`, `inspect`, `precheck`) backed by pure-Go SQLite FTS5 and optional silent agent hooks. | No web search; no URL fetching; no workspace LSP. |
 
-**Zero-dependency standalone guarantee:** Installing `webtile-search` alone requires neither `webtile-scrape` nor `webtile-focus`. `webtile-search` never bundles Chromium, never silently invokes sibling binaries, and only performs a read-only `exec.LookPath` check in `doctor` and `engines` so agents know when `webtile-scrape` or `webtile-focus` is available to hand off URLs or local code lookups.
+**Zero-dependency standalone guarantee:** Installing `webtile-search` alone requires none of `webtile-scrape`, `webtile-focus`, or `webtile-track`. `webtile-search` never bundles Chromium, never silently invokes sibling binaries, and only performs a read-only `exec.LookPath` check in `doctor` and `engines` (`scrapeDetected`, `focusDetected`, `trackDetected`) so agents know when sibling Webtile tools are available to hand off URLs, local code lookups, or bug-pattern memory.
 
 ---
 
@@ -79,11 +80,11 @@ internal/
   service/               # Local Service implementation + spill manager
   client/                # Daemon IPC client (Unix socket or loopback TCP)
   app/                   # Dependency injection container wiring all subsystems
-  setup/                 # Harness MCP + SKILL.md registration (Claude, Codex, Grok/Cursor, Pi, opencode), D6-compliant update-check prompt
+  setup/                 # Harness MCP + SKILL.md registration (Claude, Codex, Grok Build (formerly Cursor) via grok/cursor, Pi, opencode), D6-compliant update-check prompt
   agentskill/            # Embedded webtile-search/SKILL.md with managed marker
   update/                # Atomic checksum-verified GitHub Releases self-updater
   updatecheck/           # Opt-in daily release check + D8 https://webtile.sh/products.json one-time sibling announcement
-catalog.json             # Canonical multi-product catalog (scrape, focus, search) verified by unit test
+catalog.json             # Canonical multi-product catalog (scrape, focus, search, track) verified by unit test
 ```
 
 ### 3.2 Shared Daemon Security & Attachment Model (Fixes M5)
@@ -202,7 +203,7 @@ Verticals: `auto`, `web`, `code`, `packages`, `papers`, `discussions`, `referenc
 ## 7. CLI, Native MCP Server, HTTP REST API, and Agent Skill
 
 ### 7.1 CLI (`webtile-search`)
-Commands: `search <query|-> [--batch <file|->]`, `lookup <kind> <target>`, `engines [--json]`, `serve`, `mcp`, `setup`, `doctor`, `egress <status|direct|wireguard>`, `update [--check] [--version]`, `version`.
+Commands: `search <query|-> [--batch <file|->]`, `lookup <kind> <target>`, `engines [--json]`, `serve`, `mcp`, `setup`, `doctor`, `egress <status|direct|wireguard>`, `update [--check] [--version]`, `version`. `setup --harness` targets `claude`, `codex`, `grok` (with `cursor` accepted as an alias; uses `grok` CLI when on PATH and falls back to `~/.cursor/mcp.json` for Grok Build (formerly Cursor)), `pi`, and `opencode`.
 Logs go strictly to `stderr`; JSON/Markdown/MCP frames go strictly to `stdout`. Exit codes: `0` ok/partial, `1` operational/unavailable, `2` usage/config/root-refusal, `3` partial batch failure (or `--strict` partial), `130` interrupted.
 
 ### 7.2 Native MCP Server (`webtile-search`)
@@ -211,7 +212,7 @@ Logs go strictly to `stderr`; JSON/Markdown/MCP frames go strictly to `stdout`. 
   1. `search` (`Webtile Search`)
   2. `search_batch` (`Webtile Search Batch` — `queries`: array of `1..10` objects `{query, vertical?, maxResults?, ...}`, plus `spillToFiles` default `true`)
   3. `lookup` (`Webtile Search Lookup` — `kind`: `package|repo|paper|wiki|llms_txt`, `ecosystem`: `npm|pypi|cargo|go`)
-  4. `engines` (`Webtile Search Engines` — live engine health, circuit states, licenses, and read-only sibling detection)
+  4. `engines` (`Webtile Search Engines` — live engine health, circuit states, licenses, and read-only sibling detection for `webtile-scrape`, `webtile-focus`, and `webtile-track`)
 
 ### 7.3 Ephemeral RAM Cache (Verified per Q3)
 - Default: `16 MiB` bounded in-memory LRU (`WEBTILE_SEARCH_CACHE_MB`, `0` disables).
@@ -244,7 +245,7 @@ Logs go strictly to `stderr`; JSON/Markdown/MCP frames go strictly to `stdout`. 
 3. Publish `webtile-oss/search` `v0.1.0` public release archives (`webtile-search_<ver>_<os>_<arch>.tar.gz` / `.zip`) and `checksums.txt` (plus planned Homebrew tap `webtile-oss/tap/webtile-search` and Scoop bucket `webtile-oss/webtile-search`, **m12**).
 
 ### 9.2 Coordinated Multi-Product Setup, Consent & Uninstall (Q5, D6, D8)
-- **Coordinated 1-prompt unified setup:** When installing multiple products (e.g., `--products scrape,focus,search`), the unified installer runs `<bin> setup --dry-run` for each binary to show one combined plan, asks **once** to apply, asks **once** about the opt-in daily release check, and then runs `<bin> setup --yes --update-check=<on|off>` per binary—preserving each binary's standalone `setup` contract.
+- **Coordinated 1-prompt unified setup:** When installing multiple products (e.g., `--products scrape,focus,search,track` or interactively from `curl -fsSL https://webtile.sh/install | sh`), the unified installer runs `<bin> setup --dry-run` for each binary to show one combined plan, asks **once** to apply, asks **once** about wiring silent agent hooks if any installed product supports `--hooks`, asks **once** about the opt-in daily release check, and then runs `<bin> setup --yes --update-check=<on|off>` (plus `--hooks=<on|off>` selectively only for products advertising `--hooks` in `setup --help`)—preserving each binary's standalone `setup` contract.
 - **Explicit update-check consent (D6):** Passing `webtile-search setup --yes` without `--update-check=on` leaves daily release checks **off** (never silently opts users into outbound GitHub checks).
 - **Opt-in new-product discovery (D8):** Only when the user explicitly opts into daily release checks (`update-check.json` `{"enabled":true}`), `webtile-search mcp` may check `https://webtile.sh/products.json` at most once per 24 hours (same `PinnedDialer`, `3s` timeout, zero PII) to announce newly released sibling Webtile products once. When off, zero requests are made.
 - **Clean uninstall (`--uninstall <csv|all>`):** Runs `<bin> setup --undo --yes`, stops any running daemon cleanly, removes only the verified module-marked binary in `INSTALL_DIR`, and removes the shell profile `PATH` line only if no other Webtile binary remains.

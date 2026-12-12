@@ -148,6 +148,23 @@ func (h *fakeHost) runCommand(_ context.Context, dir, bin string, args []string)
 			h.registered["codex"] = false
 			return CommandResult{}, nil
 		}
+	case "grok":
+		if slices.Equal(args, []string{"mcp", "list", "--json"}) {
+			list := make([]map[string]string, 0, 1)
+			if h.registered["grok"] {
+				list = append(list, map[string]string{"name": "webtile-search"})
+			}
+			b, _ := json.Marshal(list)
+			return CommandResult{Stdout: string(b)}, nil
+		}
+		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
+			h.registered["grok"] = true
+			return CommandResult{}, nil
+		}
+		if len(args) >= 2 && args[0] == "mcp" && args[1] == "remove" {
+			h.registered["grok"] = false
+			return CommandResult{}, nil
+		}
 	case "pi":
 		if slices.Equal(args, []string{"mcp", "list", "--json"}) {
 			list := make([]map[string]string, 0, 1)
@@ -456,4 +473,102 @@ func TestCleanChildEnv(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("cleanChildEnv = %v", got)
 	}
+}
+
+func TestSetupGrokCLIAndCursorFallbackAlias(t *testing.T) {
+	t.Parallel()
+
+	harnesses := ValidHarnesses()
+	if !slices.Contains(harnesses, "grok") || !slices.Contains(harnesses, "cursor") {
+		t.Fatalf("ValidHarnesses() = %v, want both grok and cursor", harnesses)
+	}
+
+	t.Run("grok CLI on PATH via --harness grok,cursor deduplicates and supports cursor alias undo", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "grok")
+		var out, errOut bytes.Buffer
+
+		if code := Run(context.Background(), Options{Yes: true, Harness: "grok,cursor", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("Run grok,cursor = %d: stderr=%s stdout=%s", code, errOut.String(), out.String())
+		}
+		if !h.registered["grok"] {
+			t.Fatal("expected grok CLI to register webtile-search")
+		}
+		addCalls := 0
+		for _, c := range h.cmds {
+			if filepath.Base(c.bin) == "grok" && len(c.args) >= 2 && c.args[0] == "mcp" && c.args[1] == "add" {
+				addCalls++
+			}
+		}
+		if addCalls != 1 {
+			t.Fatalf("grok mcp add calls = %d, want 1 (deduplicated)", addCalls)
+		}
+
+		skillPath := filepath.Join(h.home, agentsSkillsDir, agentskill.SkillName, agentskill.FileName)
+		if data, err := os.ReadFile(skillPath); err != nil || !agentskill.IsManaged(data) { //nolint:gosec // test file
+			t.Fatalf("expected managed skill for grok at %s: err=%v", skillPath, err)
+		}
+
+		statuses := CheckHarnesses(context.Background(), h.env())
+		var grokStatus HarnessStatus
+		for _, st := range statuses {
+			if st.Name == "grok" {
+				grokStatus = st
+			}
+		}
+		if !grokStatus.Installed || !grokStatus.Connected || grokStatus.Via != "cli" {
+			t.Fatalf("unexpected grok status: %+v", grokStatus)
+		}
+
+		out.Reset()
+		errOut.Reset()
+		if code := Run(context.Background(), Options{Yes: true, Undo: true, Harness: "cursor"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("Undo via cursor alias = %d: stderr=%s", code, errOut.String())
+		}
+		if h.registered["grok"] {
+			t.Fatal("undo via cursor alias left webtile-search registered in grok")
+		}
+	})
+
+	t.Run("cursor fallback when grok CLI absent accepts both cursor and grok aliases", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "cursor") // creates ~/.cursor without grok on PATH
+		var out, errOut bytes.Buffer
+
+		if code := Run(context.Background(), Options{Yes: true, Harness: "grok", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("Run grok fallback = %d: stderr=%s stdout=%s", code, errOut.String(), out.String())
+		}
+		cursorPath := filepath.Join(h.home, ".cursor", "mcp.json")
+		raw, err := os.ReadFile(cursorPath) //nolint:gosec // test file
+		if err != nil {
+			t.Fatalf("read cursor mcp.json: %v", err)
+		}
+		if !strings.Contains(string(raw), `"webtile-search"`) {
+			t.Fatalf("cursor mcp.json missing webtile-search:\n%s", raw)
+		}
+
+		statuses := CheckHarnesses(context.Background(), h.env())
+		var grokStatus HarnessStatus
+		for _, st := range statuses {
+			if st.Name == "grok" {
+				grokStatus = st
+			}
+		}
+		if !grokStatus.Installed || !grokStatus.Connected || grokStatus.Via != "cursor-json" {
+			t.Fatalf("unexpected cursor-fallback status: %+v", grokStatus)
+		}
+
+		out.Reset()
+		errOut.Reset()
+		if code := Run(context.Background(), Options{Yes: true, Undo: true, Harness: "grok"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("Undo cursor fallback via grok alias = %d: stderr=%s", code, errOut.String())
+		}
+		afterUndo, err := os.ReadFile(cursorPath) //nolint:gosec // test file
+		if err != nil {
+			t.Fatalf("read cursor mcp.json after undo: %v", err)
+		}
+		if strings.Contains(string(afterUndo), `"webtile-search"`) {
+			t.Fatalf("undo left webtile-search in cursor mcp.json:\n%s", afterUndo)
+		}
+	})
 }

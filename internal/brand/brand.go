@@ -24,7 +24,7 @@ const (
 	BinaryName = "webtile-search"
 	// Repo is the GitHub owner/name repository that publishes releases of the binary.
 	Repo = "webtile-oss/search"
-	// DefaultPort is the default loopback HTTP port for Webtile Search (Scrape=4242, Focus=4243, Search=4244).
+	// DefaultPort is the default loopback HTTP port for Webtile Search (Scrape=4242, Focus=4243, Search=4244, Track=4245).
 	DefaultPort = 4244
 	// DefaultListenAddr is the default loopback HTTP listen address for explicit `serve`.
 	DefaultListenAddr = "127.0.0.1:4244"
@@ -44,7 +44,7 @@ const (
 
 // Product describes one shipping or installable tool under the Webtile brand.
 type Product struct {
-	// ID is the stable lowercase identifier of the product (for example "search", "scrape", "focus").
+	// ID is the stable lowercase identifier of the product (for example "search", "scrape", "focus", "track").
 	ID string `json:"id"`
 	// Name is the short product name (for example "Search").
 	Name string `json:"name"`
@@ -98,6 +98,18 @@ var ProductSearch = Product{
 	Summary:     Tagline,
 }
 
+// ProductTrack describes the sibling Webtile Track product in the unified catalog.
+var ProductTrack = Product{
+	ID:          "track",
+	Name:        "Track",
+	Title:       "Webtile Track",
+	Binary:      "webtile-track",
+	Repo:        "webtile-oss/track",
+	SiteURL:     "https://webtile.sh/track/",
+	DefaultPort: 4245,
+	Summary:     "Single-binary codebase bug-pattern memory and native MCP server.",
+}
+
 // Products returns a fresh copy of the shipping product implemented in this binary.
 func Products() []Product {
 	return []Product{ProductSearch}
@@ -105,7 +117,7 @@ func Products() []Product {
 
 // Catalog returns a fresh copy of the known Webtile product catalog matching catalog.json.
 func Catalog() []Product {
-	return []Product{ProductScrape, ProductFocus, ProductSearch}
+	return []Product{ProductScrape, ProductFocus, ProductSearch, ProductTrack}
 }
 
 // MCPServerName returns the canonical MCP server implementation name and harness registration key ("webtile-search").

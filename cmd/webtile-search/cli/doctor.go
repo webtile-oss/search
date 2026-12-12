@@ -73,6 +73,8 @@ type doctorSiblingsInfo struct {
 	ScrapePath  string `json:"scrapePath,omitempty"`
 	FocusFound  bool   `json:"focusFound"`
 	FocusPath   string `json:"focusPath,omitempty"`
+	TrackFound  bool   `json:"trackFound"`
+	TrackPath   string `json:"trackPath,omitempty"`
 }
 
 type doctorSearXNGInfo struct {
@@ -266,6 +268,10 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 			report.Siblings.FocusFound = true
 			report.Siblings.FocusPath = p
 		}
+		if p, err := host.lookPath(brand.ProductTrack.Binary); err == nil {
+			report.Siblings.TrackFound = true
+			report.Siblings.TrackPath = p
+		}
 	}
 
 	if host.setupEnv != nil {
@@ -389,7 +395,7 @@ func printDoctorText(w io.Writer, r doctorReport) {
 		}
 	}
 
-	_, _ = fmt.Fprintf(w, "OK siblings: webtile-scrape=%t webtile-focus=%t\n", r.Siblings.ScrapeFound, r.Siblings.FocusFound)
+	_, _ = fmt.Fprintf(w, "OK siblings: webtile-scrape=%t webtile-focus=%t webtile-track=%t\n", r.Siblings.ScrapeFound, r.Siblings.FocusFound, r.Siblings.TrackFound)
 	for _, h := range r.Harnesses {
 		tag := "OK"
 		if h.Err != nil {

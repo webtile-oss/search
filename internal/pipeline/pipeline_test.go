@@ -460,6 +460,9 @@ func TestPipelineEnginesAndReadiness(t *testing.T) {
 			if bin == "webtile-scrape" {
 				return "/usr/local/bin/webtile-scrape", nil
 			}
+			if bin == "webtile-track" {
+				return "/usr/local/bin/webtile-track", nil
+			}
 			return "", errors.New("not found")
 		}),
 	)
@@ -468,7 +471,7 @@ func TestPipelineEnginesAndReadiness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Engines error: %v", err)
 	}
-	if !engRes.Siblings.ScrapeDetected || engRes.Siblings.FocusDetected {
+	if !engRes.Siblings.ScrapeDetected || engRes.Siblings.FocusDetected || !engRes.Siblings.TrackDetected {
 		t.Fatalf("unexpected siblings: %+v", engRes.Siblings)
 	}
 	if len(engRes.Engines) != 2 || engRes.Engines[0].ID != "github" {

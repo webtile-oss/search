@@ -31,6 +31,7 @@ func TestContentAndIsManaged(t *testing.T) {
 		"engines",
 		"webtile-scrape",
 		"webtile-focus",
+		"webtile-track",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("SKILL.md missing %q", want)

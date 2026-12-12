@@ -33,6 +33,16 @@
       "site_url": "https://webtile.sh/search/",
       "default_port": 4244,
       "summary": "Single-binary web and vertical search engine and native MCP server."
+    },
+    {
+      "id": "track",
+      "name": "Track",
+      "title": "Webtile Track",
+      "binary": "webtile-track",
+      "repo": "webtile-oss/track",
+      "site_url": "https://webtile.sh/track/",
+      "default_port": 4245,
+      "summary": "Single-binary codebase bug-pattern memory and native MCP server."
     }
   ]
 }

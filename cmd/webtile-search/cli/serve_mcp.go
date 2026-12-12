@@ -154,7 +154,7 @@ func runSetup(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	fs.SetOutput(stderr)
 	fs.Usage = func() { printSubcommandUsage(stderr, "setup [flags]", fs) }
 
-	harness := fs.String("harness", "", "comma-separated harnesses (claude,codex,cursor,pi,opencode,all)")
+	harness := fs.String("harness", "", "comma-separated harnesses (claude,codex,grok,cursor,pi,opencode,all)")
 	yes := fs.Bool("yes", false, "apply changes without prompting")
 	dryRun := fs.Bool("dry-run", false, "preview planned commands and file changes without applying")
 	undo := fs.Bool("undo", false, "remove webtile-search MCP registration, managed SKILL.md, and update-check setting")

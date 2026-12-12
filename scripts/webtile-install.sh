@@ -21,6 +21,7 @@ WEBTILE_CATALOG='
 scrape|webtile-scrape|webtile-oss/scrape|Single-binary web scraper and native MCP server.
 focus|webtile-focus|webtile-oss/focus|Single-binary LSP code intelligence and native MCP server.
 search|webtile-search|webtile-oss/search|Single-binary web and vertical search engine and native MCP server.
+track|webtile-track|webtile-oss/track|Single-binary codebase bug-pattern memory and native MCP server.
 '
 
 TMP_DIR=""
@@ -52,6 +53,7 @@ Install flags:
   --add-to-path            Add INSTALL_DIR to your shell profile once without prompting
   --no-modify-path         Never edit a shell profile; print the PATH line instead
   --harness <csv>          Limit setup to specific agent harnesses
+  --hooks <on|off>         Wire silent agent hooks for products that support them (default: ask interactively, off with --yes)
   --update-check <on|off>  Explicitly set daily release check preference
   --allow-root             Allow install/setup/uninstall as root (also needs ALLOW_ROOT=1)
   -h, --help               Show this help and exit
@@ -344,6 +346,7 @@ RUN_SETUP=1
 DRY_RUN=0
 HAS_YES=0
 HAS_UPDATE_CHECK=0
+HOOKS_OPT=""
 ADD_TO_PATH=0
 NO_MODIFY_PATH=0
 HAS_ALLOW_ROOT_ARG=0
@@ -419,6 +422,23 @@ while [ "$ARG_COUNT" -gt 0 ]; do
       val=${arg#--uninstall=}
       UNINSTALL_SET=1
       RAW_UNINSTALL="${RAW_UNINSTALL:+$RAW_UNINSTALL,}$val"
+      ;;
+    --hooks)
+      [ "$ARG_COUNT" -gt 0 ] || die "--hooks requires on or off"
+      val=$1
+      shift
+      ARG_COUNT=$((ARG_COUNT - 1))
+      case "$val" in
+        on | off) HOOKS_OPT=$val ;;
+        *) die "--hooks must be on or off (got: $val)" ;;
+      esac
+      ;;
+    --hooks=*)
+      val=${arg#--hooks=}
+      case "$val" in
+        on | off) HOOKS_OPT=$val ;;
+        *) die "--hooks must be on or off (got: $val)" ;;
+      esac
       ;;
     --update-check)
       [ "$ARG_COUNT" -gt 0 ] || die "--update-check requires on or off"
@@ -761,15 +781,29 @@ if [ "${ALLOW_ROOT:-0}" = 1 ] && [ "$HAS_ALLOW_ROOT_ARG" = 0 ]; then
   set -- "$@" --allow-root
 fi
 
+supports_hooks_flag() {
+  "$1" setup --help 2>&1 | grep -Eq '(^|[[:space:]])--?hooks([[:space:]=]|$)'
+}
+
+run_product_setup() {
+  rps_bin=$1
+  shift
+  if [ "$PATH_AT_START" = 1 ]; then
+    PATH="$INSTALL_DIR:$PATH" "$INSTALL_DIR/$rps_bin" setup "$@"
+  else
+    "$INSTALL_DIR/$rps_bin" setup "$@"
+  fi
+}
+
 # Q5: Coordinated single preview + single confirmation across multiple installed products.
 if [ "$HAS_YES" = 0 ] && tty_available; then
   printf '\nCombined setup preview:\n'
   for bin in $INSTALLED_BINS; do
     printf -- '--- %s ---\n' "$bin"
-    if [ "$PATH_AT_START" = 1 ]; then
-      PATH="$INSTALL_DIR:$PATH" "$INSTALL_DIR/$bin" setup --dry-run "$@" || true
+    if [ -n "$HOOKS_OPT" ] && supports_hooks_flag "$INSTALL_DIR/$bin"; then
+      run_product_setup "$bin" --dry-run "$@" "--hooks=$HOOKS_OPT" || true
     else
-      "$INSTALL_DIR/$bin" setup --dry-run "$@" || true
+      run_product_setup "$bin" --dry-run "$@" || true
     fi
   done
 
@@ -783,6 +817,25 @@ if [ "$HAS_YES" = 0 ] && tty_available; then
       exit 0
       ;;
   esac
+
+  if [ -z "$HOOKS_OPT" ]; then
+    ANY_HOOKS=0
+    for bin in $INSTALLED_BINS; do
+      if supports_hooks_flag "$INSTALL_DIR/$bin"; then
+        ANY_HOOKS=1
+        break
+      fi
+    done
+    if [ "$ANY_HOOKS" = 1 ]; then
+      printf 'Wire silent agent hooks for products that support them? [y/N] ' > /dev/tty
+      hooks_ans=""
+      IFS= read -r hooks_ans < /dev/tty || hooks_ans=n
+      case "$hooks_ans" in
+        y | Y | yes | YES | Yes) HOOKS_OPT=on ;;
+        *) HOOKS_OPT=off ;;
+      esac
+    fi
+  fi
 
   if [ "$HAS_UPDATE_CHECK" = 0 ]; then
     printf 'Enable opt-in daily release checks for installed Webtile tools? [y/N] ' > /dev/tty
@@ -800,13 +853,18 @@ if [ "$HAS_YES" = 0 ] && tty_available; then
   set -- "$@" --yes
 fi
 
+# D6: --yes reaches setup as given; without an explicit --update-check, the daily release check stays off.
+if [ "$HAS_YES" = 1 ] && [ "$HAS_UPDATE_CHECK" = 0 ]; then
+  set -- "$@" --update-check=off
+fi
+
 overall_status=0
 for bin in $INSTALLED_BINS; do
   setup_status=0
-  if [ "$PATH_AT_START" = 1 ]; then
-    PATH="$INSTALL_DIR:$PATH" "$INSTALL_DIR/$bin" setup "$@" || setup_status=$?
+  if [ -n "$HOOKS_OPT" ] && supports_hooks_flag "$INSTALL_DIR/$bin"; then
+    run_product_setup "$bin" "$@" "--hooks=$HOOKS_OPT" || setup_status=$?
   else
-    "$INSTALL_DIR/$bin" setup "$@" || setup_status=$?
+    run_product_setup "$bin" "$@" || setup_status=$?
   fi
   if [ "$setup_status" -ne 0 ] && [ "$overall_status" = 0 ]; then
     overall_status=$setup_status

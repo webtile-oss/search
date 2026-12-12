@@ -39,6 +39,7 @@ SEARCH_ASSET=""
 SEARCH_ASSET_V2=""
 SCRAPE_ASSET=""
 FOCUS_ASSET=""
+TRACK_ASSET=""
 
 rm_file() {
   if [ -e "$1" ] || [ -L "$1" ]; then
@@ -65,6 +66,7 @@ cleanup() {
     "$WORK/stage_search_v2/webtile-search" \
     "$WORK/stage_scrape/webtile-scrape" \
     "$WORK/stage_focus/webtile-focus" \
+    "$WORK/stage_track/webtile-track" \
     "$WORK/multi/search/checksums.txt" \
     "$WORK/multi/search/${SEARCH_ASSET:-none}" \
     "$WORK/multi/search/${SEARCH_ASSET_V2:-none}" \
@@ -72,10 +74,13 @@ cleanup() {
     "$WORK/multi/scrape/${SCRAPE_ASSET:-none}" \
     "$WORK/multi/focus/checksums.txt" \
     "$WORK/multi/focus/${FOCUS_ASSET:-none}" \
+    "$WORK/multi/track/checksums.txt" \
+    "$WORK/multi/track/${TRACK_ASSET:-none}" \
     "$WORK/flat/checksums.txt" \
     "$WORK/flat/${SEARCH_ASSET:-none}" \
     "$WORK/flat/${SCRAPE_ASSET:-none}" \
     "$WORK/flat/${FOCUS_ASSET:-none}" \
+    "$WORK/flat/${TRACK_ASSET:-none}" \
     "$WORK/release_bad/checksums.txt" \
     "$WORK/release_bad/${SEARCH_ASSET:-none}" \
     "$WORK/release_missing/checksums.txt" \
@@ -100,6 +105,7 @@ cleanup() {
     "$WORK/bin_u_list/webtile-search" \
     "$WORK/bin_u_list/webtile-scrape" \
     "$WORK/bin_u_list/webtile-focus" \
+    "$WORK/bin_u_list/webtile-track" \
     "$WORK/bin_u_search/webtile-search" \
     "$WORK/bin_u_search/webtile-scrape" \
     "$WORK/bin_u_both/webtile-search" \
@@ -107,6 +113,9 @@ cleanup() {
     "$WORK/bin_u_all/webtile-search" \
     "$WORK/bin_u_all/webtile-scrape" \
     "$WORK/bin_u_all/webtile-focus" \
+    "$WORK/bin_u_all/webtile-track" \
+    "$WORK/bin_u_hooks/webtile-search" \
+    "$WORK/bin_u_hooks/webtile-track" \
     "$WORK/bin_u_setup/webtile-search" \
     "$WORK/bin_u_setup/webtile-scrape" \
     "$WORK/bin_u_ver/webtile-search" \
@@ -151,9 +160,11 @@ cleanup() {
     "$WORK/stage_search_v2" \
     "$WORK/stage_scrape" \
     "$WORK/stage_focus" \
+    "$WORK/stage_track" \
     "$WORK/multi/search" \
     "$WORK/multi/scrape" \
     "$WORK/multi/focus" \
+    "$WORK/multi/track" \
     "$WORK/multi" \
     "$WORK/flat" \
     "$WORK/release_bad" \
@@ -179,6 +190,7 @@ cleanup() {
     "$WORK/bin_u_search" \
     "$WORK/bin_u_both" \
     "$WORK/bin_u_all" \
+    "$WORK/bin_u_hooks" \
     "$WORK/bin_u_setup" \
     "$WORK/bin_u_ver" \
     "$WORK/bin_u_invalid" \
@@ -249,15 +261,18 @@ SEARCH_ASSET="webtile-search_${VER}_${OS}_${ARCH}.tar.gz"
 SEARCH_ASSET_V2="webtile-search_${VER_V2}_${OS}_${ARCH}.tar.gz"
 SCRAPE_ASSET="webtile-scrape_${VER}_${OS}_${ARCH}.tar.gz"
 FOCUS_ASSET="webtile-focus_${VER}_${OS}_${ARCH}.tar.gz"
+TRACK_ASSET="webtile-track_${VER}_${OS}_${ARCH}.tar.gz"
 
 mkdir -p \
   "$WORK/stage_search" \
   "$WORK/stage_search_v2" \
   "$WORK/stage_scrape" \
   "$WORK/stage_focus" \
+  "$WORK/stage_track" \
   "$WORK/multi/search" \
   "$WORK/multi/scrape" \
   "$WORK/multi/focus" \
+  "$WORK/multi/track" \
   "$WORK/flat" \
   "$WORK/release_bad" \
   "$WORK/release_missing" \
@@ -280,6 +295,7 @@ make_stub() {
   ms_bin=$2
   ms_repo=$3
   ms_ver=$4
+  ms_hooks=${5:-0}
   cat > "$ms_dest" <<EOF
 #!/bin/sh
 # marker: github.com/$ms_repo
@@ -290,6 +306,13 @@ case "\${1:-}" in
     ;;
   setup)
     shift
+    if [ "\${1:-}" = "--help" ] || [ "\${1:-}" = "-h" ]; then
+      printf 'Usage:\n  %s setup [flags]\n\nFlags:\n  -yes\n\tapply without prompting\n' "$ms_bin"
+      if [ "$ms_hooks" = 1 ]; then
+        printf '  -hooks string\n\twire silent hooks\n'
+      fi
+      exit 0
+    fi
     if [ -n "\${SETUP_CALLS:-}" ]; then
       printf '%s setup' "$ms_bin" >> "\$SETUP_CALLS"
       for a in "\$@"; do
@@ -309,20 +332,23 @@ EOF
   chmod 755 "$ms_dest"
 }
 
-make_stub "$WORK/stage_search/webtile-search" "webtile-search" "webtile-oss/search" "$VER"
-make_stub "$WORK/stage_search_v2/webtile-search" "webtile-search" "webtile-oss/search" "$VER_V2"
-make_stub "$WORK/stage_scrape/webtile-scrape" "webtile-scrape" "webtile-oss/scrape" "$VER"
-make_stub "$WORK/stage_focus/webtile-focus" "webtile-focus" "webtile-oss/focus" "$VER"
+make_stub "$WORK/stage_search/webtile-search" "webtile-search" "webtile-oss/search" "$VER" 0
+make_stub "$WORK/stage_search_v2/webtile-search" "webtile-search" "webtile-oss/search" "$VER_V2" 0
+make_stub "$WORK/stage_scrape/webtile-scrape" "webtile-scrape" "webtile-oss/scrape" "$VER" 0
+make_stub "$WORK/stage_focus/webtile-focus" "webtile-focus" "webtile-oss/focus" "$VER" 0
+make_stub "$WORK/stage_track/webtile-track" "webtile-track" "webtile-oss/track" "$VER" 1
 
 tar -czf "$WORK/multi/search/$SEARCH_ASSET" -C "$WORK/stage_search" webtile-search
 tar -czf "$WORK/multi/search/$SEARCH_ASSET_V2" -C "$WORK/stage_search_v2" webtile-search
 tar -czf "$WORK/multi/scrape/$SCRAPE_ASSET" -C "$WORK/stage_scrape" webtile-scrape
 tar -czf "$WORK/multi/focus/$FOCUS_ASSET" -C "$WORK/stage_focus" webtile-focus
+tar -czf "$WORK/multi/track/$TRACK_ASSET" -C "$WORK/stage_track" webtile-track
 
 SEARCH_SUM=$(sha256_file "$WORK/multi/search/$SEARCH_ASSET")
 SEARCH_V2_SUM=$(sha256_file "$WORK/multi/search/$SEARCH_ASSET_V2")
 SCRAPE_SUM=$(sha256_file "$WORK/multi/scrape/$SCRAPE_ASSET")
 FOCUS_SUM=$(sha256_file "$WORK/multi/focus/$FOCUS_ASSET")
+TRACK_SUM=$(sha256_file "$WORK/multi/track/$TRACK_ASSET")
 
 {
   printf '%s  %s\n' "$SEARCH_SUM" "$SEARCH_ASSET"
@@ -330,14 +356,17 @@ FOCUS_SUM=$(sha256_file "$WORK/multi/focus/$FOCUS_ASSET")
 } > "$WORK/multi/search/checksums.txt"
 printf '%s  %s\n' "$SCRAPE_SUM" "$SCRAPE_ASSET" > "$WORK/multi/scrape/checksums.txt"
 printf '%s  %s\n' "$FOCUS_SUM" "$FOCUS_ASSET" > "$WORK/multi/focus/checksums.txt"
+printf '%s  %s\n' "$TRACK_SUM" "$TRACK_ASSET" > "$WORK/multi/track/checksums.txt"
 
 cp "$WORK/multi/search/$SEARCH_ASSET" "$WORK/flat/$SEARCH_ASSET"
 cp "$WORK/multi/scrape/$SCRAPE_ASSET" "$WORK/flat/$SCRAPE_ASSET"
 cp "$WORK/multi/focus/$FOCUS_ASSET" "$WORK/flat/$FOCUS_ASSET"
+cp "$WORK/multi/track/$TRACK_ASSET" "$WORK/flat/$TRACK_ASSET"
 {
   printf '%s  %s\n' "$SEARCH_SUM" "$SEARCH_ASSET"
   printf '%s  %s\n' "$SCRAPE_SUM" "$SCRAPE_ASSET"
   printf '%s  %s\n' "$FOCUS_SUM" "$FOCUS_ASSET"
+  printf '%s  %s\n' "$TRACK_SUM" "$TRACK_ASSET"
 } > "$WORK/flat/checksums.txt"
 
 # Tampered archive: flip 1 byte while keeping original SHA-256.
@@ -489,7 +518,7 @@ grep -qFx 'webtile-search setup [--yes] [--allow-root]' "$SETUP_CALLS" || fail "
 # Part 2: scripts/webtile-install.sh (unified installer)
 # ---------------------------------------------------------------------------
 env INSTALL_DIR="$WORK/bin_u_list" sh "$UNIFIED_SCRIPT" --list > "$WORK/out.log" 2>&1 || fail "case 10 --list failed"
-for tok in scrape webtile-scrape focus webtile-focus search webtile-search; do
+for tok in scrape webtile-scrape focus webtile-focus search webtile-search track webtile-track; do
   grep -qF "$tok" "$WORK/out.log" || fail "case 10 --list missing $tok"
 done
 
@@ -518,18 +547,18 @@ env VERSION="$VER" BASE_URL="$BASE/multi" INSTALL_DIR="$WORK/bin_u_both" \
 # --all --no-setup (flat layout)
 env VERSION="$VER" BASE_URL="$BASE/flat" INSTALL_DIR="$WORK/bin_u_all" \
   sh "$UNIFIED_SCRIPT" --all --no-setup > "$WORK/out.log" 2>&1 || fail "case 14 --all failed"
-[ -x "$WORK/bin_u_all/webtile-scrape" ] && [ -x "$WORK/bin_u_all/webtile-focus" ] && [ -x "$WORK/bin_u_all/webtile-search" ] \
+[ -x "$WORK/bin_u_all/webtile-scrape" ] && [ -x "$WORK/bin_u_all/webtile-focus" ] && [ -x "$WORK/bin_u_all/webtile-search" ] && [ -x "$WORK/bin_u_all/webtile-track" ] \
   || fail "case 14 missing binary"
 
-# Multi-product setup + single PATH update
+# Multi-product setup + single PATH update (D6: --yes passes --update-check=off unless explicitly set)
 : > "$SETUP_CALLS"
 UNIFIED_PATH_LINE="export PATH=\"$WORK/bin_u_setup:\$PATH\" # added by webtile install"
 env VERSION="$VER" BASE_URL="$BASE/multi" HOME="$WORK/home_u_setup" SHELL=/bin/bash \
   sh "$UNIFIED_SCRIPT" --products scrape,search --dir "$WORK/bin_u_setup" --add-to-path --yes --harness claude > "$WORK/out.log" 2>&1 \
   || fail "case 15 multi setup failed: $(cat "$WORK/out.log")"
 [ "$(grep -cFx -- "$UNIFIED_PATH_LINE" "$WORK/home_u_setup/$BASH_PROFILE_NAME")" = 1 ] || fail "case 15 PATH line count != 1"
-grep -qFx 'webtile-scrape setup [--yes] [--harness] [claude]' "$SETUP_CALLS" || fail "case 15 missing scrape setup"
-grep -qFx 'webtile-search setup [--yes] [--harness] [claude]' "$SETUP_CALLS" || fail "case 15 missing search setup"
+grep -qFx 'webtile-scrape setup [--yes] [--harness] [claude] [--update-check=off]' "$SETUP_CALLS" || fail "case 15 missing scrape setup: $(cat "$SETUP_CALLS")"
+grep -qFx 'webtile-search setup [--yes] [--harness] [claude] [--update-check=off]' "$SETUP_CALLS" || fail "case 15 missing search setup: $(cat "$SETUP_CALLS")"
 
 # Per-product VERSION_SEARCH override
 env NO_SETUP=1 VERSION_SEARCH="$VER_V2" VERSION_SCRAPE="$VER" BASE_URL="$BASE/multi" INSTALL_DIR="$WORK/bin_u_ver" \
@@ -699,5 +728,21 @@ if sh "$UNIFIED_SCRIPT" --uninstall search --dir "$WORK/bin_u_fifo" --yes > "$WO
   fail "case 24 --uninstall removed FIFO without FORCE=1"
 fi
 [ -p "$WORK/bin_u_fifo/webtile-search" ] || fail "case 24 unexpectedly removed FIFO"
+
+# Case 25: invalid --hooks value is rejected before downloading
+if sh "$UNIFIED_SCRIPT" --products track --yes --hooks bogus --dry-run > "$WORK/out.log" 2>&1; then
+  fail "case 25 accepted invalid --hooks value"
+fi
+grep -qF -- '--hooks must be on or off' "$WORK/out.log" || fail "case 25 missing error: $(cat "$WORK/out.log")"
+
+# Case 26: selective --hooks forwarding skips products without hook support
+: > "$SETUP_CALLS"
+env VERSION="$VER" BASE_URL="$BASE/multi" HOME="$WORK/home_u_setup" SHELL=/bin/bash \
+  sh "$UNIFIED_SCRIPT" --products search,track --dir "$WORK/bin_u_hooks" --no-modify-path --yes --hooks on --harness grok > "$WORK/out.log" 2>&1 \
+  || fail "case 26 selective --hooks failed: $(cat "$WORK/out.log")"
+grep -qFx 'webtile-search setup [--yes] [--harness] [grok] [--update-check=off]' "$SETUP_CALLS" \
+  || fail "case 26 webtile-search should not receive --hooks: $(cat "$SETUP_CALLS")"
+grep -qFx 'webtile-track setup [--yes] [--harness] [grok] [--update-check=off] [--hooks=on]' "$SETUP_CALLS" \
+  || fail "case 26 webtile-track should receive --hooks=on: $(cat "$SETUP_CALLS")"
 
 echo "install_test.sh: ALL CASES PASSED"

@@ -85,6 +85,12 @@ homebrew_casks:
     license: MIT
     binaries:
       - webtile-search
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/webtile-search"]
+          end
 
 scoops:
   - name: webtile-search

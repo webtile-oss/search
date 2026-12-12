@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/urlnorm"
 )
 
 type fakeNorm struct{}
@@ -304,5 +306,48 @@ func TestFuseAutoTierACapBackfillWebExemptionAndMultibyteBudget(t *testing.T) {
 	}
 	if len(resBudget.Results[0].Snippet) == 0 {
 		t.Fatalf("expected partial multibyte snippet preserved instead of cleared")
+	}
+}
+
+func BenchmarkFuse(b *testing.B) {
+	norm := urlnorm.New()
+	q := engine.Query{
+		Query:            "golang generics type constraints",
+		Vertical:         engine.VerticalAuto,
+		MaxResults:       10,
+		MaxSnippetChars:  320,
+		MaxResponseChars: 24000,
+	}
+	makeHits := func(prefix string, count int, wrapDDG bool) []engine.RawHit {
+		hits := make([]engine.RawHit, 0, count)
+		for i := range count {
+			rawURL := fmt.Sprintf("https://docs.example.org/go/generics/item-%d?utm_source=%s&ref_src=test", i%12, prefix)
+			if wrapDDG {
+				rawURL = "https://duckduckgo.com/l/?uddg=" + url.QueryEscape(rawURL)
+			}
+			hits = append(hits, engine.RawHit{
+				URL:      rawURL,
+				Title:    fmt.Sprintf("Go generics guide %d (%s)", i, prefix),
+				Snippet:  fmt.Sprintf("Detailed reference for golang generics and type constraints example %d from %s.", i, prefix),
+				Vertical: engine.VerticalWeb,
+			})
+		}
+		return hits
+	}
+	sets := []EngineHitSet{
+		{EngineID: "ddg", Tier: engine.TierB, Hits: makeHits("ddg", 15, true)},
+		{EngineID: "mwmbl", Tier: engine.TierB, Hits: makeHits("mwmbl", 15, false)},
+		{EngineID: "github", Tier: engine.TierA, Hits: makeHits("github", 15, false)},
+		{EngineID: "hn", Tier: engine.TierA, Hits: makeHits("hn", 15, false)},
+	}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		res, err := Fuse(ctx, q, sets, norm, nil)
+		if err != nil || len(res.Results) != 10 {
+			b.Fatalf("Fuse failed: len=%d err=%v", len(res.Results), err)
+		}
 	}
 }

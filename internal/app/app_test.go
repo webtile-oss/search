@@ -184,12 +184,12 @@ func TestEndToEndSearchCacheLookupAndMCP(t *testing.T) {
 		t.Fatalf("expected 3 succeeded batch items, got %+v", batchRes)
 	}
 
-	// 4. Engines listing reports Scrape detected, Focus absent, and pypi SupportsSearch == false.
+	// 4. Engines listing reports Scrape detected, Focus and Track absent, and pypi SupportsSearch == false.
 	engRes, err := st.Service.Engines(context.Background(), "")
 	if err != nil {
 		t.Fatalf("Engines: %v", err)
 	}
-	if !engRes.Siblings.ScrapeDetected || engRes.Siblings.FocusDetected {
+	if !engRes.Siblings.ScrapeDetected || engRes.Siblings.FocusDetected || engRes.Siblings.TrackDetected {
 		t.Fatalf("unexpected sibling status: %+v", engRes.Siblings)
 	}
 	foundPyPI := false

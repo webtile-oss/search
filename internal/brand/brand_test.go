@@ -29,6 +29,9 @@ func TestCatalogMatchesCatalogJSON(t *testing.T) {
 		t.Fatalf("brand mismatch: %q vs %q", doc.Brand, BrandName)
 	}
 	got := Catalog()
+	if len(got) != 4 {
+		t.Fatalf("brand.Catalog() len = %d, want 4", len(got))
+	}
 	if !reflect.DeepEqual(got, doc.Products) {
 		t.Fatalf("brand.Catalog() drifted from catalog.json:\ngot:  %+v\nwant: %+v", got, doc.Products)
 	}

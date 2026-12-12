@@ -19,6 +19,7 @@ import (
 
 type setupTool struct {
 	name           string
+	aliases        []string
 	label          string
 	bin            string
 	skillDir       string
@@ -32,8 +33,12 @@ type setupTool struct {
 	addedText      string
 	missingText    string
 	folderScope    string
-	cursorJSONOnly bool
+	cursorFallback bool
 	next           string
+}
+
+func (t setupTool) matches(name string) bool {
+	return t.name == name || slices.Contains(t.aliases, name)
 }
 
 type setupPresence struct {
@@ -82,12 +87,20 @@ var setupTools = []setupTool{
 		next:        "start a new Codex session",
 	},
 	{
-		name:           "cursor",
-		label:          "Cursor (cursor)",
-		bin:            "cursor",
-		skillDir:       agentsSkillsDir,
-		cursorJSONOnly: true,
-		next:           "restart Cursor",
+		name:     "grok",
+		aliases:  []string{"cursor"},
+		label:    "Grok Build / Cursor (grok, ~/.cursor/mcp.json)",
+		bin:      "grok",
+		skillDir: agentsSkillsDir,
+		addArgs: func(command string) []string {
+			return []string{"mcp", "add", setupServerName, "--", command, setupMCPArg}
+		},
+		checkArgs:      []string{"mcp", "list", "--json"},
+		present:        jsonPresent,
+		listName:       "server list",
+		removeArgs:     []string{"mcp", "remove", setupServerName},
+		cursorFallback: true,
+		next:           "restart Grok Build / Cursor",
 	},
 	{
 		name:     "pi",

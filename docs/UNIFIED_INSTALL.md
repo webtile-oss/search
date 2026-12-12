@@ -13,8 +13,8 @@ Each repository also keeps its own standalone installer (`scripts/install.sh` an
 
 Before advertising `https://webtile.sh/install` commands publicly:
 
-1. Publish one canonical product catalog (`catalog.json`) and unified installer scripts (`webtile-install.sh`, `webtile-install.ps1`) in a public repo, pinned with published SHA-256 checksums.
-2. Update `webtile-sh/website` so `https://webtile.sh/install` and `/install.ps1` serve the pinned unified script directly instead of a `302` redirect to `webtile-oss/scrape`'s standalone installer.
+1. Publish one canonical 4-product catalog (`catalog.json`) and unified installer scripts (`webtile-install.sh`, `webtile-install.ps1`) with published SHA-256 checksums.
+2. Update `webtile-sh/website` so `https://webtile.sh/install` and `/install.ps1` serve the pinned unified script directly instead of redirecting to a single-product standalone installer, covering `scrape`, `focus`, `search`, and `track`.
 3. Publish `webtile-oss/search` `v0.1.0` release archives (`webtile-search_<ver>_<os>_<arch>.tar.gz` / `.zip`) and `checksums.txt`, plus Homebrew tap (`webtile-oss/tap/webtile-search`) and Scoop bucket (`webtile-oss/webtile-search`) entries.
 
 ---
@@ -23,11 +23,11 @@ Before advertising `https://webtile.sh/install` commands publicly:
 
 When run in a terminal without `--products` (`-Products`):
 
-1. The installer reads from the controlling terminal (`/dev/tty` on POSIX, interactive console on Windows) and displays the numbered product catalog (`scrape`, `focus`, `search`) plus `all`.
+1. The installer reads from the controlling terminal (`/dev/tty` on POSIX, interactive console on Windows) and displays the numbered product catalog (`scrape`, `focus`, `search`, `track`) plus `all`.
 2. The user selects one or more products by number, product ID (`search`, `scrape,search`), or `all`.
 3. Each selected release archive is downloaded over HTTPS and verified against its unique SHA-256 entry in `checksums.txt` before extraction.
 4. `PATH` is updated at most once after all selected binaries are installed into `INSTALL_DIR` (`~/.local/bin` on POSIX, `%LOCALAPPDATA%\Programs\webtile` on Windows).
-5. **Coordinated single preview + confirmation (Q5):** Across multiple installed products, the installer runs `<binary> setup --dry-run` for each binary to show one combined plan, asks **once** to apply setup, asks **once** about the opt-in daily release check (`[y/N]`, default off per D6), and then runs `<binary> setup --yes --update-check=<on|off>` per binary.
+5. **Coordinated single preview + confirmation (Q5):** Across multiple installed products, the installer runs `<binary> setup --dry-run` for each binary to show one combined plan, asks **once** to apply setup, asks **once** about wiring silent agent hooks if any selected product supports `--hooks` (`[y/N]`), asks **once** about the opt-in daily release check (`[y/N]`, default off per D6), and then runs `<binary> setup --yes --update-check=<on|off>` (plus `--hooks=<on|off>` only for products whose `setup --help` advertises `--hooks`).
 
 ---
 
@@ -35,21 +35,15 @@ When run in a terminal without `--products` (`-Products`):
 
 When `--products` is omitted without a controlling terminal, the installer prints the product catalog and non-interactive examples, changes nothing, and exits `0`.
 
-```sh
-# List products
-curl -fsSL https://webtile.sh/install | sh -s -- --list
+Non-interactive examples for scripts and coding agents (D6: update-check stays off unless `--update-check=on` is also passed):
 
-# Install one or more products non-interactively (D6: update-check stays off unless --update-check=on)
-curl -fsSL https://webtile.sh/install | sh -s -- --products search --yes
-curl -fsSL https://webtile.sh/install | sh -s -- --products scrape,search --yes --harness claude,codex
-curl -fsSL https://webtile.sh/install | sh -s -- --all --yes --add-to-path
-
-# Preview without modifying files
-curl -fsSL https://webtile.sh/install | sh -s -- --products scrape,search --dry-run
-
-# Clean uninstall
-curl -fsSL https://webtile.sh/install | sh -s -- --uninstall search --yes
-```
+- List products: `curl -fsSL https://webtile.sh/install | sh -s -- --list`
+- Install Search only: `curl -fsSL https://webtile.sh/install | sh -s -- --products search --yes`
+- Install multiple tools for selected harnesses: `curl -fsSL https://webtile.sh/install | sh -s -- --products scrape,search --yes --harness claude,codex,grok`
+- Install all four tools and update PATH: `curl -fsSL https://webtile.sh/install | sh -s -- --all --yes --add-to-path`
+- Preview without modifying files: `curl -fsSL https://webtile.sh/install | sh -s -- --products scrape,search --dry-run`
+- Clean uninstall: `curl -fsSL https://webtile.sh/install | sh -s -- --uninstall search --yes`
+- Windows PowerShell non-interactive: `& ([scriptblock]::Create((irm https://webtile.sh/install.ps1))) -Products search -Yes`
 
 ### Flags Reference (`webtile-install.sh`)
 
@@ -58,14 +52,15 @@ curl -fsSL https://webtile.sh/install | sh -s -- --uninstall search --yes
 | `--list` | Prints `id`, `binary`, `repo`, and `summary` for every catalog product and exits `0`. |
 | `--products <csv\|all>` | Selects products to install (`search`, `scrape,search`, `all`). Rejects unknown IDs before downloading. |
 | `--all` | Shortcut for `--products all`. |
-| `--uninstall <csv\|all>` | Runs `<binary> setup --undo --yes`, removes only verified module-marked binaries in `INSTALL_DIR`, and removes the profile `PATH` line only when no other Webtile binary remains. |
+| `--uninstall <csv\|all>` | Runs `<binary> setup --undo --yes`, stops running daemons for that binary, removes only verified module-marked binaries in `INSTALL_DIR`, and removes the profile `PATH` line only when no other Webtile binary remains. |
 | `--dir <path>` | Overrides `INSTALL_DIR`. |
 | `--no-setup` | Installs binaries only; skips `<binary> setup`. |
 | `--dry-run` | Previews install, uninstall, or setup without modifying files or downloading archives. |
 | `--yes` | Applies changes without prompting. Does **not** silently enable daily update checks (D6). |
+| `--hooks <on\|off>` | Selectively forwards `--hooks=<on\|off>` only to products whose `setup --help` advertises `-hooks`/`--hooks` (such as `webtile-track`), skipping products without hook support cleanly. |
 | `--update-check <on\|off>` | Explicitly enables or disables opt-in daily release checks. |
 | `--add-to-path` / `--no-modify-path` | Controls login shell profile `PATH` updates. |
-| `--harness <csv>` / `--allow-root` | Forwarded to `<binary> setup`. |
+| `--harness <csv>` / `--allow-root` | Forwarded to `<binary> setup` (`webtile-search` accepts both `grok` and `cursor` for multi-product compatibility). |
 
 ---
 
@@ -73,9 +68,10 @@ curl -fsSL https://webtile.sh/install | sh -s -- --uninstall search --yes
 
 The unified installers match [`catalog.json`](../catalog.json) and `brand.Catalog()` in `internal/brand/brand.go`:
 
-- `scrape` (`webtile-scrape`, `webtile-oss/scrape`)
-- `focus` (`webtile-focus`, `webtile-oss/focus`)
-- `search` (`webtile-search`, `webtile-oss/search`)
+- `scrape` (`webtile-scrape`, `webtile-oss/scrape`, default TCP port `4242`)
+- `focus` (`webtile-focus`, `webtile-oss/focus`, default TCP port `4243`)
+- `search` (`webtile-search`, `webtile-oss/search`, default TCP port `4244`)
+- `track` (`webtile-track`, `webtile-oss/track`, default TCP port `4245`)
 
 ---
 
@@ -83,7 +79,7 @@ The unified installers match [`catalog.json`](../catalog.json) and `brand.Catalo
 
 - **HTTPS-only downloads:** Enforced with `curl --proto '=https' --proto-redir '=https'` unless `BASE_URL` or `BASE_URL_<ID>` is set for offline tests or mirrors.
 - **Unique SHA-256 verification:** Every archive must match exactly one line in `checksums.txt` before extraction.
-- **Safe overwrite & uninstall guards:** Refuses root/Administrator without `ALLOW_ROOT=1`; refuses overwriting or removing directories, package-manager paths, symlinks, files owned by another UID, or files lacking the `github.com/<repo>` marker unless `FORCE=1`.
+- **Safe overwrite and uninstall guards:** Refuses root/Administrator without `ALLOW_ROOT=1`; refuses overwriting or removing directories, package-manager paths, symlinks, FIFOs, files owned by another UID, or files lacking the `github.com/<repo>` marker unless `FORCE=1` (and never executes unmarked files under `FORCE=1`).
 - **Offline test suite:** Run with a scratch `TMPDIR` (never `/tmp` or real `$HOME`):
 
 ```sh
