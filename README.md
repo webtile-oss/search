@@ -2,8 +2,6 @@
 
 Webtile Search is a single-binary Go search engine and native MCP server for coding and research agents. It pairs zero-key primary-source verticals (GitHub repositories and issues, npm, PyPI, crates.io, pkg.go.dev, OpenAlex, arXiv, Crossref, Hacker News, Wikipedia, Stack Exchange, optional GDELT, and `/llms.txt`) with best-effort web metasearch and optional self-hosted SearXNG or BYOK expansion.
 
-Pre-release: version 0.1.0 is not published yet. Until it is, build from source with Go 1.27 or later (below).
-
 ## Install
 
 macOS and Linux:
@@ -22,7 +20,7 @@ One installer covers all four Webtile tools (`scrape`, `focus`, `search`, and `t
 
 For non-interactive scripts or agents, pass `--products search --yes` on macOS and Linux (`curl -fsSL https://webtile.sh/install | sh -s -- --products search --yes`), or `& ([scriptblock]::Create((irm https://webtile.sh/install.ps1))) -Products search -Yes` on Windows. See [`docs/UNIFIED_INSTALL.md`](docs/UNIFIED_INSTALL.md) for all installer flags.
 
-Until 0.1.0 ships, build from source:
+Or build from source:
 
 ```sh
 go install github.com/webtile-oss/search/cmd/webtile-search@latest

@@ -1,0 +1,11 @@
+{
+  "name": "webtile-search",
+  "version": "0.1.0",
+  "description": "Single-binary web and vertical search engine and native MCP server.",
+  "mcpServers": {
+    "webtile-search": {
+      "command": "webtile-search",
+      "args": ["mcp"]
+    }
+  }
+}
