@@ -164,8 +164,8 @@ func (c *Client) ProbeReadiness(ctx context.Context) (engine.ReadinessInfo, erro
 	return info, nil
 }
 
-// Shutdown asks the daemon to exit gracefully through POST /v1/daemon/shutdown. Daemons from 0.1.0
-// and older do not have the route and answer NOT_FOUND.
+// Shutdown asks the daemon to exit gracefully through POST /v1/daemon/shutdown. Earlier builds do not
+// have the route and answer NOT_FOUND.
 func (c *Client) Shutdown(ctx context.Context) error {
 	status, data, err := c.rawDo(ctx, http.MethodPost, pathDaemonShutdown, []byte("{}"))
 	if err != nil {

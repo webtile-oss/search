@@ -305,6 +305,11 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 
 	if host.setupEnv != nil {
 		report.Harnesses = setup.CheckHarnesses(ctx, host.setupEnv())
+		for _, h := range report.Harnesses {
+			if h.Broken {
+				report.OK = false
+			}
+		}
 	} else {
 		report.Harnesses = []setup.HarnessStatus{}
 	}
@@ -522,7 +527,10 @@ func printDoctorText(w io.Writer, r doctorReport) {
 	_, _ = fmt.Fprintf(w, "OK siblings: webtile-scrape=%t webtile-focus=%t webtile-track=%t\n", r.Siblings.ScrapeFound, r.Siblings.FocusFound, r.Siblings.TrackFound)
 	for _, h := range r.Harnesses {
 		tag := "OK"
-		if h.Err != nil {
+		switch {
+		case h.Broken:
+			tag = "FAIL"
+		case h.Err != nil:
 			tag = "WARN"
 		}
 		_, _ = fmt.Fprintf(w, "%s harness/%s: %s\n", tag, h.Name, h.Detail)

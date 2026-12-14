@@ -240,7 +240,7 @@ INSTALL_TMP=""
 printf 'installed %s %s to %s/%s\n' "$BINARY" "$VERSION" "$INSTALL_DIR" "$BINARY"
 
 # Auto-started daemons keep serving the old build until they exit, so stop this user's client-started
-# "<dest> serve" processes (--auto-started, or the "serve --listen off --socket" line 0.1.0 spawned); the
+# "<dest> serve" processes (--auto-started, or the "serve --listen off --socket" line earlier builds spawned); the
 # next use starts the new version. An explicitly started serve or a systemd unit is left alone.
 STOPPED=0
 for pid in $(ps -u "$(id -u)" -o pid=,args= 2>/dev/null | awk -v target="$DEST" '

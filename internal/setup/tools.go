@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/webtile-oss/search/internal/brand"
 )
@@ -35,6 +34,9 @@ type setupTool struct {
 	folderScope    string
 	cursorFallback bool
 	next           string
+	// verifiedAdd snapshots the global config files before "add", checks the result afterwards with every copy
+	// of the tool on the machine, and restores the files when one of them cannot read it.
+	verifiedAdd bool
 }
 
 func (t setupTool) matches(name string) bool {
@@ -125,12 +127,14 @@ var setupTools = []setupTool{
 		addArgs: func(command string) []string {
 			return []string{"mcp", "add", setupServerName, "--global", "--", command, setupMCPArg}
 		},
-		checkArgs:    []string{"mcp", "list"},
-		present:      textPresent,
-		listName:     "server list",
+		// "opencode mcp list" can miss a server that was just added; the parsed config is reliable.
+		checkArgs:    opencodeConfigArgs(opencodeMinMajor),
+		present:      opencodePresent,
+		listName:     "config",
 		manualRemove: fmt.Sprintf(`delete the %q key from the "servers" object under "mcp" in ~/.config/opencode/opencode.json (or opencode.jsonc, whichever holds it); opencode has no remove command`, setupServerName),
 		gate:         opencodeGate,
 		next:         "restart opencode",
+		verifiedAdd:  true,
 	},
 }
 
@@ -268,27 +272,6 @@ func claudePresent(res CommandResult) (setupPresence, error) {
 		return setupPresence{registered: true}, nil
 	}
 	return setupPresence{otherScope: strings.ToLower(match[1])}, nil
-}
-
-func textPresent(res CommandResult) (setupPresence, error) {
-	listed, err := textServerListed(res)
-	return setupPresence{registered: listed}, err
-}
-
-func textServerListed(res CommandResult) (bool, error) {
-	if res.ExitCode != 0 {
-		return false, res.describe("the server list failed")
-	}
-	for line := range strings.SplitSeq(res.Stdout, "\n") {
-		trimmed := strings.TrimLeftFunc(line, func(r rune) bool {
-			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-		})
-		fields := strings.Fields(trimmed)
-		if len(fields) > 0 && strings.TrimSuffix(fields[0], ":") == setupServerName {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 const (

@@ -177,7 +177,10 @@ type HarnessStatus struct {
 	Via            string `json:"via,omitempty"`
 	SkillInstalled bool   `json:"skillInstalled"`
 	Detail         string `json:"detail"`
-	Err            error  `json:"-"`
+	// Broken reports a registration that the harness cannot load, such as an opencode config that another
+	// installed copy of opencode rejects. doctor reports it as a failure.
+	Broken bool  `json:"broken,omitempty"`
+	Err    error `json:"-"`
 }
 
 // ValidHarnesses returns supported --harness values in canonical order, including compatibility
@@ -525,6 +528,14 @@ func (r setupRun) checkHarness(ctx context.Context, tool setupTool, isolatedErr 
 		return st
 	}
 	st.Connected = found.registered
+	if st.Connected && tool.verifiedAdd {
+		if verr := verifyOpencodeReaders(ctx, r.env, r.isolated, opencodeBinaries(r.env, bin)); verr != nil {
+			st.Err = verr
+			st.Broken = true
+			st.Detail = "registered, but " + verr.Error()
+			return st
+		}
+	}
 	st.OtherScope = r.callerFolderScope(ctx, tool, bin, found)
 	switch {
 	case st.Connected && st.OtherScope != "":
@@ -940,6 +951,9 @@ func removeSetupFolder(stderr io.Writer, dir string) {
 }
 
 func (r setupRun) commandStep(tool setupTool, bin, verb string, args []string) setupStep {
+	if verb == "add" && tool.verifiedAdd {
+		return r.verifiedAddStep(tool, bin, args)
+	}
 	return setupStep{
 		show: quoteCommand(append([]string{tool.bin}, args...)),
 		run: func(ctx context.Context) error {
@@ -960,6 +974,35 @@ func (r setupRun) commandStep(tool setupTool, bin, verb string, args []string) s
 			return nil
 		},
 	}
+}
+
+// verifiedAddStep runs "add" for a tool whose config other installed copies also read (opencode). It snapshots the
+// global config files, runs the add, checks the result with every copy of the tool on the machine, and restores the
+// files when the add fails or a copy cannot read the result.
+func (r setupRun) verifiedAddStep(tool setupTool, bin string, args []string) setupStep {
+	plain := setupStep{show: quoteCommand(append([]string{tool.bin}, args...))}
+	plain.run = func(ctx context.Context) error {
+		files := opencodeConfigFiles(r.env)
+		snaps, err := snapshotFiles(files)
+		if err != nil {
+			return fmt.Errorf("back up the %s config before adding: %w", tool.bin, err)
+		}
+		res, err := r.env.runCommand(ctx, r.isolated, bin, args)
+		if err == nil && res.ExitCode != 0 {
+			err = res.describe(fmt.Sprintf("%s exited with status %d", tool.bin, res.ExitCode))
+		}
+		if err == nil {
+			err = verifyOpencodeReaders(ctx, r.env, r.isolated, opencodeBinaries(r.env, bin))
+		}
+		if err == nil {
+			return nil
+		}
+		if rerr := restoreFiles(snaps); rerr != nil {
+			return errors.Join(err, fmt.Errorf("restoring the %s config also failed: %w", tool.bin, rerr))
+		}
+		return fmt.Errorf("%w (setup restored the previous %s config)", err, tool.bin)
+	}
+	return plain
 }
 
 func (r setupRun) cursorStep(file cursorMCPFile, entry map[string]any) setupStep {

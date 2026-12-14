@@ -47,14 +47,20 @@ type activity struct {
 	epoch    time.Time
 	inFlight atomic.Int64
 	lastNs   atomic.Int64
+	// lastWall is the wall-clock time of the last activity in Unix nanoseconds. The monotonic clock does
+	// not advance while macOS sleeps, so idle time is also measured on the wall clock.
+	lastWall atomic.Int64
 }
 
 func newActivity() *activity {
-	return &activity{epoch: time.Now()}
+	a := &activity{epoch: time.Now()}
+	a.lastWall.Store(a.epoch.UnixNano())
+	return a
 }
 
 func (a *activity) touch() {
 	a.lastNs.Store(int64(time.Since(a.epoch)))
+	a.lastWall.Store(time.Now().UnixNano())
 }
 
 func isLivenessRequest(r *http.Request) bool {
@@ -77,11 +83,15 @@ func (a *activity) wrap(h http.Handler) http.Handler {
 	})
 }
 
+// idleFor returns how long the daemon has had no request in flight: the larger of the monotonic and the
+// wall-clock measurement, so time a sleeping laptop spent suspended counts as idle.
 func (a *activity) idleFor() time.Duration {
 	if a.inFlight.Load() > 0 {
 		return 0
 	}
-	return time.Since(a.epoch) - time.Duration(a.lastNs.Load())
+	mono := time.Since(a.epoch) - time.Duration(a.lastNs.Load())
+	wall := time.Since(time.Unix(0, a.lastWall.Load())) // no monotonic reading: wall clock
+	return max(mono, wall)
 }
 
 // Server runs the shared local daemon HTTP/Unix listeners and manages idle shutdown.

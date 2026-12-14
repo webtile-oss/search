@@ -38,6 +38,8 @@ type fakeHost struct {
 	euid            int
 	registered      map[string]bool
 	opencodeVersion string
+	// opencodeRejects, when set, makes "debug config" of the opencode at bin fail with its message.
+	opencodeRejects func(bin string) string
 	terminalInput   *string
 	cmds            []recordedCmd
 }
@@ -186,14 +188,26 @@ func (h *fakeHost) runCommand(_ context.Context, dir, bin string, args []string)
 		if slices.Equal(args, []string{"--version"}) {
 			return CommandResult{Stdout: h.opencodeVersion + "\n"}, nil
 		}
-		if slices.Equal(args, []string{"mcp", "list"}) {
-			if h.registered["opencode"] {
-				return CommandResult{Stdout: "webtile-search: webtile-search mcp\n"}, nil
+		if slices.Equal(args, []string{"debug", "config", "--standalone"}) || slices.Equal(args, []string{"debug", "config"}) {
+			if h.opencodeRejects != nil {
+				if msg := h.opencodeRejects(bin); msg != "" {
+					return CommandResult{ExitCode: 1, Stderr: msg}, nil
+				}
 			}
-			return CommandResult{Stdout: "No servers\n"}, nil
+			if h.registered["opencode"] {
+				return CommandResult{Stdout: `[{"type":"document","path":"x","info":{"mcp":{"servers":{"webtile-search":{"type":"local","command":["webtile-search","mcp"]}}}}}]`}, nil
+			}
+			return CommandResult{Stdout: `[{"type":"directory","path":"x"}]`}, nil
 		}
 		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
 			h.registered["opencode"] = true
+			cfg := filepath.Join(h.home, ".config", "opencode", "opencode.json")
+			if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+				return CommandResult{}, err
+			}
+			if err := os.WriteFile(cfg, []byte(`{"mcp":{"servers":{"webtile-search":{"type":"local","command":["webtile-search","mcp"]}}}}`), 0o600); err != nil {
+				return CommandResult{}, err
+			}
 			return CommandResult{}, nil
 		}
 	}
@@ -571,4 +585,79 @@ func TestSetupGrokCLIAndCursorFallbackAlias(t *testing.T) {
 			t.Fatalf("undo left webtile-search in cursor mcp.json:\n%s", afterUndo)
 		}
 	})
+}
+
+// TestSetupOpencodeRestoresConfigWhenAnotherCopyRejectsIt covers a machine with opencode 2 on PATH and an older
+// opencode 1 elsewhere that rejects mcp.servers: setup must restore the previous config and report which copy failed.
+func TestSetupOpencodeRestoresConfigWhenAnotherCopyRejectsIt(t *testing.T) {
+	t.Parallel()
+	h := newFakeHost(t, "opencode")
+	oldCopy := filepath.Join(h.home, ".opencode", "bin", "opencode")
+	if err := os.MkdirAll(filepath.Dir(oldCopy), 0o755); err != nil { //nolint:gosec // test dir
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldCopy, []byte("fake"), 0o755); err != nil { //nolint:gosec // test bin
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(h.home, ".config", "opencode", "opencode.json")
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	original := `{"provider":{}}`
+	if err := os.WriteFile(cfg, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.opencodeRejects = func(bin string) string {
+		if bin == oldCopy {
+			return "Error: Config file at " + cfg + " is invalid\nInvalid input mcp.servers.type"
+		}
+		return ""
+	}
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), Options{Yes: true, Harness: "opencode"}, h.env(), &out, &errOut)
+	if code == ExitOK {
+		t.Fatalf("setup must fail when a copy of opencode cannot read the config; stdout=%s", out.String())
+	}
+	got, err := os.ReadFile(cfg) //nolint:gosec // test file
+	if err != nil || string(got) != original {
+		t.Fatalf("config after rollback = %q, %v; want the original %q", got, err, original)
+	}
+	all := out.String() + errOut.String()
+	for _, want := range []string{oldCopy, "Invalid input mcp.servers.type", "restored the previous opencode config"} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("output is missing %q:\n%s", want, all)
+		}
+	}
+}
+
+// TestCheckHarnessesMarksRejectedOpencodeConfigBroken checks that doctor's harness check fails, not warns, when an
+// installed copy of opencode rejects the config that holds the server.
+func TestCheckHarnessesMarksRejectedOpencodeConfigBroken(t *testing.T) {
+	t.Parallel()
+	h := newFakeHost(t, "opencode")
+	h.registered["opencode"] = true
+	oldCopy := filepath.Join(h.home, ".opencode", "bin", "opencode")
+	if err := os.MkdirAll(filepath.Dir(oldCopy), 0o755); err != nil { //nolint:gosec // test dir
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldCopy, []byte("fake"), 0o755); err != nil { //nolint:gosec // test bin
+		t.Fatal(err)
+	}
+	h.opencodeRejects = func(bin string) string {
+		if bin == oldCopy {
+			return "Invalid input mcp.servers.type"
+		}
+		return ""
+	}
+	for _, st := range CheckHarnesses(context.Background(), h.env()) {
+		if st.Name != "opencode" {
+			continue
+		}
+		if !st.Broken || !strings.Contains(st.Detail, oldCopy) {
+			t.Fatalf("opencode status = %+v, want broken naming %s", st, oldCopy)
+		}
+		return
+	}
+	t.Fatal("no opencode status")
 }

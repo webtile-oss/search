@@ -84,7 +84,7 @@ type Decision struct {
 }
 
 // Decide chooses what a binary at binaryVersion does with the daemon described by info. A daemon counts as
-// auto-started when it says so, or, for daemons from 0.1.0 and older that do not report it, when its
+// auto-started when it says so, or, for earlier builds that do not report it, when its
 // command line (read through the Unix socket peer credentials) is the one clients spawn.
 func Decide(cfg config.Config, info engine.ReadinessInfo, binaryVersion string) Decision {
 	d := Decision{Action: ActionAttach, DaemonVersion: info.Version, BinaryVersion: binaryVersion}
@@ -139,7 +139,7 @@ func peerAutoStarted(cfg config.Config) bool {
 }
 
 // isAutoStartedArgs reports whether args (argv including argv[0]) is a client-spawned daemon: it carries
-// --auto-started, or it is the "serve --listen off --socket" command line that 0.1.0 and older spawned.
+// --auto-started, or it is the "serve --listen off --socket" command line that earlier builds spawned.
 func isAutoStartedArgs(args []string) bool {
 	if len(args) < 2 || args[1] != "serve" {
 		return false
@@ -222,7 +222,7 @@ func Inspect(ctx context.Context, cfg config.Config, binaryVersion string) (Stat
 }
 
 // StopDaemon stops the daemon for cfg and waits until its process has exited. It first sends an
-// authenticated shutdown request; a daemon without that route (0.1.0 and older) is sent SIGTERM
+// authenticated shutdown request; a daemon without that route (an earlier build) is sent SIGTERM
 // through the Unix socket peer credentials, and SIGKILL when it does not exit in time.
 func StopDaemon(ctx context.Context, cfg config.Config) (StopResult, error) {
 	c, _, _, err := resolveClientAndSpawn(cfg)

@@ -40,10 +40,10 @@ func TestClassifyVersion(t *testing.T) {
 }
 
 // startHelperDaemon starts the test binary as a daemon that reports reportedVersion and returns the
-// running command. withShutdown=false simulates a 0.1.0 daemon without the shutdown route.
+// running command. withShutdown=false simulates an earlier build without the shutdown route.
 func startHelperDaemon(t *testing.T, cfg config.Config, reportedVersion string, withShutdown bool) *helperDaemon {
 	t.Helper()
-	// The 0.1.0 auto-start command line, without --auto-started.
+	// The auto-start command line of earlier builds, without --auto-started.
 	return startHelperDaemonArgs(t, cfg, reportedVersion, withShutdown, "serve", "--listen", "off", "--socket", cfg.SocketPath, "--daemon-idle", "1m")
 }
 

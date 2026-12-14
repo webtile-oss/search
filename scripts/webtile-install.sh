@@ -320,7 +320,7 @@ remove_path_line_if_empty() {
 
 # list_daemon_pids prints this user's "<dest> serve|daemon" process ids. With mode "auto" it prints only
 # daemons a client started on demand (serve --auto-started, or the "serve --listen off --socket" command
-# line that 0.1.0 clients spawned); with mode "explicit" only the others; with "all" every one.
+# line that earlier builds spawned); with mode "explicit" only the others; with "all" every one.
 list_daemon_pids() {
   ldp_dest=$1
   ldp_mode=$2
