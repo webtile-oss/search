@@ -66,3 +66,18 @@ func detachedSysProcAttr() *syscall.SysProcAttr {
 		CreationFlags: detachedProcess | syscall.CREATE_NEW_PROCESS_GROUP,
 	}
 }
+
+// terminateProcess stops pid. Windows has no SIGTERM, so this is a hard stop; StopDaemon only reaches it
+// when a peer process id is known, which never happens without Unix sockets.
+func terminateProcess(pid int) error {
+	return killProcess(pid)
+}
+
+// killProcess stops pid at once.
+func killProcess(pid int) error {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return p.Kill()
+}

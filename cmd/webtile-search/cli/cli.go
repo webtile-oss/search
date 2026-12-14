@@ -73,6 +73,11 @@ func registeredCommands() []commandSpec {
 			run:     runMCP,
 		},
 		{
+			name:    "daemon",
+			summary: "Show or stop the shared local daemon (status, stop).",
+			run:     runDaemon,
+		},
+		{
 			name:    "setup",
 			summary: "Connect webtile-search MCP server and SKILL.md to coding agent harnesses.",
 			run:     runSetup,
@@ -108,7 +113,7 @@ func registeredCommands() []commandSpec {
 func runHelp(_ context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, _ Runtime) int {
 	if len(args) > 0 {
 		switch args[0] {
-		case "search", "lookup", "engines", "serve", "mcp", "setup", "doctor", "egress", "update", "version", "help":
+		case "search", "lookup", "engines", "serve", "mcp", "daemon", "setup", "doctor", "egress", "update", "version", "help":
 			printUsage(stdout)
 			return ExitOK
 		default:
@@ -136,6 +141,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	global.SetOutput(io.Discard)
 	helpShort := global.Bool("h", false, "show usage")
 	helpLong := global.Bool("help", false, "show usage")
+	versionShort := global.Bool("v", false, "print version")
+	versionLong := global.Bool("version", false, "print version")
 
 	if err := global.Parse(args); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
@@ -144,6 +151,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if *helpShort || *helpLong {
 		printUsage(stdout)
 		return ExitOK
+	}
+	if *versionShort || *versionLong {
+		return runVersion(ctx, global.Args(), stdin, stdout, stderr, rt)
 	}
 
 	rest := global.Args()

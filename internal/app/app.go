@@ -322,9 +322,13 @@ func (r *Runtime) RunServe(ctx context.Context, cfg config.Config, idle time.Dur
 			(*fn)()
 		}
 	}
-	handler := httpapi.NewHandler(st.Service, cfg, st.Metrics.Handler(), mcpHandler, onActivity)
+	// A newer binary asks this daemon to exit through POST /v1/daemon/shutdown when it replaces it.
+	serveCtx, stopServe := context.WithCancel(ctx)
+	defer stopServe()
+	handler := httpapi.NewHandler(st.Service, cfg, st.Metrics.Handler(), mcpHandler, onActivity,
+		httpapi.WithShutdown(stopServe))
 
-	return daemon.Run(ctx, cfg, handler, func(touch func()) {
+	return daemon.Run(serveCtx, cfg, handler, func(touch func()) {
 		touchPtr.Store(&touch)
 	})
 }
@@ -357,11 +361,15 @@ func (r *Runtime) RunMCP(ctx context.Context, cfg config.Config, standalone bool
 		return mcpserver.RunStdio(ctx, mcpSrv)
 	}
 
-	svc, cleanup, err := r.GetService(ctx, cfg, false)
-	if err != nil {
-		return err
+	// Attach now so the daemon starts with the MCP server, but keep serving when that fails: every tool
+	// call retries and returns the cause, which the harness shows to the user.
+	svc := newLazyService(func(ctx context.Context) (engine.Service, func(), error) {
+		return r.GetService(ctx, cfg, false)
+	}, logger)
+	defer svc.Close()
+	if _, err := svc.connect(ctx); err != nil {
+		logger.WarnContext(ctx, "serving MCP without the daemon; tool calls retry and report the error", "error", err)
 	}
-	defer cleanup()
 
 	var bgWG sync.WaitGroup
 	bgCtx, cancelBG := context.WithCancel(ctx)

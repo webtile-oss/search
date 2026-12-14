@@ -36,6 +36,7 @@ func runServe(ctx context.Context, args []string, _ io.Reader, _, stderr io.Writ
 	var allowedHosts csvStringList
 	fs.Var(&allowedHosts, "allowed-host", "allowed HTTP Host header values (repeatable or comma-separated)")
 	daemonIdle := fs.Duration("daemon-idle", def.DaemonIdle, "idle shutdown timeout (0 disables)")
+	autoStarted := fs.Bool("auto-started", false, "internal: set when a client starts the daemon on demand")
 	cacheMB := fs.Int("cache-mb", def.CacheMB, "in-memory LRU cache size in MiB (0..256)")
 	tlsProfile := fs.String("tls-profile", string(def.TLSProfile), "Tier B TLS profile: chrome, firefox, or std")
 	egressMode := fs.String("egress", string(def.Egress), "outbound egress mode: direct or wireguard")
@@ -77,6 +78,7 @@ func runServe(ctx context.Context, args []string, _ io.Reader, _, stderr io.Writ
 	if explicit["daemon-idle"] {
 		cfg.DaemonIdle = *daemonIdle
 	}
+	cfg.AutoStarted = *autoStarted
 	if explicit["cache-mb"] {
 		cfg.CacheMB = *cacheMB
 	}

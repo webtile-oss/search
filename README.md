@@ -98,6 +98,7 @@ webtile-search lookup --ecosystem npm package zod
 webtile-search engines
 webtile-search serve
 webtile-search doctor
+webtile-search daemon status   # or: daemon stop
 ```
 
 ## Measured

@@ -17,6 +17,7 @@ import (
 
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/config"
+	"github.com/webtile-oss/search/internal/daemon"
 	"github.com/webtile-oss/search/internal/egress"
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/netutil"
@@ -84,9 +85,35 @@ type doctorSearXNGInfo struct {
 	Error      string   `json:"error,omitempty"`
 }
 
+// doctorDaemonInfo describes the running shared daemon. Doctor never starts or stops it for this check.
+type doctorDaemonInfo struct {
+	Checked    bool   `json:"checked"`
+	Running    bool   `json:"running"`
+	Version    string `json:"version,omitempty"`
+	Compatible bool   `json:"compatible"`
+	Endpoint   string `json:"endpoint,omitempty"`
+	Problem    string `json:"problem,omitempty"`
+	Warning    string `json:"warning,omitempty"`
+	Action     string `json:"action,omitempty"`
+	Error      string `json:"error,omitempty"`
+	// Replaced is the version of an outdated daemon that the MCP check replaced.
+	Replaced string `json:"replaced,omitempty"`
+}
+
+// doctorMCPInfo is the result of starting "<binary> mcp" the way a harness does.
+type doctorMCPInfo struct {
+	Checked bool   `json:"checked"`
+	OK      bool   `json:"ok"`
+	Tools   int    `json:"tools,omitempty"`
+	Error   string `json:"error,omitempty"`
+	Skipped string `json:"skipped,omitempty"`
+}
+
 type doctorReport struct {
 	OK          bool                  `json:"ok"`
 	Version     version.Info          `json:"version"`
+	Daemon      doctorDaemonInfo      `json:"daemon"`
+	MCP         doctorMCPInfo         `json:"mcp"`
 	Config      doctorConfigInfo      `json:"config"`
 	Credentials doctorCredentialsInfo `json:"credentials"`
 	Egress      doctorEgressInfo      `json:"egress"`
@@ -103,8 +130,9 @@ func runDoctor(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 func executeDoctor(ctx context.Context, args []string, host doctorHost, stdout, stderr io.Writer, rt Runtime) int {
 	fs := flag.NewFlagSet(brand.BinaryName+" doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.Usage = func() { printSubcommandUsage(stderr, "doctor [--json]", fs) }
+	fs.Usage = func() { printSubcommandUsage(stderr, "doctor [--json] [--skip-mcp]", fs) }
 	asJSON := fs.Bool("json", false, "output structured JSON report")
+	skipMCP := fs.Bool("skip-mcp", false, "do not start \""+brand.BinaryName+" mcp\" to check that it serves tools (that check can start or replace the daemon)")
 
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -119,6 +147,7 @@ func executeDoctor(ctx context.Context, args []string, host doctorHost, stdout, 
 	}
 
 	report := buildDoctorReport(ctx, host, rt)
+	checkDoctorDaemon(ctx, host, rt, *skipMCP, &report)
 	if *asJSON {
 		if err := writeJSON(stdout, report); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: encode json: %v\n", brand.BinaryName, err)
@@ -291,6 +320,70 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 	return report
 }
 
+// checkDoctorDaemon inspects the running daemon first, without side effects, and then starts
+// "<binary> mcp" as a harness would. Runtimes that cannot control the daemon skip both checks.
+func checkDoctorDaemon(ctx context.Context, host doctorHost, rt Runtime, skipMCP bool, report *doctorReport) {
+	dc, ok := rt.(DaemonController)
+	if !ok {
+		report.MCP.Skipped = "runtime cannot start the MCP server"
+		return
+	}
+	loader := host.loadConfig
+	if loader == nil {
+		loader = config.LoadFromEnv
+	}
+	cfg, cfgErr := loader()
+	daemonBad := false
+	if cfgErr == nil {
+		report.Daemon.Checked = true
+		daemonBad = fillDoctorDaemon(ctx, dc, cfg, &report.Daemon)
+	}
+	if skipMCP {
+		report.MCP.Skipped = "--skip-mcp"
+	} else {
+		report.MCP.Checked = true
+		tools, err := dc.CheckMCP(ctx)
+		report.MCP.Tools = tools
+		if err != nil {
+			report.MCP.Error = err.Error()
+			report.OK = false
+		} else {
+			report.MCP.OK = true
+			// Starting "mcp" replaces an outdated daemon; report the state it left behind.
+			if daemonBad && report.Daemon.Error == "" {
+				before := report.Daemon.Version
+				report.Daemon = doctorDaemonInfo{Checked: true}
+				daemonBad = fillDoctorDaemon(ctx, dc, cfg, &report.Daemon)
+				if !daemonBad && report.Daemon.Running && report.Daemon.Version != before {
+					report.Daemon.Replaced = before
+				}
+			}
+		}
+	}
+	if daemonBad {
+		report.OK = false
+	}
+}
+
+// fillDoctorDaemon records the daemon status in info and reports whether it is a problem.
+func fillDoctorDaemon(ctx context.Context, dc DaemonController, cfg config.Config, info *doctorDaemonInfo) bool {
+	st, err := dc.DaemonStatus(ctx, cfg)
+	info.Running = st.Running
+	info.Version = st.Version
+	info.Compatible = st.Compatible
+	info.Endpoint = st.Endpoint
+	info.Problem = st.Problem
+	info.Warning = st.Warning
+	info.Action = string(st.Action)
+	if err != nil {
+		info.Error = err.Error()
+		return true
+	}
+	// An outdated auto-started daemon is a problem until something replaces it; a daemon that is kept
+	// (started explicitly, or newer) is only a warning.
+	return st.Running && (!st.Compatible || st.Action == daemon.ActionReplace)
+}
+
 func filterNonEmptySources(src map[string]string) map[string]string {
 	if len(src) == 0 {
 		return nil
@@ -343,8 +436,39 @@ func inspectDoctorSearXNG(ctx context.Context, rawURL string, egressMode config.
 	return info
 }
 
+func printDoctorDaemonText(w io.Writer, r doctorReport) {
+	d := r.Daemon
+	switch {
+	case !d.Checked:
+	case d.Error != "":
+		_, _ = fmt.Fprintf(w, "FAIL daemon: %s\n", d.Error)
+	case !d.Running:
+		_, _ = fmt.Fprintf(w, "OK daemon: not running (starts on first use at %s)\n", d.Endpoint)
+	case !d.Compatible:
+		_, _ = fmt.Fprintf(w, "FAIL daemon: running version %s at %s: %s; run %q\n", d.Version, d.Endpoint, d.Problem, brand.BinaryName+" daemon stop")
+	case d.Action == string(daemon.ActionReplace):
+		_, _ = fmt.Fprintf(w, "FAIL daemon: %s (%s)\n", d.Warning, d.Endpoint)
+	case d.Warning != "":
+		_, _ = fmt.Fprintf(w, "WARN daemon: %s (%s)\n", d.Warning, d.Endpoint)
+	case d.Replaced != "":
+		_, _ = fmt.Fprintf(w, "OK daemon: replaced outdated version %s; now running version %s at %s\n", d.Replaced, d.Version, d.Endpoint)
+	default:
+		_, _ = fmt.Fprintf(w, "OK daemon: running version %s at %s\n", d.Version, d.Endpoint)
+	}
+	m := r.MCP
+	switch {
+	case m.Skipped != "":
+		_, _ = fmt.Fprintf(w, "SKIP mcp: %s\n", m.Skipped)
+	case m.OK:
+		_, _ = fmt.Fprintf(w, "OK mcp: \"%s mcp\" started and served %d tools\n", brand.BinaryName, m.Tools)
+	case m.Checked:
+		_, _ = fmt.Fprintf(w, "FAIL mcp: \"%s mcp\" did not serve tools: %s\n", brand.BinaryName, m.Error)
+	}
+}
+
 func printDoctorText(w io.Writer, r doctorReport) {
 	_, _ = fmt.Fprintf(w, "OK version: %s (%s, %s, %s)\n", r.Version.Version, r.Version.Commit, r.Version.GoVersion, r.Version.Platform)
+	printDoctorDaemonText(w, r)
 	if r.Config.Valid {
 		_, _ = fmt.Fprintf(w, "OK config: valid (egress=%s, tls-profile=%s, cache-mb=%d)\n", r.Config.Egress, r.Config.TLS, r.Config.CacheMB)
 		if r.Config.Warning != "" {

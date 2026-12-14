@@ -96,11 +96,14 @@ func (c Credentials) HasPaidBYOK() bool {
 
 // Config holds the full validated runtime configuration for webtile-search.
 type Config struct {
-	ListenAddr       string
-	SocketPath       string
-	AuthToken        string
-	AllowedHosts     []string
-	DaemonIdle       time.Duration
+	ListenAddr   string
+	SocketPath   string
+	AuthToken    string
+	AllowedHosts []string
+	DaemonIdle   time.Duration
+	// AutoStarted marks a daemon that a client spawned on demand (serve --auto-started). It is reported in
+	// readiness and has no environment variable.
+	AutoStarted      bool
 	CacheMB          int
 	CacheTTLWeb      time.Duration
 	CacheTTLVertical time.Duration

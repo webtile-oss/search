@@ -7,11 +7,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -56,6 +58,7 @@ func TestMain(m *testing.M) {
 		listen := fs.String("listen", "off", "")
 		socket := fs.String("socket", "", "")
 		idle := fs.Duration("daemon-idle", 2*time.Second, "")
+		autoStarted := fs.Bool("auto-started", false, "")
 		_ = fs.Parse(os.Args[2:])
 
 		cfg, err := config.LoadFromEnv()
@@ -66,18 +69,31 @@ func TestMain(m *testing.M) {
 		cfg.SocketPath = *socket
 		cfg.DaemonIdle = *idle
 
+		reportedVersion := version.Version
+		if v := os.Getenv("GO_DAEMON_TEST_VERSION"); v != "" {
+			reportedVersion = v
+		}
 		svc := &fakeService{
 			readiness: engine.ReadinessInfo{
 				Ready:                  true,
-				Version:                version.Version,
+				Version:                reportedVersion,
 				EgressMode:             string(cfg.Egress),
 				AllowPrivate:           cfg.AllowPrivate,
 				CredentialsFingerprint: cfg.SecurityFingerprint(),
+				AutoStarted:            *autoStarted,
 			},
 		}
+		// Like the real binary, exit gracefully on SIGTERM. GO_DAEMON_TEST_NO_SHUTDOWN=1 simulates a
+		// 0.1.0 daemon without the shutdown route.
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+		defer stop()
 		srv := NewServer(cfg)
-		h := httpapi.NewHandler(svc, cfg, nil, nil, srv.Touch)
-		if err := srv.Serve(context.Background(), h); err != nil {
+		var opts []httpapi.Option
+		if os.Getenv("GO_DAEMON_TEST_NO_SHUTDOWN") != "1" {
+			opts = append(opts, httpapi.WithShutdown(stop))
+		}
+		h := httpapi.NewHandler(svc, cfg, nil, nil, srv.Touch, opts...)
+		if err := srv.Serve(ctx, h); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -352,16 +368,11 @@ func TestCheckCompatibilityMismatchRefusal(t *testing.T) {
 		})
 	}
 
-	// Verify non-dev version mismatch triggers refusal.
-	origVersion := version.Version
-	version.Version = "1.2.3"
-	defer func() { version.Version = origVersion }()
-
+	// Version differences are decided by Decide, never by CheckCompatibility.
 	verMismatch := matching
-	verMismatch.CredentialsFingerprint = cfg.SecurityFingerprint()
 	verMismatch.Version = "1.2.4"
-	if code, ok := serr.CodeOf(CheckCompatibility(cfg, verMismatch)); !ok || code != serr.CodeDaemonUnavailable {
-		t.Fatalf("expected DAEMON_UNAVAILABLE on non-dev version mismatch, got %v", code)
+	if err := CheckCompatibility(cfg, verMismatch); err != nil {
+		t.Fatalf("CheckCompatibility must ignore versions, got %v", err)
 	}
 }
 

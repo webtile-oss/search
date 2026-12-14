@@ -1055,6 +1055,7 @@ func (p *Pipeline) Readiness(_ context.Context) engine.ReadinessInfo {
 		HealthyTierA:           tierA,
 		HealthyTierB:           tierB,
 		HealthyTierC:           tierC,
+		AutoStarted:            p.cfg.AutoStarted,
 	}
 }
 

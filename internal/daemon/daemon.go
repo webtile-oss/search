@@ -329,7 +329,8 @@ func clearStaleSocket(socketPath string) error {
 }
 
 // CheckCompatibility verifies that a running daemon's ReadinessInfo matches the caller's
-// security-critical settings and release version (M5).
+// security-critical settings (M5). Version differences are handled by AttachOrStart; see
+// ClassifyVersion and Decide.
 func CheckCompatibility(expected config.Config, got engine.ReadinessInfo) error {
 	if got.EgressMode != string(expected.Egress) {
 		return serr.New(serr.CodeDaemonUnavailable, fmt.Sprintf("daemon egressMode %q does not match expected %q", got.EgressMode, expected.Egress))
@@ -340,20 +341,16 @@ func CheckCompatibility(expected config.Config, got engine.ReadinessInfo) error 
 	if got.CredentialsFingerprint != expected.SecurityFingerprint() {
 		return serr.New(serr.CodeDaemonUnavailable, "daemon credentials/security fingerprint does not match expected config")
 	}
-	if isReleaseVersion(got.Version) && isReleaseVersion(version.Version) && got.Version != version.Version {
-		return serr.New(serr.CodeDaemonUnavailable, fmt.Sprintf("daemon version %q does not match binary version %q", got.Version, version.Version))
-	}
 	return nil
-}
-
-func isReleaseVersion(v string) bool {
-	v = strings.TrimSpace(v)
-	return v != "" && v != "dev"
 }
 
 // AttachOrStart probes for an existing compatible daemon and returns a connected client.
 // When no daemon is running and exePath is non-empty, it spawns a detached daemon with scrubbed
 // WEBTILE_* environment variables and polls Readiness with backoff up to 5 seconds.
+//
+// An auto-started daemon running an older release or an unreleased build (see Decide) is stopped and
+// replaced under the start lock, so an update takes effect on the next start instead of failing. Any
+// other version difference attaches and logs a warning.
 func AttachOrStart(ctx context.Context, cfg config.Config, exePath string) (*client.Client, error) {
 	c, spawnArgs, startLockPath, err := resolveClientAndSpawn(cfg)
 	if err != nil {
@@ -372,7 +369,10 @@ func AttachOrStart(ctx context.Context, cfg config.Config, exePath string) (*cli
 			c.CloseIdleConnections()
 			return nil, compatErr
 		}
-		return c, nil
+		if d := Decide(cfg, info, version.Version); d.Action != ActionReplace || exePath == "" {
+			d.log()
+			return c, nil
+		}
 	} else if !client.IsUnreachable(probeErr) {
 		c.CloseIdleConnections()
 		return nil, probeErr
@@ -383,14 +383,10 @@ func AttachOrStart(ctx context.Context, cfg config.Config, exePath string) (*cli
 
 	release, lockErr := AcquireLock(startLockPath)
 	if errors.Is(lockErr, ErrLocked) {
-		info, waitErr := waitForReady(ctx, c, attachWaitTimeout)
-		if waitErr != nil {
+		// Another process is starting the daemon, or stopping an outdated one first.
+		if waitErr := waitForCompatible(ctx, c, cfg, replaceWaitTimeout); waitErr != nil {
 			c.CloseIdleConnections()
 			return nil, waitErr
-		}
-		if compatErr := CheckCompatibility(cfg, info); compatErr != nil {
-			c.CloseIdleConnections()
-			return nil, compatErr
 		}
 		return c, nil
 	}
@@ -413,7 +409,17 @@ func AttachOrStart(ctx context.Context, cfg config.Config, exePath string) (*cli
 			c.CloseIdleConnections()
 			return nil, compatErr
 		}
-		return c, nil
+		d := Decide(cfg, info, version.Version)
+		if d.Action != ActionReplace {
+			d.log()
+			return c, nil
+		}
+		slog.Default().Info("replacing the auto-started daemon with this binary's version",
+			"daemon_version", infoVersion(info), "binary_version", version.Version)
+		if _, stopErr := stopRunning(ctx, cfg, c, StopResult{Running: true, Version: info.Version}); stopErr != nil {
+			c.CloseIdleConnections()
+			return nil, replaceFailure(d, stopErr)
+		}
 	} else if !client.IsUnreachable(probeErr) {
 		c.CloseIdleConnections()
 		return nil, probeErr
@@ -451,6 +457,7 @@ func resolveClientAndSpawn(cfg config.Config) (*client.Client, []string, string,
 			"--listen", "off",
 			"--socket", cfg.SocketPath,
 			"--daemon-idle", idle.String(),
+			"--auto-started",
 		}
 		return c, args, cfg.SocketPath + ".start.lock", nil
 	}
@@ -475,6 +482,7 @@ func resolveClientAndSpawn(cfg config.Config) (*client.Client, []string, string,
 		"serve",
 		"--listen", listenAddr,
 		"--daemon-idle", idle.String(),
+		"--auto-started",
 	}
 	return c, args, lockPath, nil
 }

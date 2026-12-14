@@ -36,6 +36,8 @@ const (
 	pathMetrics     = "/metrics"
 	pathMCP         = "/mcp"
 
+	pathDaemonShutdown = "/v1/daemon/shutdown"
+
 	maxBodyBytes    int64 = 1 << 20 // 1 MiB
 	bodyReadTimeout       = 30 * time.Second
 	requestGrace          = 10 * time.Second
@@ -70,8 +72,20 @@ type handler struct {
 	metrics    http.Handler
 	mcp        http.Handler
 	onActivity func()
+	shutdown   func()
 	logger     *slog.Logger
 	routes     map[string]route
+}
+
+// Option customizes NewHandler.
+type Option func(*handler)
+
+// WithShutdown serves POST /v1/daemon/shutdown, which calls fn after answering so the daemon exits
+// gracefully. A newer binary uses it to replace an outdated daemon. The route requires a JSON body, so
+// a browser cannot reach it with a cross-site form post, and it sits behind the same Host allowlist and
+// Bearer check as every other route.
+func WithShutdown(fn func()) Option {
+	return func(h *handler) { h.shutdown = fn }
 }
 
 // NewHandler builds the HTTP handler for Webtile Search with Host allowlist enforcement,
@@ -82,6 +96,7 @@ func NewHandler(
 	metricsHandler http.Handler,
 	mcpHandler http.Handler,
 	onActivity func(),
+	opts ...Option,
 ) http.Handler {
 	h := &handler{
 		svc:        svc,
@@ -89,6 +104,11 @@ func NewHandler(
 		mcp:        mcpHandler,
 		onActivity: onActivity,
 		logger:     slog.Default(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
 	}
 	h.routes = map[string]route{
 		pathSearch:      {method: http.MethodPost, serve: h.handleSearch},
@@ -98,6 +118,9 @@ func NewHandler(
 		pathLiveness:    {method: http.MethodGet, serve: h.handleLiveness},
 		pathReadiness:   {method: http.MethodGet, serve: h.handleReadiness},
 		pathMetrics:     {method: http.MethodGet, serve: h.handleMetrics},
+	}
+	if h.shutdown != nil {
+		h.routes[pathDaemonShutdown] = route{method: http.MethodPost, serve: h.handleShutdown}
 	}
 
 	var next http.Handler = h
@@ -201,6 +224,18 @@ func (h *handler) handleReadiness(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusServiceUnavailable
 	}
 	h.writeJSON(w, r, status, info)
+}
+
+func (h *handler) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	var req struct{}
+	if !h.readJSON(w, r, &req) {
+		return
+	}
+	h.logger.InfoContext(r.Context(), "daemon shutdown requested")
+	h.writeJSON(w, r, http.StatusAccepted, struct {
+		Status string `json:"status"`
+	}{Status: "stopping"})
+	h.shutdown()
 }
 
 func (h *handler) handleMetrics(w http.ResponseWriter, r *http.Request) {

@@ -565,4 +565,7 @@ type ReadinessInfo struct {
 	HealthyTierA           int    `json:"healthyTierA"`
 	HealthyTierB           int    `json:"healthyTierB"`
 	HealthyTierC           int    `json:"healthyTierC"`
+	// AutoStarted reports a daemon that a client started on demand. Clients replace only such a daemon
+	// when it runs an older release; an explicitly started "serve" is never stopped by a client.
+	AutoStarted bool `json:"autoStarted"`
 }
