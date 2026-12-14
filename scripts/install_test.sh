@@ -35,6 +35,8 @@ fi
 WORK=$(mktemp -d -p "$TMPDIR" installtest.XXXXXX)
 SERVER_PID=""
 SPACE_DAEMON_PID=""
+UPGRADE_DAEMON_PID=""
+EXPLICIT_DAEMON_PID=""
 SEARCH_ASSET=""
 SEARCH_ASSET_V2=""
 SCRAPE_ASSET=""
@@ -53,6 +55,14 @@ cleanup() {
   if [ -n "$SPACE_DAEMON_PID" ]; then
     kill "$SPACE_DAEMON_PID" 2>/dev/null || true
     wait "$SPACE_DAEMON_PID" 2>/dev/null || true
+  fi
+  if [ -n "$EXPLICIT_DAEMON_PID" ]; then
+    kill "$EXPLICIT_DAEMON_PID" 2>/dev/null || true
+    wait "$EXPLICIT_DAEMON_PID" 2>/dev/null || true
+  fi
+  if [ -n "$UPGRADE_DAEMON_PID" ]; then
+    kill "$UPGRADE_DAEMON_PID" 2>/dev/null || true
+    wait "$UPGRADE_DAEMON_PID" 2>/dev/null || true
   fi
   if [ -n "$SERVER_PID" ]; then
     kill "$SERVER_PID" 2>/dev/null || true
@@ -131,6 +141,7 @@ cleanup() {
     "$WORK/bin_u_star/webtile-search" \
     "$WORK/bin_u_fifo/webtile-search" \
     "$WORK/bin space dir/webtile-search" \
+    "$WORK/bin_u_upgrade/webtile-search" \
     "$WORK/space_stub/main.go" \
     "$WORK/home_setup/.profile" \
     "$WORK/home_setup/.bashrc" \
@@ -191,6 +202,7 @@ cleanup() {
     "$WORK/bin_u_both" \
     "$WORK/bin_u_all" \
     "$WORK/bin_u_hooks" \
+    "$WORK/bin_u_upgrade" \
     "$WORK/bin_u_setup" \
     "$WORK/bin_u_ver" \
     "$WORK/bin_u_invalid" \
@@ -719,6 +731,45 @@ GOEOF
     fail "case 23 stop_daemon_for_bin did not stop daemon in path with spaces"
   fi
   SPACE_DAEMON_PID=""
+fi
+
+# Case 27: installing over a binary stops its running daemon, so the update takes effect
+if command -v go >/dev/null 2>&1; then
+  mkdir -p "$WORK/bin_u_upgrade"
+  go build -o "$WORK/bin_u_upgrade/webtile-search" "$WORK/space_stub/main.go"
+  "$WORK/bin_u_upgrade/webtile-search" serve --listen off --socket "$WORK/bin_u_upgrade/d.sock" --auto-started >/dev/null 2>&1 &
+  UPGRADE_DAEMON_PID=$!
+  # An explicitly started serve of the same binary must survive the install.
+  "$WORK/bin_u_upgrade/webtile-search" serve --listen 127.0.0.1:4299 >/dev/null 2>&1 &
+  EXPLICIT_DAEMON_PID=$!
+  sleep 0.1
+  kill -0 "$UPGRADE_DAEMON_PID" 2>/dev/null || fail "case 27 test daemon failed to start"
+  env VERSION="$VER" BASE_URL="$BASE/multi" INSTALL_DIR="$WORK/bin_u_upgrade" \
+    sh "$UNIFIED_SCRIPT" --products search --no-setup > "$WORK/out.log" 2>&1 \
+    || fail "case 27 upgrade install failed: $(cat "$WORK/out.log")"
+  grep -qF 'stopped 1 running webtile-search daemon process(es) from the previous version' "$WORK/out.log" \
+    || fail "case 27 missing stop notice: $(cat "$WORK/out.log")"
+  i=0
+  while [ "$i" -lt 20 ] && kill -0 "$UPGRADE_DAEMON_PID" 2>/dev/null; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  if kill -0 "$UPGRADE_DAEMON_PID" 2>/dev/null; then
+    fail "case 27 install did not stop the old daemon"
+  fi
+  UPGRADE_DAEMON_PID=""
+  kill -0 "$EXPLICIT_DAEMON_PID" 2>/dev/null || fail "case 27 install stopped an explicitly started serve"
+  grep -qF "note: an explicitly started \"webtile-search serve\" (pid $EXPLICIT_DAEMON_PID) still runs the previous version" "$WORK/out.log" \
+    || fail "case 27 missing explicit-serve note: $(cat "$WORK/out.log")"
+  kill "$EXPLICIT_DAEMON_PID" 2>/dev/null || true
+  wait "$EXPLICIT_DAEMON_PID" 2>/dev/null || true
+  EXPLICIT_DAEMON_PID=""
+  # A fresh install with no daemon prints no stop notice.
+  env VERSION="$VER" BASE_URL="$BASE/multi" INSTALL_DIR="$WORK/bin_u_upgrade" \
+    sh "$UNIFIED_SCRIPT" --products search --no-setup > "$WORK/out.log" 2>&1 || fail "case 27 reinstall failed"
+  if grep -qF 'stopped ' "$WORK/out.log"; then
+    fail "case 27 printed a stop notice without a daemon: $(cat "$WORK/out.log")"
+  fi
 fi
 
 # Case 24: FIFO at dest does not hang grep during --uninstall

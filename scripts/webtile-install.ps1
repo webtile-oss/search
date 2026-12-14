@@ -604,6 +604,11 @@ param(
                     }
                     Write-Warning "overwriting existing file $dest"
                 }
+                # A daemon left running keeps serving the old build (and newer clients may refuse it), so stop
+                # it while its path still matches; the next use starts the new version.
+                if (Test-Path -LiteralPath $dest -PathType Leaf) {
+                    Stop-WebtileDaemon $dest
+                }
                 Install-WebtileBinary $binary $dest $exeName
                 Write-Output "installed $($product.Binary) $ver to $dest"
                 $installedPaths += [pscustomobject]@{ Binary = $product.Binary; Path = $dest }

@@ -239,6 +239,31 @@ INSTALL_TMP=""
 
 printf 'installed %s %s to %s/%s\n' "$BINARY" "$VERSION" "$INSTALL_DIR" "$BINARY"
 
+# Auto-started daemons keep serving the old build until they exit, so stop this user's client-started
+# "<dest> serve" processes (--auto-started, or the "serve --listen off --socket" line 0.1.0 spawned); the
+# next use starts the new version. An explicitly started serve or a systemd unit is left alone.
+STOPPED=0
+for pid in $(ps -u "$(id -u)" -o pid=,args= 2>/dev/null | awk -v target="$DEST" '
+  {
+    pid = $1
+    line = $0
+    sub(/^[ \t]*[0-9]+[ \t]+/, "", line)
+    if (substr(line, 1, length(target)) != target) {
+      next
+    }
+    rest = substr(line, length(target) + 1)
+    if (rest ~ /^[ \t]+serve([ \t]|$)/ && (rest ~ /[ \t]--auto-started(=true)?([ \t]|$)/ || rest ~ /^[ \t]+serve[ \t]+--listen[ \t]+off[ \t]+--socket[ \t]/)) {
+      print pid
+    }
+  }'); do
+  if kill -TERM "$pid" 2>/dev/null; then
+    STOPPED=$((STOPPED + 1))
+  fi
+done
+if [ "$STOPPED" -gt 0 ]; then
+  printf 'stopped %s running %s daemon process(es) from the previous version; the next use starts %s\n' "$STOPPED" "$BINARY" "$VERSION"
+fi
+
 shell_profile() {
   shell_name=${SHELL##*/}
   case "$shell_name" in
