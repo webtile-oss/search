@@ -129,7 +129,7 @@ A hardened systemd user unit is in [`deploy/webtile-search.service`](deploy/webt
 ## Documentation
 
 - [`docs/SPEC.md`](docs/SPEC.md): architecture, engine taxonomy, fusion, 3-state contracts, security, and verification gates
-- [`docs/UNIFIED_INSTALL.md`](docs/UNIFIED_INSTALL.md): unified multi-product installer specification and launch prerequisites
+- [`docs/UNIFIED_INSTALL.md`](docs/UNIFIED_INSTALL.md): unified multi-product installer specification
 - [`SECURITY.md`](SECURITY.md): security model and vulnerability reporting
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): licensing rules, Go standards, and offline test workflow
 

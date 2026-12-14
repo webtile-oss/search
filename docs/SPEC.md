@@ -1,6 +1,6 @@
 # Webtile Search (`webtile-search`) — Product & Architecture Specification (v0.2)
 
-> **Status:** Revised v0.2 specification incorporating full independent Pi audit (`AUDIT.md`, verdict `REVISE` → all 2 Blocking, 12 Major, 14 Minor findings, Q1–Q6, and owner-settled decisions **D1–D8** with **D2 = `--tls-profile chrome` default**).
+> **Status:** v0.2 architecture and protocol specification for `webtile-search`.
 > **Repository / Module:** `webtile-oss/search` (`github.com/webtile-oss/search`) · **Binary & MCP Server:** `webtile-search` · **License:** MIT
 > **Product URL:** `https://webtile.sh/search/` · **Default Daemon Bind:** Unix socket `$XDG_RUNTIME_DIR/webtile/search/daemon.sock` (`0600`, `--listen off` on auto-start) or explicit `serve` on `127.0.0.1:4244` (loopback TCP on Windows).
 
@@ -8,11 +8,11 @@
 
 ## 1. Purpose, Product Promise, and Suite Boundaries
 
-### 1.1 Product Promise (Settled Decision D1)
+### 1.1 Product Promise
 Webtile Search is a self-hosted, single-binary Go search engine and native MCP server built for AI coding and research agents:
 - **Reliable zero-key vertical search** out of the box across official, documented public JSON/Atom primary-source APIs (GitHub repositories & issues, npm, PyPI exact lookups, crates.io + sparse index, pkg.go.dev `/v1beta`, OpenAlex, arXiv, Crossref, Hacker News Algolia, Wikipedia/Wikimedia, Stack Exchange, optional GDELT, and `/llms.txt` outlines).
-- **Best-effort zero-key general web search** via DuckDuckGo HTML (`--tls-profile chrome` default per **D2**), optional key-gated/opt-in Marginalia (`api2.marginalia-search.com`, **D3**), and optional anonymous Mwmbl—honestly reporting degraded/blocked status rather than faking empty results.
-- **Seamless self-hosted & BYOK expansion (Tier C):** Optional local/LAN/Tailscale SearXNG bridge and optional BYOK adapters (Kagi, Exa, Tavily, Brave API, Serper, Parallel, Mojeek API) fused through the same RRF ranker, cache, and MCP contract. When the zero-key web lane is unhealthy, `doctor` and `setup` may hint **free paths only** (local SearXNG URL, free Marginalia key), never paid APIs (**D1**).
+- **Best-effort zero-key general web search** via DuckDuckGo HTML (`--tls-profile chrome` default), optional key-gated/opt-in Marginalia (`api2.marginalia-search.com`), and optional anonymous Mwmbl—honestly reporting degraded/blocked status rather than faking empty results.
+- **Seamless self-hosted & BYOK expansion (Tier C):** Optional local/LAN/Tailscale SearXNG bridge and optional BYOK adapters (Kagi, Exa, Tavily, Brave API, Serper, Parallel, Mojeek API) fused through the same RRF ranker, cache, and MCP contract. When the zero-key web lane is unhealthy, `doctor` and `setup` may hint **free paths only** (local SearXNG URL, free Marginalia key), never paid APIs.
 
 ### 1.2 Complementary 4-Tile Webtile Suite (Zero Hard Coupling)
 
@@ -62,7 +62,7 @@ internal/
   engine/                # Core interfaces (Engine, LookupEngine, Reranker, Service) and wire structs
   netutil/               # Scrape-parity SSRF PinnedDialer, RFC 8305 250ms Happy Eyeballs, per-engine host-locked transport, pinned SearXNG transport
   egress/                # Direct dialer + optional fail-closed rootless wireguard-go netstack + cross-product wg.conf duplicate-key detector
-  httpclient/            # Tier A honest-UA stdlib HTTP/2 client + Tier B utls/fhttp client (default --tls-profile chrome per D2), body/encoding caps
+  httpclient/            # Tier A honest-UA stdlib HTTP/2 client + Tier B utls/fhttp client (default --tls-profile chrome), body/encoding caps
   urlnorm/               # Redirect/cloaking unwrapper, tracking-param stripper, canonicalizer + fuzz tests
   cache/                 # Bounded ephemeral in-memory LRU TTL cache (16 MiB default, ok 5m/15m, partial <=60s, never unavailable)
   scheduler/             # Split Tier A/B FIFO semaphores, per-engine token bucket + Retry-After, circuit breaker, cancel-safe singleflight
@@ -80,14 +80,14 @@ internal/
   service/               # Local Service implementation + spill manager
   client/                # Daemon IPC client (Unix socket or loopback TCP)
   app/                   # Dependency injection container wiring all subsystems
-  setup/                 # Harness MCP + SKILL.md registration (Claude, Codex, Grok Build (formerly Cursor) via grok/cursor, Pi, opencode), D6-compliant update-check prompt
+  setup/                 # Harness MCP + SKILL.md registration (Claude, Codex, Grok Build (formerly Cursor) via grok/cursor, Pi, opencode), opt-in update-check prompt
   agentskill/            # Embedded webtile-search/SKILL.md with managed marker
   update/                # Atomic checksum-verified GitHub Releases self-updater
-  updatecheck/           # Opt-in daily release check + D8 https://webtile.sh/products.json one-time sibling announcement
+  updatecheck/           # Opt-in daily release check + https://webtile.sh/products.json one-time sibling announcement
 catalog.json             # Canonical multi-product catalog (scrape, focus, search, track) verified by unit test
 ```
 
-### 3.2 Shared Daemon Security & Attachment Model (Fixes M5)
+### 3.2 Shared Daemon Security & Attachment Model
 - **Socket-only auto-start on Unix:** When `webtile-search mcp` or CLI auto-starts a local daemon on Linux/macOS, it starts with `--listen off` (serving `$XDG_RUNTIME_DIR/webtile/search/daemon.sock` at mode `0600` in a `0700` dir—identical to `webtile-scrape`). Explicit `webtile-search serve` binds `127.0.0.1:4244` + Unix socket; Windows uses loopback TCP `127.0.0.1:4244` (matching `webtile-scrape`).
 - **BYOK TCP authentication rule:** If any Tier C paid BYOK key is configured and TCP listening is enabled (even on loopback), `--auth-token` / `WEBTILE_SEARCH_AUTH_TOKEN` is **mandatory** (exit `2` if missing) so other local users on a multi-user host cannot spend paid API credits.
 - **Credentials file (`0600`):** Daemon BYOK keys and tokens should live in `<userConfigDir>/webtile/search/credentials.toml` (regular file, `0600` on Unix, owner-only) rather than relying on whichever MCP client happened to start the daemon.
@@ -99,47 +99,47 @@ catalog.json             # Canonical multi-product catalog (scrape, focus, searc
 
 ## 4. Engine Taxonomy, Rule-Based Routing, and Upstream Resilience
 
-### 4.1 Tier A — Zero-Key Official Primary-Source Engines (Corrected per M1, M2, D7, Q2, Q6)
+### 4.1 Tier A — Zero-Key Official Primary-Source Engines
 All Tier A engines use **stdlib HTTP/2** (`std` TLS) with honest contact UA `webtile-search/<version> (+mailto:hello@webtile.sh; https://webtile.sh/search/)` (plus optional user `WEBTILE_SEARCH_CONTACT_EMAIL` for polite pools—empty by default, never read from git/OS), fixed per-engine host allowlists, and redirect refusal on authenticated clients.
 
 | Engine ID | Vertical | Default | Endpoint & Verified Keyless Limits | License / Attribution |
 | --- | --- | :---: | --- | --- |
-| `github` | `code` | On | `api.github.com/search/{repositories,issues}` (repos & issues only; code search requires auth). Unauth: 10 req/min (1 req/6s bucket); auth: 30 req/min via explicit `WEBTILE_SEARCH_GITHUB_TOKEN` (never reads ambient `GITHUB_TOKEN` unless `--github-token-source=env` is opted in per **Q6**). | Per-repo SPDX |
+| `github` | `code` | On | `api.github.com/search/{repositories,issues}` (repos & issues only; code search requires auth). Unauth: 10 req/min (1 req/6s bucket); auth: 30 req/min via explicit `WEBTILE_SEARCH_GITHUB_TOKEN` (never reads ambient `GITHUB_TOKEN` unless `--github-token-source=env` is opted in). | Per-repo SPDX |
 | `npm` | `packages` | On | `registry.npmjs.org/-/v1/search` & `/<pkg>`; lazy weekly download stats via `api.npmjs.org` on `lookup` only. | Per-package SPDX |
 | `pypi` | `packages` | On (`lookup`) | `pypi.org/pypi/<pkg>/json` — **exact-name `lookup` only** (PyPI disabled XML-RPC/`pip search`). Keyword Python package discovery uses web lane `site:pypi.org`. | Per-package metadata |
 | `crates` | `packages` | On | `crates.io/api/v1/crates` (`1 req/s`, identifying UA per RFC 3463) for keyword search; `index.crates.io` sparse index (no rate limit) for exact `lookup`. | Per-crate SPDX |
 | `gopkg` | `packages` | On | `pkg.go.dev/v1beta/search`, `/v1beta/package/{path}` (beta API launched 2026-05-21, fixture-tested) + `proxy.golang.org` version fallback. | Per-module license |
-| `openalex` | `papers` | On | `api.openalex.org/works` (metered since Feb 2026: ~\$0.10/day keyless ≈ 100 searches/day/IP, 10 req/s; singleton DOI/ID lookups are free). Optional user `WEBTILE_SEARCH_OPENALEX_API_KEY` (never a shared Webtile key, **D7**). | `CC0-1.0` |
+| `openalex` | `papers` | On | `api.openalex.org/works` (metered since Feb 2026: ~\$0.10/day keyless ≈ 100 searches/day/IP, 10 req/s; singleton DOI/ID lookups are free). Optional user `WEBTILE_SEARCH_OPENALEX_API_KEY` (never a shared Webtile key). | `CC0-1.0` |
 | `arxiv` | `papers` | On | `export.arxiv.org/api/query` (Atom XML); strict `1 req/3s` limiter. | arXiv / per-paper |
 | `crossref` | `papers` | On | `api.crossref.org/works` (public pool: concurrency `1`, lists `1 req/s`, singletons `5 req/s`; polite pool via opt-in `contactEmail`: lists `3 req/s`, concurrency `3`). Exact DOI queries hit `/works/<doi>` directly. | `CC0-1.0` metadata |
 | `hn` | `discussions` | On | `hn.algolia.com/api/v1/search` (`10,000 req/hr/IP`). | Link attribution |
-| `stackexchange` | `discussions` | On | `api.stackexchange.com/2.3/search/advanced` (`300 req/day/IP` keyless; non-secret Stack Apps key raises to `10,000/day/IP` per **D7**; honors API `backoff` field). | `CC-BY-SA-4.0` |
-| `wikipedia` | `reference` | On | `en.wikipedia.org/w/api.php` & `/api/rest_v1/page/summary/` (concurrency `<= 3`, `200 req/min` with contact UA). Moved out of `discussions` into `reference` (**m2**). | `CC-BY-SA-4.0` |
+| `stackexchange` | `discussions` | On | `api.stackexchange.com/2.3/search/advanced` (`300 req/day/IP` keyless; non-secret Stack Apps key raises to `10,000/day/IP`; honors API `backoff` field). | `CC-BY-SA-4.0` |
+| `wikipedia` | `reference` | On | `en.wikipedia.org/w/api.php` & `/api/rest_v1/page/summary/` (concurrency `<= 3`, `200 req/min` with contact UA). | `CC-BY-SA-4.0` |
 | `gdelt` | `news` | Opt-in (`off` default) | `api.gdeltproject.org/api/v2/doc/doc` (single-flight `1 req/5s`; best-effort, off by default unless `vertical: "news"` or explicitly enabled). | Source link attribution |
-| `llms_txt` | `docs` / `lookup` | On | Direct `https://<domain>/llms.txt` ONLY (never `/llms-full.txt`, never `sitemap.xml` per **Q2**). Checks `robots.txt`, `2 MiB` body cap, public-only `PinnedDialer`. Returns `not_found` with hint to run `webtile-scrape map <domain>` when absent. | Site-defined |
+| `llms_txt` | `docs` / `lookup` | On | Direct `https://<domain>/llms.txt` ONLY (never `/llms-full.txt`, never `sitemap.xml`). Checks `robots.txt`, `2 MiB` body cap, public-only `PinnedDialer`. Returns `not_found` with hint to run `webtile-scrape map <domain>` when absent. | Site-defined |
 
-### 4.2 Tier B — Best-Effort Zero-Key Web Metasearch (Corrected per B1, D2, D3, Q1)
-- **Removed permanently:** `stract` (archived/dead), `mojeek` HTML (ToS ban + ALTCHA PoW), `startpage` (ToS ban + Anubis PoW), and `brave_html`/`bing_html`/`yahoo_html` (excluded from v0.1; users wanting those point Tier C `searxng` at their own SearXNG instance).
+### 4.2 Tier B — Best-Effort Zero-Key Web Metasearch
+- **Excluded engines:** `stract` (archived/dead), `mojeek` HTML (ToS ban + ALTCHA PoW), `startpage` (ToS ban + Anubis PoW), and `brave_html`/`bing_html`/`yahoo_html` (excluded from v0.1; users wanting those point Tier C `searxng` at their own SearXNG instance).
 - **Shipped Tier B adapters:**
-  - `ddg` *(default enabled)*: DuckDuckGo HTML (`html.duckduckgo.com/html/`), uses `--tls-profile chrome` default (`utls/fhttp`) per **owner decision D2** (honest `std` available via `--tls-profile std`). Unwraps `/l/?uddg=`, detects HTTP 202 anomaly/CAPTCHA challenges and DOM drift honestly (`blocked` / `parse_drift`), conservative per-engine pacing (`concurrency 2`, token bucket).
-  - `marginalia` *(disabled / key-gated by default per **D3**)*: Uses current `api2.marginalia-search.com` (`API-Key` header). Activated when user supplies `WEBTILE_SEARCH_MARGINALIA_API_KEY` or explicitly opts into the shared key via `WEBTILE_SEARCH_MARGINALIA_PUBLIC=1`. Every result carries `license: "CC-BY-NC-SA-4.0"`.
+  - `ddg` *(default enabled)*: DuckDuckGo HTML (`html.duckduckgo.com/html/`), uses `--tls-profile chrome` default (`utls/fhttp`; standard Go TLS available via `--tls-profile std`). Unwraps `/l/?uddg=`, detects HTTP 202 anomaly/CAPTCHA challenges and DOM drift honestly (`blocked` / `parse_drift`), conservative per-engine pacing (`concurrency 2`, token bucket).
+  - `marginalia` *(disabled / key-gated by default)*: Uses current `api2.marginalia-search.com` (`API-Key` header). Activated when user supplies `WEBTILE_SEARCH_MARGINALIA_API_KEY` or explicitly opts into the shared key via `WEBTILE_SEARCH_MARGINALIA_PUBLIC=1`. Every result carries `license: "CC-BY-NC-SA-4.0"`.
   - `mwmbl` *(best-effort secondary, enabled when reachable)*: Anonymous open index API (`api.mwmbl.org` / `developer.mwmbl.org`), strict per-engine host allowlist + conservative rate limit + circuit breaker.
 - **Quorum rule:** Dispatches all enabled, non-cooldown Tier B engines (minimum `1` healthy engine). Every adapter enforces a **fixed host allowlist** refusing any off-host redirect (preventing future domain-takeover query leaks like Stract's).
-- **D2 Rationale (`--tls-profile chrome` default):** DuckDuckGo HTML frequently issues HTTP 202 anomaly blocks against Go stdlib TLS fingerprints (`ddgs#498`, `4get#100`, `opencode#63181`). Using `utls/fhttp` (`chrome` profile, identical to `webtile-scrape`) preserves reliability on residential IPs without solving CAPTCHAs or violating `html.duckduckgo.com/robots.txt` (`Allow: /`). Tier A official APIs never use browser TLS impersonation.
+- **TLS profile rationale (`--tls-profile chrome` default):** DuckDuckGo HTML frequently issues HTTP 202 anomaly blocks against Go stdlib TLS fingerprints (`ddgs#498`, `4get#100`, `opencode#63181`). Using `utls/fhttp` (`chrome` profile, identical to `webtile-scrape`) preserves reliability on residential IPs without solving CAPTCHAs or violating `html.duckduckgo.com/robots.txt` (`Allow: /`). Tier A official APIs never use browser TLS impersonation.
 
 ### 4.3 Tier C — Optional Self-Hosted & BYOK Adapters (Strictly Opt-In)
-- `searxng` (`WEBTILE_SEARCH_SEARXNG_URL`): Dedicated no-redirect client pinning the configured host's resolved IP(s) at startup—supporting loopback, LAN (`192.168.0.0/16`), and Tailscale (`100.64.0.0/10`) without weakening general SSRF protection for any other engine (**m10**). Reported explicitly in `webtile-search doctor`.
-- Paid BYOK adapters (`kagi`, `exa`, `tavily`, `brave_api`, `serper`, `parallel`, `mojeek_api`): Disabled unless configured in `credentials.toml` (`0600`) or `WEBTILE_SEARCH_<ID>_API_KEY`. Prefer header auth (`Authorization` / `X-API-Key` / `X-Subscription-Token`) and refuse redirects on every BYOK client (**m11**).
+- `searxng` (`WEBTILE_SEARCH_SEARXNG_URL`): Dedicated no-redirect client pinning the configured host's resolved IP(s) at startup—supporting loopback, LAN (`192.168.0.0/16`), and Tailscale (`100.64.0.0/10`) without weakening general SSRF protection for any other engine. Reported explicitly in `webtile-search doctor`.
+- Paid BYOK adapters (`kagi`, `exa`, `tavily`, `brave_api`, `serper`, `parallel`, `mojeek_api`): Disabled unless configured in `credentials.toml` (`0600`) or `WEBTILE_SEARCH_<ID>_API_KEY`. Prefer header auth (`Authorization` / `X-API-Key` / `X-Subscription-Token`) and refuse redirects on every BYOK client.
 
-### 4.4 Rule-Based Zero-LLM Router (`internal/router`, Fixes M2, Q4, m8)
+### 4.4 Rule-Based Zero-LLM Router (`internal/router`)
 Verticals: `auto`, `web`, `code`, `packages`, `papers`, `discussions`, `reference`, `docs`, `news`.
 1. **Exact identifier short-circuits (`vertical: "auto"`):**
    - DOI (`10.\d{4,9}/...`) or `arXiv:\d{4}\.\d{4,5}` → `papers` (`crossref`, `openalex`, `arxiv`); falls back to `web` only if empty/failed.
    - Ecosystem prefix (`npm:`, `pypi:`, `cargo:`, `go:`) → matching `packages` engine; falls back to `web` if empty/failed.
-2. **General `vertical: "auto"` (always includes web lane per Q4):**
+2. **General `vertical: "auto"` (always includes web lane):**
    - Always runs all healthy enabled Tier B web engines (plus enabled Tier C engines) alongside bounded vertical enrichment (at most 1–2 relevant Tier A engines capped in RRF slots so verticals never crowd out web results).
    - If Tier A vertical engines answer while the Tier B web lane fails, verdict is `"partial"`, never `"unavailable"`.
-3. **`vertical: "docs"` resolution (fixes M2):**
+3. **`vertical: "docs"` resolution:**
    - Extracts candidate package/library token from query → queries package registry metadata (`npm` `homepage`, `pypi` `project_urls.Documentation`, `crates` `documentation`, `gopkg` URL) to discover authoritative doc domain(s) → runs domain-scoped web search (`includeDomains`) + checks `llms_txt` on the primary domain if available, plus `github` README/repo metadata.
 
 ---
@@ -151,7 +151,7 @@ Verticals: `auto`, `web`, `code`, `packages`, `papers`, `discussions`, `referenc
 - Strips tracking params (`utm_*`, `fbclid`, `gclid`, `mc_cid`, `mc_eid`, `ref_src`, `si`, `spm`) while preserving meaningful query keys.
 - Lowercases scheme/host, strips default ports, rejects non-`http(s)` and credential-bearing URLs (`user:pass@host`). Covered by Go fuzz targets (`go test -fuzz`).
 
-### 5.2 Deterministic Fusion & Pluggable Reranker (`internal/fusion`, Fixes m5)
+### 5.2 Deterministic Fusion & Pluggable Reranker (`internal/fusion`)
 1. Applies `includeDomains` / `excludeDomains` before scoring and top-N slicing.
 2. Merges duplicate canonical URLs across engines into one item, preserving all `sources[]` (`{engine, tier, rank}`) and preferring richer Tier A descriptions.
 3. **Defined Score Formula (Pure Go, Zero Neural Weights):**
@@ -159,9 +159,9 @@ Verticals: `auto`, `web`, `code`, `packages`, `papers`, `discussions`, `referenc
    where `w_e` defaults to `1.0` (`1.15` for Tier A vertical matches when a vertical was explicitly requested), `termOverlap` is the bounded `[0, 1]` fraction of unique normalized query tokens present in title/snippet (no unstable mini-batch IDF), and tie-breaks favor multi-engine consensus count then canonical URL order.
 4. **Pluggable `Reranker` seam** (`Rerank(ctx, query, candidates) ([]float64, error)`) matches `webtile-focus`'s `symsearch.Scorer`; defaults to `nil` in v0.1.
 
-### 5.3 Token-Lean Budgets & Scrape-Aligned Batch Spill (Fixes M4)
+### 5.3 Token-Lean Budgets & Scrape-Aligned Batch Spill
 - **Single search:** `maxResults` default `10` (`1..50`), `maxSnippetChars` default `320` (`80..2000`), hard response cap `maxResponseChars` default `24000` (`2000..100000`).
-- **Batch search (`search_batch`):** Up to `10` query objects (`queries` is an array of objects only—no string/object union per **m3**!).
+- **Batch search (`search_batch`):** Up to `10` query objects (`queries` is an array of objects only—no string/object union).
 - **Spill-to-files parity with `webtile-scrape`:**
   - `spillToFiles` bool parameter: MCP default `true`, REST default `false`.
   - Threshold: **`80,000` characters** total serialized output.
@@ -171,7 +171,7 @@ Verticals: `auto`, `web`, `code`, `packages`, `papers`, `discussions`, `referenc
 
 ---
 
-## 6. 3-State Honesty & Scrape-Aligned Error Contract (`internal/serr`, Fixes M3)
+## 6. 3-State Honesty & Scrape-Aligned Error Contract (`internal/serr`)
 
 ### 6.1 Closed `engines[].status` Enum
 `ok` | `empty` | `blocked` | `rate_limited` | `parse_drift` | `timeout` | `cooldown_skipped` | `error` | `disabled`.
@@ -210,13 +210,13 @@ Logs go strictly to `stderr`; JSON/Markdown/MCP frames go strictly to `stdout`. 
 
 ### 7.2 Native MCP Server (`webtile-search`)
 - `serverInfo`: `name: "webtile-search"`, `title: "Webtile Search"`, `websiteUrl: "https://webtile.sh/search/"`.
-- Four tools with strict closed JSON Schemas (`additionalProperties: false`) and annotations (`readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: true` — omitting `idempotentHint` per **m4**):
+- Four tools with strict closed JSON Schemas (`additionalProperties: false`) and annotations (`readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: true`, omitting `idempotentHint`):
   1. `search` (`Webtile Search`)
   2. `search_batch` (`Webtile Search Batch` — `queries`: array of `1..10` objects `{query, vertical?, maxResults?, ...}`, plus `spillToFiles` default `true`)
   3. `lookup` (`Webtile Search Lookup` — `kind`: `package|repo|paper|wiki|llms_txt`, `ecosystem`: `npm|pypi|cargo|go`)
   4. `engines` (`Webtile Search Engines` — live engine health, circuit states, licenses, and read-only sibling detection for `webtile-scrape`, `webtile-focus`, and `webtile-track`)
 
-### 7.3 Ephemeral RAM Cache (Verified per Q3)
+### 7.3 Ephemeral RAM Cache
 - Default: `16 MiB` bounded in-memory LRU (`WEBTILE_SEARCH_CACHE_MB`, `0` disables).
 - Caches **only** `ok` results (`5m` Tier B / `15m` Tier A) and `partial` results (`<= 60s`); **never** caches `unavailable` or errors.
 - Cache key covers every result-shaping input (normalized query, vertical, engines, domain filters, timeRange, locale, safeSearch, limits). Responses return `cacheHit` and `ageMs`.
@@ -225,37 +225,31 @@ Logs go strictly to `stderr`; JSON/Markdown/MCP frames go strictly to `stdout`. 
 
 ## 8. Security, Privacy, SSRF, and WireGuard Coexistence
 
-1. **Normative SSRF Blocklist (100% Parity with `webtile-scrape`, Fixed per M6):**
+1. **Normative SSRF Blocklist (100% Parity with `webtile-scrape`):**
    - IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`.
    - IPv6: `::/128`, `::1/128`, `::ffff:0:0/96` (unmapped & checked against IPv4), `64:ff9b::/96`, `64:ff9b:1::/48`, `100::/64`, `2001:db8::/32`, `fc00::/7`, `fe80::/10`, `ff00::/8`.
    - Hostnames: `localhost`, `*.localhost`, empty host, invalid numeric IPv4 spellings.
    - **RFC 8305 Happy Eyeballs Racing:** Resolves once, validates **every** returned IP (rejects whole call with `SSRF_BLOCKED` if any IP is blocked), interleaves IPv4 & IPv6 candidates, starts the next family after `250ms` if the first has not connected, cancels losing dials on first win—eliminating multi-second hangs on black-holed IPv6 routes.
-2. **WireGuard Multi-Product Coexistence (Fixed per M7):**
+2. **WireGuard Multi-Product Coexistence:**
    - Each product uses its own isolated WireGuard key (`<cfg>/webtile/search/wg.conf`, `0600`). `webtile-search doctor` compares public/private key fingerprints across `<cfg>/webtile/*/wg.conf` (without printing keys) and emits `WARN` if two Webtile products share one keypair.
-3. **Query Privacy in Logs (Fixed per M11):**
+3. **Query Privacy in Logs:**
    - Default logs omit raw search queries; when telemetry correlation is enabled, queries are keyed with a per-process random 256-bit HMAC-SHA256 key (never unsalted SHA-256).
-4. **Fuzzing & Parsing Safety (m9):**
+4. **Fuzzing & Parsing Safety:**
    - Dedicated `go test -fuzz` targets for `urlnorm`, `engines/web/ddg`, and `engines/vertical/llms_txt`.
 
 ---
 
-## 9. Unified Installer, Launch Prerequisites, and Multi-Product Freedom (Fixes B2, M8, M9, Q5, D5, D6, D8)
+## 9. Unified Installer and Multi-Product Setup
 
-### 9.1 Launch Prerequisites (Required Before Advertising `https://webtile.sh/install` Commands)
-1. Publish one canonical product catalog (`catalog.json`) and unified installer scripts (`webtile-install.sh`, `webtile-install.ps1`) in a public repo (e.g., `webtile-oss/install`), pinned with published SHA-256 checksums (**D5**).
-2. Update `webtile-sh/website` so `https://webtile.sh/install` and `/install.ps1` serve the pinned unified script directly instead of a `302` redirect to `webtile-oss/scrape`'s standalone installer.
-3. Publish `webtile-oss/search` `v0.1.0` public release archives (`webtile-search_<ver>_<os>_<arch>.tar.gz` / `.zip`) and `checksums.txt` (plus planned Homebrew tap `webtile-oss/tap/webtile-search` and Scoop bucket `webtile-oss/webtile-search`, **m12**).
-
-### 9.2 Coordinated Multi-Product Setup, Consent & Uninstall (Q5, D6, D8)
 - **Coordinated 1-prompt unified setup:** When installing multiple products (e.g., `--products scrape,focus,search,track` or interactively from `curl -fsSL https://webtile.sh/install | sh`), the unified installer runs `<bin> setup --dry-run` for each binary to show one combined plan, asks **once** to apply, asks **once** about wiring silent agent hooks if any installed product supports `--hooks`, asks **once** about the opt-in daily release check, and then runs `<bin> setup --yes --update-check=<on|off>` (plus `--hooks=<on|off>` selectively only for products advertising `--hooks` in `setup --help`)—preserving each binary's standalone `setup` contract.
-- **Explicit update-check consent (D6):** Passing `webtile-search setup --yes` without `--update-check=on` leaves daily release checks **off** (never silently opts users into outbound GitHub checks).
-- **Opt-in new-product discovery (D8):** Only when the user explicitly opts into daily release checks (`update-check.json` `{"enabled":true}`), `webtile-search mcp` may check `https://webtile.sh/products.json` at most once per 24 hours (same `PinnedDialer`, `3s` timeout, zero PII) to announce newly released sibling Webtile products once. When off, zero requests are made.
+- **Explicit update-check consent:** Passing `webtile-search setup --yes` without `--update-check=on` leaves daily release checks **off** (never silently opts users into outbound GitHub checks).
+- **Opt-in new-product discovery:** Only when the user explicitly opts into daily release checks (`update-check.json` `{"enabled":true}`), `webtile-search mcp` may check `https://webtile.sh/products.json` at most once per 24 hours (same `PinnedDialer`, `3s` timeout, zero PII) to announce newly released sibling Webtile products once. When off, zero requests are made.
 - **Clean uninstall (`--uninstall <csv|all>`):** Runs `<bin> setup --undo --yes`, stops any running daemon cleanly, removes only the verified module-marked binary in `INSTALL_DIR`, and removes the shell profile `PATH` line only if no other Webtile binary remains.
 
 ---
 
 ## 10. Verification & Quality Gates
-All gates run with `TMPDIR`/`GOTMPDIR` under `~/.local/state/pi/tmp/<lane>` (never `/tmp`, never Brave):
+Run verification gates with a scratch `TMPDIR`/`GOTMPDIR`:
 - `gofmt -s -l .` · `go mod tidy -diff` · `make check` (`golangci-lint`, 0 issues)
 - `go test -race ./...` · `make test-stress` (`-race -count=5`)
 - Cross-OS `go vet`: `linux/amd64`, `windows/amd64`, `darwin/arm64`, `linux/arm64`
