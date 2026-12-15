@@ -71,6 +71,13 @@ func New(svc engine.Service, notice engine.UpdateNoticeProvider) *mcp.Server {
 	return NewWithLogger(svc, notice, nil)
 }
 
+// DefaultInstructions are sent to MCP clients during initialization so harnesses
+// that display server summaries on Turn 1 describe Webtile Search accurately.
+const DefaultInstructions = "Use Webtile Search for primary-source vertical queries (code, packages, papers, discussions, reference, docs, news) " +
+	"and web metasearch with 3-state honesty (ok, partial, unavailable). " +
+	"Prefer lookup for exact package names, GitHub repos, DOIs/arXiv IDs, Wikipedia pages, or /llms.txt; " +
+	"hand off known URLs to webtile-scrape for full page reading."
+
 // NewWithLogger constructs an MCP server using the provided logger (or slog.Default when nil).
 func NewWithLogger(svc engine.Service, notice engine.UpdateNoticeProvider, logger *slog.Logger) *mcp.Server {
 	if logger == nil {
@@ -82,7 +89,7 @@ func NewWithLogger(svc engine.Service, notice engine.UpdateNoticeProvider, logge
 		Description: brand.Tagline,
 		Version:     version.Version,
 		WebsiteURL:  brand.SiteURL,
-	}, nil)
+	}, &mcp.ServerOptions{Instructions: DefaultInstructions})
 
 	sn := &sessionNotice{provider: notice}
 	srv.AddTool(searchTool(), wrapTool(ToolSearch, logger, sn, searchHandler(svc)))

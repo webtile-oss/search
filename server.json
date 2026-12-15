@@ -3,7 +3,7 @@
   "name": "io.github.webtile-oss/search",
   "title": "Webtile Search",
   "description": "Single-binary web and vertical search engine and native MCP server.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "websiteUrl": "https://webtile.sh/search/",
   "repository": {
     "url": "https://github.com/webtile-oss/search",

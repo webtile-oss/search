@@ -55,6 +55,10 @@ func scopeNote(scope string) string {
 	return setupServerName + " is also in " + scope + " scope, which setup leaves alone"
 }
 
+// piMCPDescription is the one-line server summary registered with Pi so codemode and deferred
+// modes describe webtile-search on Turn 1 before the server finishes connecting.
+const piMCPDescription = "Search web and primary-source verticals (code, packages, papers, docs, discussions) with 3-state verdicts."
+
 var setupTools = []setupTool{
 	{
 		name:     "claude",
@@ -71,6 +75,22 @@ var setupTools = []setupTool{
 		addedText:   "already exists in user config",
 		missingText: fmt.Sprintf(`No MCP server named %q in user scope`, setupServerName),
 		next:        "restart Claude Code",
+	},
+	{
+		name:     "agy",
+		aliases:  []string{"antigravity"},
+		label:    "Antigravity (agy)",
+		bin:      "agy",
+		skillDir: agySkillsDir,
+		addArgs: func(command string) []string {
+			return []string{"mcp", "add", setupServerName, "--", command, setupMCPArg}
+		},
+		checkArgs:   []string{"mcp", "list"},
+		present:     agyPresent,
+		listName:    "server list",
+		removeArgs:  []string{"mcp", "remove", setupServerName},
+		missingText: fmt.Sprintf(`MCP server %q not found`, setupServerName),
+		next:        "start a new Antigravity session",
 	},
 	{
 		name:     "codex",
@@ -110,7 +130,7 @@ var setupTools = []setupTool{
 		bin:      "pi",
 		skillDir: piSkillsDir,
 		addArgs: func(command string) []string {
-			return []string{"mcp", "add", setupServerName, "--", command, setupMCPArg}
+			return []string{"mcp", "add", setupServerName, "--description", piMCPDescription, "--", command, setupMCPArg}
 		},
 		checkArgs:   []string{"mcp", "list", "--json"},
 		present:     piPresent,
@@ -136,6 +156,33 @@ var setupTools = []setupTool{
 		next:         "restart opencode",
 		verifiedAdd:  true,
 	},
+}
+
+// piAddArgsWithExposure returns the "pi mcp add" arguments with --description and an optional --exposure mode.
+func piAddArgsWithExposure(command, exposure string) []string {
+	args := []string{"mcp", "add", setupServerName, "--description", piMCPDescription}
+	if exposure != "" {
+		args = append(args, "--exposure", exposure)
+	}
+	return append(args, "--", command, setupMCPArg)
+}
+
+// agyPresent parses "agy mcp list" table output ("NAME TYPE STATUS COMMAND/URL" or "No MCP servers configured.").
+func agyPresent(res CommandResult) (setupPresence, error) {
+	if res.ExitCode != 0 {
+		return setupPresence{}, res.describe("the server list failed")
+	}
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "No MCP servers") || strings.HasPrefix(trimmed, "NAME") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) > 0 && fields[0] == setupServerName {
+			return setupPresence{registered: true}, nil
+		}
+	}
+	return setupPresence{}, nil
 }
 
 // cleanChildEnv strips all WEBTILE_* variables (case-insensitively) so child harness CLIs

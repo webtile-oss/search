@@ -156,13 +156,14 @@ func runSetup(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	fs.SetOutput(stderr)
 	fs.Usage = func() { printSubcommandUsage(stderr, "setup [flags]", fs) }
 
-	harness := fs.String("harness", "", "comma-separated harnesses (claude,codex,grok,cursor,pi,opencode,all)")
+	harness := fs.String("harness", "", "comma-separated harnesses (claude,agy,codex,grok,cursor,pi,opencode,all)")
 	yes := fs.Bool("yes", false, "apply changes without prompting")
 	dryRun := fs.Bool("dry-run", false, "preview planned commands and file changes without applying")
 	undo := fs.Bool("undo", false, "remove webtile-search MCP registration, managed SKILL.md, and update-check setting")
 	updateCheck := fs.String("update-check", "", "set daily release check preference: on or off")
 	allowRoot := fs.Bool("allow-root", false, "permit running setup as root")
 	skill := fs.String("skill", setup.SkillScopeUser, "where to manage SKILL.md: user, project, or off")
+	piExposure := fs.String("pi-exposure", "", "Pi MCP exposure mode: codemode, deferred, direct, or hidden (empty uses Pi default)")
 
 	pos, err := parseArgs(fs, args)
 	if err != nil {
@@ -183,6 +184,7 @@ func runSetup(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 		Harness:     strings.TrimSpace(*harness),
 		UpdateCheck: strings.ToLower(strings.TrimSpace(*updateCheck)),
 		Skill:       strings.ToLower(strings.TrimSpace(*skill)),
+		PiExposure:  strings.ToLower(strings.TrimSpace(*piExposure)),
 	}, setupEnvFactory(), stdout, stderr)
 }
 

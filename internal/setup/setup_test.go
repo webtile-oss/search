@@ -133,6 +133,21 @@ func (h *fakeHost) runCommand(_ context.Context, dir, bin string, args []string)
 			h.registered["claude"] = false
 			return CommandResult{}, nil
 		}
+	case "agy":
+		if slices.Equal(args, []string{"mcp", "list"}) {
+			if h.registered["agy"] {
+				return CommandResult{Stdout: "NAME            TYPE   STATUS   COMMAND/URL\nwebtile-search  stdio  enabled  webtile-search mcp\n"}, nil
+			}
+			return CommandResult{Stdout: "No MCP servers configured.\n"}, nil
+		}
+		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
+			h.registered["agy"] = true
+			return CommandResult{Stdout: `Added MCP server "webtile-search" (stdio)` + "\n"}, nil
+		}
+		if len(args) >= 2 && args[0] == "mcp" && args[1] == "remove" {
+			h.registered["agy"] = false
+			return CommandResult{Stdout: `Removed MCP server "webtile-search"` + "\n"}, nil
+		}
 	case "codex":
 		if slices.Equal(args, []string{"mcp", "list", "--json"}) {
 			list := make([]map[string]string, 0, 1)
@@ -216,7 +231,7 @@ func (h *fakeHost) runCommand(_ context.Context, dir, bin string, args []string)
 
 func TestSetupYesDoesNotEnableUpdateCheck_D6(t *testing.T) {
 	t.Parallel()
-	h := newFakeHost(t, "claude", "codex", "cursor", "pi", "opencode")
+	h := newFakeHost(t, "claude", "agy", "codex", "cursor", "pi", "opencode")
 	var out, errOut bytes.Buffer
 
 	code := Run(context.Background(), Options{Yes: true}, h.env(), &out, &errOut)
@@ -234,7 +249,7 @@ func TestSetupYesDoesNotEnableUpdateCheck_D6(t *testing.T) {
 		t.Fatalf("update-check mode after --yes = %q, want off (D6)", mode)
 	}
 
-	for _, name := range []string{"claude", "codex", "pi", "opencode"} {
+	for _, name := range []string{"claude", "agy", "codex", "pi", "opencode"} {
 		if !h.registered[name] {
 			t.Errorf("harness %s not registered", name)
 		}
@@ -446,8 +461,8 @@ func TestDryRunUndoValidationAndCheckHarnesses(t *testing.T) {
 
 	// CheckHarnesses reflects installed & connected state.
 	statuses := CheckHarnesses(context.Background(), h.env())
-	if len(statuses) != 5 {
-		t.Fatalf("CheckHarnesses len = %d, want 5", len(statuses))
+	if len(statuses) != 6 {
+		t.Fatalf("CheckHarnesses len = %d, want 6", len(statuses))
 	}
 	if statuses[0].Name != "claude" || !statuses[0].Installed || !statuses[0].Connected || !statuses[0].SkillInstalled {
 		t.Fatalf("unexpected claude status: %+v", statuses[0])

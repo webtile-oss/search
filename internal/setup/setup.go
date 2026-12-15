@@ -45,6 +45,7 @@ type Options struct {
 	Harness     string
 	UpdateCheck string
 	Skill       string
+	PiExposure  string
 }
 
 // CommandResult holds the captured stdout, stderr, and exit code of one harness CLI invocation.
@@ -224,8 +225,16 @@ type setupRun struct {
 	command       string
 	dry           bool
 	undo          bool
+	piExposure    string
 	explicitTools map[string]bool
 	isolated      string
+}
+
+func (r setupRun) toolAddArgs(tool setupTool) []string {
+	if tool.name == "pi" {
+		return piAddArgsWithExposure(r.command, r.piExposure)
+	}
+	return tool.addArgs(r.command)
 }
 
 // PlanResult captures a planned setup or undo pass before any side effects are applied.
@@ -292,6 +301,13 @@ func Plan(ctx context.Context, opts Options, env Env) (PlanResult, error) {
 		return PlanResult{}, usageError{fmt.Errorf("--skill must be user, project or off, got %q", skillScope)}
 	}
 
+	piExposure := strings.ToLower(strings.TrimSpace(opts.PiExposure))
+	switch piExposure {
+	case "", "codemode", "deferred", "direct", "hidden":
+	default:
+		return PlanResult{}, usageError{fmt.Errorf("--pi-exposure must be codemode, deferred, direct, or hidden, got %q", opts.PiExposure)}
+	}
+
 	tools, explicitMap, err := selectSetupTools(opts.Harness)
 	if err != nil {
 		return PlanResult{}, usageError{err}
@@ -311,6 +327,7 @@ func Plan(ctx context.Context, opts Options, env Env) (PlanResult, error) {
 		command:       command,
 		dry:           opts.DryRun,
 		undo:          opts.Undo,
+		piExposure:    piExposure,
 		explicitTools: explicitMap,
 	}
 	if !opts.DryRun {
@@ -780,7 +797,7 @@ func (r setupRun) planTool(ctx context.Context, tool setupTool) setupPlan {
 		}
 		if reason != "" {
 			p.state = setupSkipped
-			p.detail = reason + ", or add it by hand with: " + quoteCommand(append([]string{tool.bin}, tool.addArgs(r.command)...))
+			p.detail = reason + ", or add it by hand with: " + quoteCommand(append([]string{tool.bin}, r.toolAddArgs(tool)...))
 			return p
 		}
 	}
@@ -817,7 +834,7 @@ func (r setupRun) planTool(ctx context.Context, tool setupTool) setupPlan {
 	}
 	p.state, p.verb = setupChange, "add"
 	p.detail = note
-	p.steps = []setupStep{r.commandStep(tool, bin, "add", tool.addArgs(r.command))}
+	p.steps = []setupStep{r.commandStep(tool, bin, "add", r.toolAddArgs(tool))}
 	return p
 }
 
@@ -851,7 +868,7 @@ func withNote(detail, note string) string {
 
 func (r setupRun) planDry(tool setupTool, bin string) setupPlan {
 	p := setupPlan{label: tool.label, state: setupChange, next: tool.next}
-	args := tool.addArgs(r.command)
+	args := r.toolAddArgs(tool)
 	p.verb = "add"
 	if r.undo {
 		if tool.removeArgs == nil {
