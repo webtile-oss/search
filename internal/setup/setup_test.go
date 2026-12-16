@@ -3,8 +3,8 @@ package setup
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -20,23 +20,28 @@ import (
 )
 
 type recordedCmd struct {
-	dir  string
-	bin  string
-	args []string
+	dir     string
+	bin     string
+	args    []string
+	environ []string
 }
 
+// fakeHost is a machine with fake agent tools. The tools are executable stand-ins on PATH that the harness scan finds by
+// stat; setup runs them only to add or remove the server, and the fake RunCommand answers by writing or deleting the same
+// configuration files that the real tools write, which is where setup reads the state from.
 type fakeHost struct {
 	t               *testing.T
 	home            string
 	configDir       string
 	cacheDir        string
 	cwd             string
+	binDir          string
 	exePath         string
 	onPath          map[string]string
 	envVars         map[string]string
+	goos            string
 	now             time.Time
 	euid            int
-	registered      map[string]bool
 	opencodeVersion string
 	// opencodeRejects, when set, makes "debug config" of the opencode at bin fail with its message.
 	opencodeRejects func(bin string) string
@@ -67,12 +72,13 @@ func newFakeHost(t *testing.T, tools ...string) *fakeHost {
 		configDir:       configDir,
 		cacheDir:        cacheDir,
 		cwd:             cwd,
+		binDir:          binDir,
 		exePath:         exePath,
 		onPath:          map[string]string{"webtile-search": exePath},
-		envVars:         map[string]string{},
+		envVars:         map[string]string{"PATH": binDir},
+		goos:            runtime.GOOS,
 		now:             time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC),
 		euid:            1000,
-		registered:      map[string]bool{},
 		opencodeVersion: "2.3.1",
 	}
 	for _, tool := range tools {
@@ -82,7 +88,11 @@ func newFakeHost(t *testing.T, tools ...string) *fakeHost {
 			}
 			continue
 		}
-		h.onPath[tool] = filepath.Join(binDir, tool)
+		path := filepath.Join(binDir, tool)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // test bin
+			t.Fatal(err)
+		}
+		h.onPath[tool] = path
 	}
 	return h
 }
@@ -94,6 +104,14 @@ func (h *fakeHost) env() Env {
 		UserCacheDir:  func() (string, error) { return h.cacheDir, nil },
 		Cwd:           h.cwd,
 		Getenv:        func(k string) string { return h.envVars[k] },
+		Environ: func() []string {
+			var out []string
+			for k, v := range h.envVars {
+				out = append(out, k+"="+v)
+			}
+			return out
+		},
+		GOOS: h.goos,
 		LookPath: func(file string) (string, error) {
 			if p, ok := h.onPath[file]; ok {
 				return p, nil
@@ -114,122 +132,143 @@ func (h *fakeHost) env() Env {
 	}
 }
 
-func (h *fakeHost) runCommand(_ context.Context, dir, bin string, args []string) (CommandResult, error) {
-	h.cmds = append(h.cmds, recordedCmd{dir: dir, bin: bin, args: append([]string(nil), args...)})
-	tool := filepath.Base(bin)
+// entryFile returns the file in which tool keeps the user-scope entry, as the harness scan reads it.
+func (h *fakeHost) entryFile(tool string) string {
+	return h.entryFileFor(tool, func(k string) string { return h.envVars[k] })
+}
+
+// entryFileFor is entryFile for a tool that runs with the environment getenv reads, which is the child environment when
+// the tool is run by setup.
+func (h *fakeHost) entryFileFor(tool string, getenv func(string) string) string {
+	dirOr := func(name, fallback string) string {
+		if v := getenv(name); v != "" {
+			return v
+		}
+		return fallback
+	}
 	switch tool {
 	case "claude":
-		if slices.Equal(args, []string{"mcp", "get", "webtile-search"}) {
-			if h.registered["claude"] {
-				return CommandResult{Stdout: "webtile-search:\n  Scope: User config\n"}, nil
-			}
-			return CommandResult{ExitCode: 1, Stderr: `No MCP server named "webtile-search"`}, nil
+		if v := getenv("CLAUDE_CONFIG_DIR"); v != "" {
+			return filepath.Join(v, ".claude.json")
 		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
-			h.registered["claude"] = true
-			return CommandResult{}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "remove" {
-			h.registered["claude"] = false
-			return CommandResult{}, nil
-		}
+		return filepath.Join(h.home, ".claude.json")
 	case "agy":
-		if slices.Equal(args, []string{"mcp", "list"}) {
-			if h.registered["agy"] {
-				return CommandResult{Stdout: "NAME            TYPE   STATUS   COMMAND/URL\nwebtile-search  stdio  enabled  webtile-search mcp\n"}, nil
-			}
-			return CommandResult{Stdout: "No MCP servers configured.\n"}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
-			h.registered["agy"] = true
-			return CommandResult{Stdout: `Added MCP server "webtile-search" (stdio)` + "\n"}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "remove" {
-			h.registered["agy"] = false
-			return CommandResult{Stdout: `Removed MCP server "webtile-search"` + "\n"}, nil
-		}
+		return filepath.Join(h.home, ".gemini", "config", "mcp_config.json")
 	case "codex":
-		if slices.Equal(args, []string{"mcp", "list", "--json"}) {
-			list := make([]map[string]string, 0, 1)
-			if h.registered["codex"] {
-				list = append(list, map[string]string{"name": "webtile-search"})
-			}
-			b, _ := json.Marshal(list)
-			return CommandResult{Stdout: string(b)}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
-			h.registered["codex"] = true
-			return CommandResult{}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "remove" {
-			h.registered["codex"] = false
-			return CommandResult{}, nil
-		}
+		return filepath.Join(dirOr("CODEX_HOME", filepath.Join(h.home, ".codex")), "config.toml")
 	case "grok":
-		if slices.Equal(args, []string{"mcp", "list", "--json"}) {
-			list := make([]map[string]string, 0, 1)
-			if h.registered["grok"] {
-				list = append(list, map[string]string{"name": "webtile-search"})
-			}
-			b, _ := json.Marshal(list)
-			return CommandResult{Stdout: string(b)}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
-			h.registered["grok"] = true
-			return CommandResult{}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "remove" {
-			h.registered["grok"] = false
-			return CommandResult{}, nil
-		}
+		return filepath.Join(h.home, ".grok", "config.toml")
 	case "pi":
-		if slices.Equal(args, []string{"mcp", "list", "--json"}) {
-			list := make([]map[string]string, 0, 1)
-			if h.registered["pi"] {
-				list = append(list, map[string]string{"name": "webtile-search", "scope": "global"})
-			}
-			b, _ := json.Marshal(map[string]any{"servers": list})
-			return CommandResult{Stdout: string(b)}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
-			h.registered["pi"] = true
-			return CommandResult{}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "remove" {
-			h.registered["pi"] = false
-			return CommandResult{}, nil
-		}
+		return filepath.Join(dirOr("PI_CODING_AGENT_DIR", filepath.Join(h.home, ".pi", "agent")), "mcp.json")
 	case "opencode":
-		if slices.Equal(args, []string{"--version"}) {
-			return CommandResult{Stdout: h.opencodeVersion + "\n"}, nil
+		return filepath.Join(h.home, ".config", "opencode", "opencode.json")
+	}
+	h.t.Fatalf("no entry file for %q", tool)
+	return ""
+}
+
+// writeEntry registers the server in tool's configuration with command, as the tool's own add command does.
+func (h *fakeHost) writeEntry(tool, command string) {
+	h.t.Helper()
+	h.writeEntryAt(h.entryFile(tool), tool, command)
+}
+
+func (h *fakeHost) writeEntryAt(path, tool, command string) {
+	h.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		h.t.Fatal(err)
+	}
+	var body string
+	switch tool {
+	case "codex", "grok":
+		body = fmt.Sprintf("[mcp_servers.webtile-search]\ncommand = %q\nargs = [\"mcp\"]\n", command)
+	case "opencode":
+		body = fmt.Sprintf(`{"mcp":{"servers":{"webtile-search":{"type":"local","command":[%q,"mcp"]}}}}`, command)
+	default:
+		body = fmt.Sprintf(`{"mcpServers":{"webtile-search":{"command":%q,"args":["mcp"]}}}`, command)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// removeEntry removes the server from tool's configuration, as the tool's own remove command does.
+func (h *fakeHost) removeEntry(path string) {
+	h.t.Helper()
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		h.t.Fatal(err)
+	}
+}
+
+// isRegistered reports whether the harness scan finds the server in tool's user scope.
+func (h *fakeHost) isRegistered(tool string) bool {
+	h.t.Helper()
+	hs := Scan(h.env()).Harness(tool)
+	return hs != nil && hs.User() != nil
+}
+
+// afterDashes returns the argument that follows "--", which is the command that an add registers.
+func afterDashes(args []string) string {
+	if i := slices.Index(args, "--"); i >= 0 && i+1 < len(args) {
+		return args[i+1]
+	}
+	return ""
+}
+
+func (h *fakeHost) runCommand(_ context.Context, dir, bin string, args, environ []string) (CommandResult, error) {
+	h.cmds = append(h.cmds, recordedCmd{dir: dir, bin: bin, args: append([]string(nil), args...), environ: append([]string(nil), environ...)})
+	tool := filepath.Base(bin)
+	if tool == "opencode" {
+		return h.runOpencode(bin, args)
+	}
+	// The tool writes where its own environment points, which for a relative CODEX_HOME is not where the test process does.
+	childGetenv := func(key string) string {
+		for _, kv := range environ {
+			if v, ok := strings.CutPrefix(kv, key+"="); ok {
+				return v
+			}
 		}
-		if slices.Equal(args, []string{"debug", "config", "--standalone"}) || slices.Equal(args, []string{"debug", "config"}) {
-			if h.opencodeRejects != nil {
-				if msg := h.opencodeRejects(bin); msg != "" {
-					return CommandResult{ExitCode: 1, Stderr: msg}, nil
-				}
+		return ""
+	}
+	if len(args) >= 2 && args[0] == "mcp" {
+		path := h.entryFileFor(tool, childGetenv)
+		switch args[1] {
+		case "add":
+			h.writeEntryAt(path, tool, afterDashes(args))
+			if tool == "agy" {
+				return CommandResult{Stdout: `Added MCP server "webtile-search" (stdio)` + "\n"}, nil
 			}
-			if h.registered["opencode"] {
-				return CommandResult{Stdout: `[{"type":"document","path":"x","info":{"mcp":{"servers":{"webtile-search":{"type":"local","command":["webtile-search","mcp"]}}}}}]`}, nil
-			}
-			return CommandResult{Stdout: `[{"type":"directory","path":"x"}]`}, nil
-		}
-		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
-			h.registered["opencode"] = true
-			cfg := filepath.Join(h.home, ".config", "opencode", "opencode.json")
-			if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
-				return CommandResult{}, err
-			}
-			if err := os.WriteFile(cfg, []byte(`{"mcp":{"servers":{"webtile-search":{"type":"local","command":["webtile-search","mcp"]}}}}`), 0o600); err != nil {
-				return CommandResult{}, err
-			}
+			return CommandResult{}, nil
+		case "remove":
+			h.removeEntry(path)
 			return CommandResult{}, nil
 		}
 	}
 	return CommandResult{ExitCode: 1, Stderr: "unexpected command"}, nil
 }
 
-func TestSetupYesDoesNotEnableUpdateCheck_D6(t *testing.T) {
+func (h *fakeHost) runOpencode(bin string, args []string) (CommandResult, error) {
+	switch {
+	case slices.Equal(args, []string{"--version"}):
+		return CommandResult{Stdout: h.opencodeVersion + "\n"}, nil
+	case slices.Equal(args, []string{"debug", "config", "--standalone"}) || slices.Equal(args, []string{"debug", "config"}):
+		if h.opencodeRejects != nil {
+			if msg := h.opencodeRejects(bin); msg != "" {
+				return CommandResult{ExitCode: 1, Stderr: msg}, nil
+			}
+		}
+		if h.isRegistered("opencode") {
+			return CommandResult{Stdout: `[{"type":"document","path":"x","info":{"mcp":{"servers":{"webtile-search":{"type":"local","command":["webtile-search","mcp"]}}}}}]`}, nil
+		}
+		return CommandResult{Stdout: `[{"type":"directory","path":"x"}]`}, nil
+	case len(args) >= 2 && args[0] == "mcp" && args[1] == "add":
+		h.writeEntry("opencode", afterDashes(args))
+		return CommandResult{}, nil
+	}
+	return CommandResult{ExitCode: 1, Stderr: "unexpected command"}, nil
+}
+
+func TestSetupYesDoesNotEnableUpdateCheck(t *testing.T) {
 	t.Parallel()
 	h := newFakeHost(t, "claude", "agy", "codex", "cursor", "pi", "opencode")
 	var out, errOut bytes.Buffer
@@ -239,18 +278,18 @@ func TestSetupYesDoesNotEnableUpdateCheck_D6(t *testing.T) {
 		t.Fatalf("Run = %d, stderr=%s\nstdout=%s", code, errOut.String(), out.String())
 	}
 
-	// D6: update-check.json must NOT be created with mode="on".
+	// update-check.json must NOT be created with mode="on".
 	ucPath := updatecheck.SettingPathIn(h.configDir)
 	mode, _, err := updatecheck.ResolveMode("", ucPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if mode != updatecheck.ModeOff {
-		t.Fatalf("update-check mode after --yes = %q, want off (D6)", mode)
+		t.Fatalf("update-check mode after --yes = %q, want off", mode)
 	}
 
 	for _, name := range []string{"claude", "agy", "codex", "pi", "opencode"} {
-		if !h.registered[name] {
+		if !h.isRegistered(name) {
 			t.Errorf("harness %s not registered", name)
 		}
 	}
@@ -284,7 +323,7 @@ func TestSetupYesDoesNotEnableUpdateCheck_D6(t *testing.T) {
 	}
 }
 
-func TestSetupExplicitUpdateCheckAndInteractivePrompt_D6(t *testing.T) {
+func TestSetupExplicitUpdateCheckAndInteractivePrompt(t *testing.T) {
 	t.Parallel()
 	// 1. Explicit --update-check=on with --yes enables mode="on".
 	h1 := newFakeHost(t, "claude")
@@ -484,23 +523,11 @@ func TestDryRunUndoValidationAndCheckHarnesses(t *testing.T) {
 	if code := Run(context.Background(), Options{Yes: true, Undo: true}, h.env(), &out, &errOut); code != ExitOK {
 		t.Fatalf("undo = %d: %s", code, errOut.String())
 	}
-	if h.registered["claude"] {
+	if h.isRegistered("claude") {
 		t.Fatal("claude still registered after undo")
 	}
 	if _, err := os.Stat(foreignSkill); err != nil {
 		t.Fatalf("undo deleted foreign skill: %v", err)
-	}
-}
-
-func TestCleanChildEnv(t *testing.T) {
-	t.Parallel()
-	in := []string{"PATH=/usr/bin", "WEBTILE_SEARCH_AUTH_TOKEN=secret", "webtile_foo=bar", "HOME=/home/u"}
-	got := cleanChildEnv(in)
-	if slices.Contains(got, "WEBTILE_SEARCH_AUTH_TOKEN=secret") || slices.Contains(got, "webtile_foo=bar") {
-		t.Fatalf("WEBTILE_* leaked in cleanChildEnv: %v", got)
-	}
-	if len(got) != 2 {
-		t.Fatalf("cleanChildEnv = %v", got)
 	}
 }
 
@@ -520,7 +547,7 @@ func TestSetupGrokCLIAndCursorFallbackAlias(t *testing.T) {
 		if code := Run(context.Background(), Options{Yes: true, Harness: "grok,cursor", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
 			t.Fatalf("Run grok,cursor = %d: stderr=%s stdout=%s", code, errOut.String(), out.String())
 		}
-		if !h.registered["grok"] {
+		if !h.isRegistered("grok") {
 			t.Fatal("expected grok CLI to register webtile-search")
 		}
 		addCalls := 0
@@ -554,7 +581,7 @@ func TestSetupGrokCLIAndCursorFallbackAlias(t *testing.T) {
 		if code := Run(context.Background(), Options{Yes: true, Undo: true, Harness: "cursor"}, h.env(), &out, &errOut); code != ExitOK {
 			t.Fatalf("Undo via cursor alias = %d: stderr=%s", code, errOut.String())
 		}
-		if h.registered["grok"] {
+		if h.isRegistered("grok") {
 			t.Fatal("undo via cursor alias left webtile-search registered in grok")
 		}
 	})
@@ -644,35 +671,4 @@ func TestSetupOpencodeRestoresConfigWhenAnotherCopyRejectsIt(t *testing.T) {
 			t.Fatalf("output is missing %q:\n%s", want, all)
 		}
 	}
-}
-
-// TestCheckHarnessesMarksRejectedOpencodeConfigBroken checks that doctor's harness check fails, not warns, when an
-// installed copy of opencode rejects the config that holds the server.
-func TestCheckHarnessesMarksRejectedOpencodeConfigBroken(t *testing.T) {
-	t.Parallel()
-	h := newFakeHost(t, "opencode")
-	h.registered["opencode"] = true
-	oldCopy := filepath.Join(h.home, ".opencode", "bin", "opencode")
-	if err := os.MkdirAll(filepath.Dir(oldCopy), 0o755); err != nil { //nolint:gosec // test dir
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(oldCopy, []byte("fake"), 0o755); err != nil { //nolint:gosec // test bin
-		t.Fatal(err)
-	}
-	h.opencodeRejects = func(bin string) string {
-		if bin == oldCopy {
-			return "Invalid input mcp.servers.type"
-		}
-		return ""
-	}
-	for _, st := range CheckHarnesses(context.Background(), h.env()) {
-		if st.Name != "opencode" {
-			continue
-		}
-		if !st.Broken || !strings.Contains(st.Detail, oldCopy) {
-			t.Fatalf("opencode status = %+v, want broken naming %s", st, oldCopy)
-		}
-		return
-	}
-	t.Fatal("no opencode status")
 }

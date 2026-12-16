@@ -3,10 +3,8 @@ package setup
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -16,22 +14,42 @@ import (
 	"github.com/webtile-oss/search/internal/brand"
 )
 
+// setupTool describes how setup connects one agent tool. setup runs the tool's own commands to add or remove the server
+// and does not edit the tool's configuration, except for the Cursor file that Grok Build reads when the grok command is
+// not installed, and the env_vars line of the Codex entry. The state of the tool comes from the harness scan.
 type setupTool struct {
-	name           string
-	aliases        []string
-	label          string
-	bin            string
-	skillDir       string
-	addArgs        func(command string) []string
-	checkArgs      []string
-	present        func(res CommandResult) (setupPresence, error)
-	listName       string
-	removeArgs     []string
-	manualRemove   string
-	gate           func(ctx context.Context, env Env, dir, bin string) (string, error)
-	addedText      string
-	missingText    string
-	folderScope    string
+	// name is the --harness value that selects the tool.
+	name string
+	// aliases lists additional accepted --harness names that map to this tool.
+	aliases []string
+	label   string
+	// bin is the executable that the tool puts on PATH.
+	bin      string
+	skillDir string
+	// addArgs returns the arguments that register the webtile-search server, with command as the server command.
+	addArgs func(command string) []string
+	// removeArgs remove the webtile-search server. Nil means the tool has no remove command.
+	removeArgs []string
+	// manualRemove is the instruction printed when the tool has no remove command.
+	manualRemove string
+	// gate returns why the tool at bin cannot take the server yet, or "" when it can. It runs only before an add:
+	// inspecting the tool's state never runs it. Nil means no gate.
+	gate func(ctx context.Context, env Env, dir, bin string) (string, error)
+	// addedText is a line of the add command's output that says the server is already in the managed scope. The add then
+	// counts as already added.
+	addedText string
+	// missingText is a line of the remove command's output that says the server is not in the managed scope. The remove
+	// then counts as not added.
+	missingText string
+	// repair marks a tool whose add replaces an existing entry in place, or whose entry setup can remove and add again. A
+	// registered entry whose command cannot be started is then registered again, instead of being left as "already added".
+	repair bool
+	// removeFirst marks a tool whose add fails for an existing entry, so a repair removes the entry first.
+	removeFirst bool
+	// forwardEnv marks a tool that starts MCP servers with a scrubbed environment unless the entry lists the variables to
+	// pass on (Codex's env_vars). setup adds the runtime, data and credential variable names to the entry.
+	forwardEnv bool
+	// cursorFallback connects the tool through the Cursor configuration file when bin is not installed.
 	cursorFallback bool
 	next           string
 	// verifiedAdd snapshots the global config files before "add", checks the result afterwards with every copy
@@ -43,16 +61,12 @@ func (t setupTool) matches(name string) bool {
 	return t.name == name || slices.Contains(t.aliases, name)
 }
 
-type setupPresence struct {
-	registered bool
-	otherScope string
-}
-
-func scopeNote(scope string) string {
-	if scope == "" {
+// scopeNote says what setup does about an existing server in scopes. It is "" when scopes is empty.
+func scopeNote(scopes []string) string {
+	if len(scopes) == 0 {
 		return ""
 	}
-	return setupServerName + " is also in " + scope + " scope, which setup leaves alone"
+	return setupServerName + " is also in " + strings.Join(scopes, " and ") + " scope, which setup leaves alone"
 }
 
 // piMCPDescription is the one-line server summary registered with Pi so codemode and deferred
@@ -68,12 +82,11 @@ var setupTools = []setupTool{
 		addArgs: func(command string) []string {
 			return []string{"mcp", "add", "--scope", "user", setupServerName, "--", command, setupMCPArg}
 		},
-		checkArgs:   []string{"mcp", "get", setupServerName},
-		present:     claudePresent,
-		listName:    setupServerName + " entry",
 		removeArgs:  []string{"mcp", "remove", "--scope", "user", setupServerName},
 		addedText:   "already exists in user config",
 		missingText: fmt.Sprintf(`No MCP server named %q in user scope`, setupServerName),
+		repair:      true,
+		removeFirst: true,
 		next:        "restart Claude Code",
 	},
 	{
@@ -85,11 +98,9 @@ var setupTools = []setupTool{
 		addArgs: func(command string) []string {
 			return []string{"mcp", "add", setupServerName, "--", command, setupMCPArg}
 		},
-		checkArgs:   []string{"mcp", "list"},
-		present:     agyPresent,
-		listName:    "server list",
 		removeArgs:  []string{"mcp", "remove", setupServerName},
 		missingText: fmt.Sprintf(`MCP server %q not found`, setupServerName),
+		repair:      true,
 		next:        "start a new Antigravity session",
 	},
 	{
@@ -100,12 +111,10 @@ var setupTools = []setupTool{
 		addArgs: func(command string) []string {
 			return []string{"mcp", "add", setupServerName, "--", command, setupMCPArg}
 		},
-		checkArgs:   []string{"mcp", "list", "--json"},
-		present:     jsonPresent,
-		listName:    "server list",
 		removeArgs:  []string{"mcp", "remove", setupServerName},
 		missingText: fmt.Sprintf("No MCP server named '%s' found", setupServerName),
-		folderScope: "project",
+		repair:      true,
+		forwardEnv:  true,
 		next:        "start a new Codex session",
 	},
 	{
@@ -117,9 +126,6 @@ var setupTools = []setupTool{
 		addArgs: func(command string) []string {
 			return []string{"mcp", "add", setupServerName, "--", command, setupMCPArg}
 		},
-		checkArgs:      []string{"mcp", "list", "--json"},
-		present:        jsonPresent,
-		listName:       "server list",
 		removeArgs:     []string{"mcp", "remove", setupServerName},
 		cursorFallback: true,
 		next:           "restart Grok Build / Cursor",
@@ -132,11 +138,9 @@ var setupTools = []setupTool{
 		addArgs: func(command string) []string {
 			return []string{"mcp", "add", setupServerName, "--description", piMCPDescription, "--", command, setupMCPArg}
 		},
-		checkArgs:   []string{"mcp", "list", "--json"},
-		present:     piPresent,
-		listName:    "server list",
 		removeArgs:  []string{"mcp", "remove", setupServerName},
 		missingText: fmt.Sprintf(`No global MCP server named %q`, setupServerName),
+		repair:      true,
 		next:        "run /reload in each open Pi session",
 	},
 	{
@@ -147,10 +151,6 @@ var setupTools = []setupTool{
 		addArgs: func(command string) []string {
 			return []string{"mcp", "add", setupServerName, "--global", "--", command, setupMCPArg}
 		},
-		// "opencode mcp list" can miss a server that was just added; the parsed config is reliable.
-		checkArgs:    opencodeConfigArgs(opencodeMinMajor),
-		present:      opencodePresent,
-		listName:     "config",
 		manualRemove: fmt.Sprintf(`delete the %q key from the "servers" object under "mcp" in ~/.config/opencode/opencode.json (or opencode.jsonc, whichever holds it); opencode has no remove command`, setupServerName),
 		gate:         opencodeGate,
 		next:         "restart opencode",
@@ -167,40 +167,7 @@ func piAddArgsWithExposure(command, exposure string) []string {
 	return append(args, "--", command, setupMCPArg)
 }
 
-// agyPresent parses "agy mcp list" table output ("NAME TYPE STATUS COMMAND/URL" or "No MCP servers configured.").
-func agyPresent(res CommandResult) (setupPresence, error) {
-	if res.ExitCode != 0 {
-		return setupPresence{}, res.describe("the server list failed")
-	}
-	for line := range strings.SplitSeq(res.Stdout, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "No MCP servers") || strings.HasPrefix(trimmed, "NAME") {
-			continue
-		}
-		fields := strings.Fields(trimmed)
-		if len(fields) > 0 && fields[0] == setupServerName {
-			return setupPresence{registered: true}, nil
-		}
-	}
-	return setupPresence{}, nil
-}
-
-// cleanChildEnv strips all WEBTILE_* variables (case-insensitively) so child harness CLIs
-// never inherit webtile-search tokens or credentials.
-func cleanChildEnv(environ []string) []string {
-	prefix := brand.ScrubEnvPrefix()
-	out := make([]string, 0, len(environ))
-	for _, kv := range environ {
-		key, _, hasEq := strings.Cut(kv, "=")
-		if hasEq && len(key) >= len(prefix) && strings.EqualFold(key[:len(prefix)], prefix) {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
-}
-
-func defaultRunCommand(ctx context.Context, dir, bin string, args []string) (CommandResult, error) {
+func defaultRunCommand(ctx context.Context, dir, bin string, args, environ []string) (CommandResult, error) {
 	if dir == "" {
 		return CommandResult{}, errors.New("no folder to run " + bin + " in")
 	}
@@ -208,7 +175,7 @@ func defaultRunCommand(ctx context.Context, dir, bin string, args []string) (Com
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin, args...) //nolint:gosec // bin resolved via LookPath; args from fixed harness templates.
 	cmd.Dir = dir
-	cmd.Env = cleanChildEnv(os.Environ())
+	cmd.Env = environ
 	cmd.WaitDelay = setupWaitDelay
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -229,96 +196,6 @@ func defaultRunCommand(ctx context.Context, dir, bin string, args []string) (Com
 		return res, err
 	}
 	return res, nil
-}
-
-type jsonServer struct {
-	name  string
-	scope string
-}
-
-func jsonServers(data []byte) ([]jsonServer, error) {
-	var doc any
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("output is not JSON: %w", err)
-	}
-	if obj, ok := doc.(map[string]any); ok {
-		doc = obj["servers"]
-	}
-	switch servers := doc.(type) {
-	case []any:
-		entries := make([]jsonServer, 0, len(servers))
-		for _, item := range servers {
-			obj, ok := item.(map[string]any)
-			if !ok {
-				return nil, errors.New("a server entry is not a JSON object")
-			}
-			name, _ := obj["name"].(string)
-			scope, _ := obj["scope"].(string)
-			entries = append(entries, jsonServer{name: name, scope: scope})
-		}
-		return entries, nil
-	case map[string]any:
-		entries := make([]jsonServer, 0, len(servers))
-		for name := range servers {
-			entries = append(entries, jsonServer{name: name})
-		}
-		return entries, nil
-	default:
-		return nil, errors.New("no server list in the output")
-	}
-}
-
-func jsonPresent(res CommandResult) (setupPresence, error) {
-	servers, err := jsonServers([]byte(res.Stdout))
-	if err != nil {
-		return setupPresence{}, res.describe(err.Error())
-	}
-	return setupPresence{registered: slices.ContainsFunc(servers, func(s jsonServer) bool {
-		return s.name == setupServerName
-	})}, nil
-}
-
-const piGlobalScope = "global"
-
-func piPresent(res CommandResult) (setupPresence, error) {
-	servers, err := jsonServers([]byte(res.Stdout))
-	if err != nil {
-		return setupPresence{}, res.describe(err.Error())
-	}
-	var presence setupPresence
-	for _, s := range servers {
-		if s.name != setupServerName {
-			continue
-		}
-		switch s.scope {
-		case "":
-			return setupPresence{}, fmt.Errorf("the %s entry has no scope", setupServerName)
-		case piGlobalScope:
-			presence.registered = true
-		default:
-			presence.otherScope = s.scope
-		}
-	}
-	return presence, nil
-}
-
-var claudeScopeLine = regexp.MustCompile(`(?m)^\s*Scope:\s*(\S+) config\b`)
-
-func claudePresent(res CommandResult) (setupPresence, error) {
-	if res.ExitCode != 0 {
-		if strings.Contains(res.Stdout+res.Stderr, "No MCP server named") {
-			return setupPresence{}, nil
-		}
-		return setupPresence{}, res.describe("claude mcp get failed")
-	}
-	match := claudeScopeLine.FindStringSubmatch(res.Stdout)
-	if match == nil {
-		return setupPresence{}, res.describe("no scope in the output")
-	}
-	if match[1] == "User" {
-		return setupPresence{registered: true}, nil
-	}
-	return setupPresence{otherScope: strings.ToLower(match[1])}, nil
 }
 
 const (

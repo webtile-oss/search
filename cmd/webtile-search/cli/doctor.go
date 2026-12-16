@@ -20,6 +20,7 @@ import (
 	"github.com/webtile-oss/search/internal/daemon"
 	"github.com/webtile-oss/search/internal/egress"
 	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/harnesscan"
 	"github.com/webtile-oss/search/internal/netutil"
 	"github.com/webtile-oss/search/internal/setup"
 	"github.com/webtile-oss/search/internal/version"
@@ -120,7 +121,10 @@ type doctorReport struct {
 	SearXNG     *doctorSearXNGInfo    `json:"searxng,omitempty"`
 	Siblings    doctorSiblingsInfo    `json:"siblings"`
 	Harnesses   []setup.HarnessStatus `json:"harnesses"`
-	Hints       []string              `json:"hints,omitempty"`
+	// Scan is what the read-only harness scan found. It reads configuration files only: it starts no tool, no MCP server and
+	// no daemon, and it never reads a secret.
+	Scan  *harnesscan.Result `json:"scan,omitempty"`
+	Hints []string           `json:"hints,omitempty"`
 }
 
 func runDoctor(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, rt Runtime) int {
@@ -147,7 +151,10 @@ func executeDoctor(ctx context.Context, args []string, host doctorHost, stdout, 
 	}
 
 	report := buildDoctorReport(ctx, host, rt)
+	// The daemon is inspected before anything else touches the agent tools' configuration, and --skip-mcp is honoured
+	// before any check that could start a program.
 	checkDoctorDaemon(ctx, host, rt, *skipMCP, &report)
+	fillDoctorHarnesses(host, &report)
 	if *asJSON {
 		if err := writeJSON(stdout, report); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: encode json: %v\n", brand.BinaryName, err)
@@ -308,16 +315,7 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 		}
 	}
 
-	if host.setupEnv != nil {
-		report.Harnesses = setup.CheckHarnesses(ctx, host.setupEnv())
-		for _, h := range report.Harnesses {
-			if h.Broken {
-				report.OK = false
-			}
-		}
-	} else {
-		report.Harnesses = []setup.HarnessStatus{}
-	}
+	report.Harnesses = []setup.HarnessStatus{}
 
 	// D1 free-only expansion hints (NEVER paid API hints!).
 	if cfg.Credentials.SearXNGURL == "" {
@@ -328,6 +326,22 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 	}
 
 	return report
+}
+
+// fillDoctorHarnesses reads the configuration of the agent tools into report. A registered entry that cannot start the
+// server fails the check; the other findings are warnings.
+func fillDoctorHarnesses(host doctorHost, report *doctorReport) {
+	if host.setupEnv == nil {
+		return
+	}
+	scan, statuses := setup.InspectHarnesses(host.setupEnv())
+	report.Scan = &scan
+	report.Harnesses = statuses
+	for _, h := range statuses {
+		if h.Broken {
+			report.OK = false
+		}
+	}
 }
 
 // checkDoctorDaemon inspects the running daemon first, without side effects, and then starts
@@ -539,6 +553,13 @@ func printDoctorText(w io.Writer, r doctorReport) {
 			tag = "WARN"
 		}
 		_, _ = fmt.Fprintf(w, "%s harness/%s: %s\n", tag, h.Name, h.Detail)
+		for _, f := range h.Findings {
+			findingTag := "WARN"
+			if f.Severity == harnesscan.SeverityError {
+				findingTag = "FAIL"
+			}
+			_, _ = fmt.Fprintf(w, "%s harness/%s: %s\n", findingTag, h.Name, f.Message)
+		}
 	}
 	for _, hint := range r.Hints {
 		_, _ = fmt.Fprintf(w, "HINT: %s\n", hint)

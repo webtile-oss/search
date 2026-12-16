@@ -176,6 +176,38 @@ func safeDirPath(base, elem string) string {
 	return brand.DirPath(base, elem)
 }
 
+// Suffixes of the environment variables that carry a credential or a private endpoint, after the WEBTILE_SEARCH_ prefix.
+const (
+	credentialGitHubToken   = "GITHUB_TOKEN"
+	credentialOpenAlexKey   = "OPENALEX_API_KEY"
+	credentialMarginaliaKey = "MARGINALIA_API_KEY"
+	credentialStackAppsKey  = "STACKAPPS_KEY"
+	credentialSearXNGURL    = "SEARXNG_URL"
+	credentialKagiKey       = "KAGI_API_KEY"
+	credentialExaKey        = "EXA_API_KEY"
+	credentialTavilyKey     = "TAVILY_API_KEY"
+	credentialBraveKey      = "BRAVE_API_KEY"
+	credentialSerperKey     = "SERPER_API_KEY"
+	credentialParallelKey   = "PARALLEL_API_KEY"
+	credentialMojeekKey     = "MOJEEK_API_KEY"
+)
+
+// CredentialEnvVars returns the names, never the values, of the environment variables that override a credential or the
+// SearXNG endpoint from credentials.toml. A harness that starts the MCP server with a scrubbed environment has to be told
+// to pass these on.
+func CredentialEnvVars() []string {
+	suffixes := []string{
+		credentialGitHubToken, credentialOpenAlexKey, credentialMarginaliaKey, credentialStackAppsKey, credentialSearXNGURL,
+		credentialKagiKey, credentialExaKey, credentialTavilyKey, credentialBraveKey, credentialSerperKey,
+		credentialParallelKey, credentialMojeekKey,
+	}
+	names := make([]string, len(suffixes))
+	for i, suffix := range suffixes {
+		names[i] = brand.EnvVar(suffix)
+	}
+	return names
+}
+
 // LoadFromEnv loads config.toml (if present), credentials.toml (if present and 0600),
 // and applies WEBTILE_SEARCH_* overrides onto Default().
 func LoadFromEnv() (Config, error) {
@@ -359,18 +391,18 @@ func applyEnv(cfg *Config) error {
 			cfg.Credentials.Sources[name] = "env"
 		}
 	}
-	overrideStr("GITHUB_TOKEN", "github", &cfg.Credentials.GitHubToken)
-	overrideStr("OPENALEX_API_KEY", "openalex", &cfg.Credentials.OpenAlexAPIKey)
-	overrideStr("MARGINALIA_API_KEY", "marginalia", &cfg.Credentials.MarginaliaAPIKey)
-	overrideStr("STACKAPPS_KEY", "stackexchange", &cfg.Credentials.StackAppsKey)
-	overrideStr("SEARXNG_URL", "searxng", &cfg.Credentials.SearXNGURL)
-	overrideStr("KAGI_API_KEY", "kagi", &cfg.Credentials.KagiAPIKey)
-	overrideStr("EXA_API_KEY", "exa", &cfg.Credentials.ExaAPIKey)
-	overrideStr("TAVILY_API_KEY", "tavily", &cfg.Credentials.TavilyAPIKey)
-	overrideStr("BRAVE_API_KEY", "brave_api", &cfg.Credentials.BraveAPIKey)
-	overrideStr("SERPER_API_KEY", "serper", &cfg.Credentials.SerperAPIKey)
-	overrideStr("PARALLEL_API_KEY", "parallel", &cfg.Credentials.ParallelAPIKey)
-	overrideStr("MOJEEK_API_KEY", "mojeek_api", &cfg.Credentials.MojeekAPIKey)
+	overrideStr(credentialGitHubToken, "github", &cfg.Credentials.GitHubToken)
+	overrideStr(credentialOpenAlexKey, "openalex", &cfg.Credentials.OpenAlexAPIKey)
+	overrideStr(credentialMarginaliaKey, "marginalia", &cfg.Credentials.MarginaliaAPIKey)
+	overrideStr(credentialStackAppsKey, "stackexchange", &cfg.Credentials.StackAppsKey)
+	overrideStr(credentialSearXNGURL, "searxng", &cfg.Credentials.SearXNGURL)
+	overrideStr(credentialKagiKey, "kagi", &cfg.Credentials.KagiAPIKey)
+	overrideStr(credentialExaKey, "exa", &cfg.Credentials.ExaAPIKey)
+	overrideStr(credentialTavilyKey, "tavily", &cfg.Credentials.TavilyAPIKey)
+	overrideStr(credentialBraveKey, "brave_api", &cfg.Credentials.BraveAPIKey)
+	overrideStr(credentialSerperKey, "serper", &cfg.Credentials.SerperAPIKey)
+	overrideStr(credentialParallelKey, "parallel", &cfg.Credentials.ParallelAPIKey)
+	overrideStr(credentialMojeekKey, "mojeek_api", &cfg.Credentials.MojeekAPIKey)
 
 	// Q6: Only read ambient GITHUB_TOKEN when explicitly opted in via GitHubTokenSourceEnv.
 	if cfg.Credentials.GitHubToken == "" && cfg.GitHubTokenSrc == GitHubTokenSourceEnv {

@@ -258,3 +258,35 @@ func TestValidateSocketRefusesAPathOverTheLimit(t *testing.T) {
 		t.Fatalf("ValidateSocket() with no socket path = %v, want nil", err)
 	}
 }
+
+// TestCredentialEnvVarsAreTheOnesTheConfigurationReads sets each variable that CredentialEnvVars names and checks that
+// loading the configuration picks it up, so the list that setup passes on to a harness cannot drift from the code that
+// reads the variables.
+func TestCredentialEnvVarsAreTheOnesTheConfigurationReads(t *testing.T) {
+	names := CredentialEnvVars()
+	if len(names) != 12 {
+		t.Fatalf("CredentialEnvVars() lists %d names, want 12: %v", len(names), names)
+	}
+	t.Setenv("WEBTILE_SEARCH_CONFIG_FILE", filepath.Join(t.TempDir(), "none.toml"))
+	t.Setenv("WEBTILE_SEARCH_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none.toml"))
+	for _, name := range names {
+		t.Setenv(name, "sentinel-value")
+	}
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv: %v", err)
+	}
+	if got := len(cfg.Credentials.Sources); got != len(names) {
+		t.Fatalf("%d credential sources came from the environment, want %d: %v", got, len(names), cfg.Credentials.Sources)
+	}
+	for source, from := range cfg.Credentials.Sources {
+		if from != "env" {
+			t.Errorf("credential %q came from %q, want env", source, from)
+		}
+	}
+	for _, name := range names {
+		if !strings.HasPrefix(name, "WEBTILE_SEARCH_") {
+			t.Errorf("%q does not carry the product prefix", name)
+		}
+	}
+}

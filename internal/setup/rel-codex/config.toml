@@ -1,0 +1,3 @@
+[mcp_servers.webtile-search]
+command = "webtile-search"
+args = ["mcp"]

@@ -130,11 +130,12 @@ func planUpdateCheck(env Env, req updateCheckRequest) updateCheckPlan {
 		}
 	}
 
-	// D6 critical rule: setup --yes MUST NOT silently enable daily update checks!
+	// --yes answers the questions about the agent tools. It never answers this one: the daily release check contacts
+	// GitHub, so it stays off until --update-check=on or a "y" on the terminal turns it on.
 	if req.yes {
 		return updateCheckPlan{
 			action: updateCheckDone,
-			status: "update check: off (D6: --yes leaves daily checks off; pass --update-check=on to enable)",
+			status: "update check: off (not set); --yes never turns the daily release check on. Turn it on with: " + brand.BinaryName + " setup --update-check=on",
 		}
 	}
 	if req.dry {
@@ -152,7 +153,7 @@ func planUpdateCheck(env Env, req updateCheckRequest) updateCheckPlan {
 }
 
 func askAndWriteUpdateCheck(p updateCheckPlan, r *bufio.Reader, stdout, stderr io.Writer) (failed bool) {
-	// D6: default NO — only explicit "y" or "yes" turns update checks on.
+	// The default answer is no: only "y" or "yes" turns the update check on.
 	mode := updatecheck.ModeOff
 	if askYesNoDefaultNo(stderr, r, setupUpdateCheckQuestion) {
 		mode = updatecheck.ModeOn

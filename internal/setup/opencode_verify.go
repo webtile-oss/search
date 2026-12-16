@@ -171,22 +171,23 @@ func verifyOpencodeReaders(ctx context.Context, env Env, dir string, bins []stri
 			return fmt.Errorf("%s at %s cannot read the opencode config (%s); upgrade or remove that opencode and run %s setup again",
 				label, bin, firstLines(res.Stdout+res.Stderr, 2), brand.BinaryName)
 		}
-		found, err := opencodePresent(res)
+		found, err := opencodeListsServer(res)
 		if err != nil {
 			return fmt.Errorf("%s at %s printed a config setup cannot read: %w", label, bin, err)
 		}
-		if !found.registered {
+		if !found {
 			return fmt.Errorf("%s at %s does not see %s in the opencode config", label, bin, setupServerName)
 		}
 	}
 	return nil
 }
 
-// opencodePresent reports whether "opencode debug config" output lists the server, under mcp.servers (opencode 2)
-// or directly under mcp (opencode 1). opencode 1 prints one config object; opencode 2 prints a list of sources.
-func opencodePresent(res CommandResult) (setupPresence, error) {
+// opencodeListsServer reports whether "opencode debug config" output lists the server, under mcp.servers (opencode 2)
+// or directly under mcp (opencode 1). opencode 1 prints one config object; opencode 2 prints a list of sources. Setup
+// runs it only to check the result of its own add, never to inspect the state before a plan.
+func opencodeListsServer(res CommandResult) (bool, error) {
 	if res.ExitCode != 0 {
-		return setupPresence{}, res.describe("opencode debug config failed")
+		return false, res.describe("opencode debug config failed")
 	}
 	type mcpHolder struct {
 		MCP map[string]json.RawMessage `json:"mcp"`
@@ -208,20 +209,20 @@ func opencodePresent(res CommandResult) (setupPresence, error) {
 			Info mcpHolder `json:"info"`
 		}
 		if err := json.Unmarshal([]byte(out), &sources); err != nil {
-			return setupPresence{}, fmt.Errorf("parse opencode debug config: %w", err)
+			return false, fmt.Errorf("parse opencode debug config: %w", err)
 		}
 		for _, s := range sources {
 			if has(s.Info) {
-				return setupPresence{registered: true}, nil
+				return true, nil
 			}
 		}
-		return setupPresence{}, nil
+		return false, nil
 	}
 	var cfg mcpHolder
 	if err := json.Unmarshal([]byte(out), &cfg); err != nil {
-		return setupPresence{}, fmt.Errorf("parse opencode debug config: %w", err)
+		return false, fmt.Errorf("parse opencode debug config: %w", err)
 	}
-	return setupPresence{registered: has(cfg)}, nil
+	return has(cfg), nil
 }
 
 // firstLines returns the first n non-empty lines of s, joined with "; ".
