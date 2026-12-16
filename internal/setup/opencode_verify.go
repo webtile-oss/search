@@ -137,7 +137,7 @@ func opencodeMajor(ctx context.Context, env Env, dir, bin string) (int, string) 
 	if err != nil || res.ExitCode != 0 {
 		return 0, ""
 	}
-	ver := strings.TrimSpace(res.Stdout)
+	ver := strings.TrimSpace(stripANSI(res.Stdout))
 	match := versionPattern.FindStringSubmatch(ver)
 	if match == nil {
 		return 0, ver
@@ -225,8 +225,9 @@ func opencodeListsServer(res CommandResult) (bool, error) {
 	return has(cfg), nil
 }
 
-// firstLines returns the first n non-empty lines of s, joined with "; ".
+// firstLines returns the first n non-empty lines of s (with ANSI escapes stripped), joined with "; ".
 func firstLines(s string, n int) string {
+	s = stripANSI(s)
 	var lines []string
 	for line := range strings.SplitSeq(s, "\n") {
 		line = strings.TrimSpace(line)

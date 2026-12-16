@@ -672,3 +672,34 @@ func TestSetupOpencodeRestoresConfigWhenAnotherCopyRejectsIt(t *testing.T) {
 		}
 	}
 }
+
+func TestStripANSIAndRelayedCLIOutput(t *testing.T) {
+	t.Parallel()
+
+	raw := "\x1b[91m\x1b[1mError: \x1b[0mConfig file is invalid\n\x1b[33mInvalid input\x1b[0m \x1b]8;;https://example.com\x07docs\x1b]8;;\x07"
+	got := stripANSI(raw)
+	want := "Error: Config file is invalid\nInvalid input docs"
+	if got != want {
+		t.Fatalf("stripANSI() = %q, want %q", got, want)
+	}
+
+	res := CommandResult{
+		Stderr:   "\x1b[91m\x1b[1mError: \x1b[0mfailed to add server\n",
+		ExitCode: 1,
+	}
+	errMsg := res.describe("opencode exited with status 1").Error()
+	if strings.Contains(errMsg, "\x1b") || strings.Contains(errMsg, "[91m") {
+		t.Fatalf("describe() leaked ANSI escape codes: %q", errMsg)
+	}
+	if !strings.Contains(errMsg, "Error: failed to add server") {
+		t.Fatalf("describe() missing clean error text: %q", errMsg)
+	}
+
+	fl := firstLines("\x1b[91m\x1b[1mError: \x1b[0mConfig file is invalid\n\x1b[31mInvalid input mcp.servers.type\x1b[0m\nignored third line", 2)
+	if strings.Contains(fl, "\x1b") || strings.Contains(fl, "[91m") {
+		t.Fatalf("firstLines() leaked ANSI escape codes: %q", fl)
+	}
+	if fl != "Error: Config file is invalid; Invalid input mcp.servers.type" {
+		t.Fatalf("firstLines() = %q", fl)
+	}
+}

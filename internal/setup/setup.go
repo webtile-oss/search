@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -56,10 +57,20 @@ type CommandResult struct {
 	ExitCode int
 }
 
+// ansiEscapePattern strips CSI, OSC, and G0 charset terminal escape sequences from relayed CLI output.
+var ansiEscapePattern = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|\([0-9A-Za-z])`)
+
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	return ansiEscapePattern.ReplaceAllString(s, "")
+}
+
 func (r CommandResult) describe(reason string) error {
-	text := strings.TrimSpace(r.Stderr)
+	text := strings.TrimSpace(stripANSI(r.Stderr))
 	if text == "" {
-		text = strings.TrimSpace(r.Stdout)
+		text = strings.TrimSpace(stripANSI(r.Stdout))
 	}
 	if text == "" {
 		return errors.New(reason)
@@ -1119,7 +1130,7 @@ func (r setupRun) commandStep(tool setupTool, bin, verb string, args []string) s
 			if err != nil {
 				return err
 			}
-			output := res.Stdout + res.Stderr
+			output := stripANSI(res.Stdout + res.Stderr)
 			if verb == "add" && tool.addedText != "" && strings.Contains(output, tool.addedText) {
 				return errAlreadyAdded
 			}
