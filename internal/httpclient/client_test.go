@@ -461,3 +461,107 @@ func TestRedirectSchemeChangeAndHTTPSDowngradeRefusal(t *testing.T) {
 		t.Fatalf("expected Cookie to be stripped on scheme change, got %q", secondCookie)
 	}
 }
+
+// TestTierBIdentityNamesThePlatform checks the browser identity that Tier B sends on each operating system: the user agent
+// and, for Chrome, the Sec-Ch-Ua-Platform hint.
+func TestTierBIdentityNamesThePlatform(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		goos        string
+		chromeUA    string
+		firefoxUA   string
+		platformHnt string
+	}{
+		{"linux", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36", "Mozilla/5.0 (X11; Linux x86_64; rv:148.0) Gecko/20100101 Firefox/148.0", `"Linux"`},
+		{"darwin", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:148.0) Gecko/20100101 Firefox/148.0", `"macOS"`},
+		{"windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0", `"Windows"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.goos, func(t *testing.T) {
+			t.Parallel()
+			chrome := chromeIdentity(tt.goos)
+			if got := chrome.Get("User-Agent"); got != tt.chromeUA {
+				t.Errorf("Chrome user agent on %s = %q, want %q", tt.goos, got, tt.chromeUA)
+			}
+			if got := chrome.Get("Sec-Ch-Ua-Platform"); got != tt.platformHnt {
+				t.Errorf("Sec-Ch-Ua-Platform on %s = %q, want %q", tt.goos, got, tt.platformHnt)
+			}
+			if got := firefoxIdentity(tt.goos).Get("User-Agent"); got != tt.firefoxUA {
+				t.Errorf("Firefox user agent on %s = %q, want %q", tt.goos, got, tt.firefoxUA)
+			}
+		})
+	}
+}
+
+// TestDuckDuckGoUsesTheFirefoxProfileOnMacOSOnly checks which Tier B transport and identity a request gets: on macOS, with
+// the default Chrome profile, DuckDuckGo's HTML endpoint is reached with the Firefox profile and the macOS identity, and
+// every other host keeps the Chrome profile. Other systems and other configured profiles are unchanged.
+func TestDuckDuckGoUsesTheFirefoxProfileOnMacOSOnly(t *testing.T) {
+	t.Parallel()
+	newClient := func(t *testing.T, profile config.TLSProfile, goos string) *Client {
+		t.Helper()
+		cfg := config.Default()
+		cfg.TLSProfile = profile
+		c, err := New(cfg, nil, WithGOOS(goos))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	route := func(t *testing.T, c *Client, rawURL string) (sender, http.Header) {
+		t.Helper()
+		s, headers, err := c.selectTransport(engine.HTTPRequest{URL: rawURL, Tier: engine.TierB}, false)
+		if err != nil {
+			t.Fatalf("selectTransport(%s): %v", rawURL, err)
+		}
+		return s, headers
+	}
+	const ddg = "https://html.duckduckgo.com/html/"
+	const other = "https://api.mwmbl.org/search?s=x"
+
+	t.Run("macOS with Chrome: DuckDuckGo gets Firefox, other hosts keep Chrome", func(t *testing.T) {
+		t.Parallel()
+		c := newClient(t, config.TLSProfileChrome, "darwin")
+		ddgSender, ddgHeaders := route(t, c, ddg)
+		otherSender, otherHeaders := route(t, c, other)
+		if ddgSender == otherSender {
+			t.Fatal("DuckDuckGo and another host share one Tier B transport on macOS")
+		}
+		if ua := ddgHeaders.Get("User-Agent"); !strings.Contains(ua, "Firefox/148") || !strings.Contains(ua, "Macintosh") {
+			t.Errorf("DuckDuckGo user agent = %q, want the macOS Firefox identity", ua)
+		}
+		if ddgHeaders.Get("Sec-Ch-Ua-Platform") != "" {
+			t.Errorf("DuckDuckGo request carries client hints that Firefox does not send: %v", ddgHeaders)
+		}
+		if ua := otherHeaders.Get("User-Agent"); !strings.Contains(ua, "Chrome/154") || !strings.Contains(ua, "Macintosh") || otherHeaders.Get("Sec-Ch-Ua-Platform") != `"macOS"` {
+			t.Errorf("other host identity = %v, want the macOS Chrome identity", otherHeaders)
+		}
+	})
+	t.Run("Linux with Chrome: every host keeps Chrome", func(t *testing.T) {
+		t.Parallel()
+		c := newClient(t, config.TLSProfileChrome, "linux")
+		ddgSender, ddgHeaders := route(t, c, ddg)
+		otherSender, _ := route(t, c, other)
+		if ddgSender != otherSender || !strings.Contains(ddgHeaders.Get("User-Agent"), "Chrome/154") {
+			t.Fatalf("on Linux DuckDuckGo must use the configured Chrome profile; headers %v", ddgHeaders)
+		}
+	})
+	t.Run("macOS with Firefox configured: used as configured", func(t *testing.T) {
+		t.Parallel()
+		c := newClient(t, config.TLSProfileFirefox, "darwin")
+		ddgSender, ddgHeaders := route(t, c, ddg)
+		otherSender, _ := route(t, c, other)
+		if ddgSender != otherSender || !strings.Contains(ddgHeaders.Get("User-Agent"), "Firefox/148") {
+			t.Fatalf("headers %v", ddgHeaders)
+		}
+	})
+	t.Run("macOS with std configured: used as configured", func(t *testing.T) {
+		t.Parallel()
+		c := newClient(t, config.TLSProfileStd, "darwin")
+		ddgSender, _ := route(t, c, ddg)
+		if ddgSender != c.stdSender {
+			t.Fatal("the std profile was replaced on macOS")
+		}
+	})
+}

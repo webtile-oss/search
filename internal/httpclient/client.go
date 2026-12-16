@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +38,7 @@ type Option func(*options)
 type options struct {
 	resolver netutil.Resolver
 	version  string
+	goos     string
 }
 
 // WithResolver overrides the DNS resolver used by PinnedDialer and HostPinnedDialer.
@@ -52,6 +55,13 @@ func WithVersion(v string) Option {
 	}
 }
 
+// WithGOOS overrides the operating system that the Tier B browser identity reports. The default is the running one.
+func WithGOOS(goos string) Option {
+	return func(o *options) {
+		o.goos = goos
+	}
+}
+
 // Client executes SSRF-pinned, host-allowlisted, bounded HTTP requests for Tier A, Tier B,
 // and Tier C search engines. It satisfies engine.HTTPDoer.
 type Client struct {
@@ -62,9 +72,24 @@ type Client struct {
 	publicStdSender sender
 	tierBSender     sender
 	tierBIdentity   http.Header
-	pinnedSender    sender
-	pinnedHostErr   error
+	// tierBMacOSFirefox replaces the configured Chrome Tier B transport for macOSFirefoxHosts. It is nil on every other
+	// system and for every other profile.
+	tierBMacOSFirefox *tierBRoute
+	pinnedSender      sender
+	pinnedHostErr     error
 }
+
+// tierBRoute is a Tier B transport together with the browser identity that goes with its TLS profile.
+type tierBRoute struct {
+	sender   sender
+	identity http.Header
+}
+
+// macOSFirefoxHosts are the Tier B hosts that are reached with the Firefox TLS profile on macOS when the Chrome profile is
+// configured. On macOS, DuckDuckGo's HTML endpoint has answered the Chrome profile with its anomaly page (HTTP 202) and
+// accepted the Firefox one, so the default engine request goes out with the profile that is accepted. A configured Firefox
+// or std profile is used as configured, and so is an explicit Chrome profile on every other system.
+var macOSFirefoxHosts = []string{"html.duckduckgo.com"}
 
 type forcePublicOnlyKey struct{}
 
@@ -91,7 +116,7 @@ func NewContext(ctx context.Context, cfg config.Config, egressCtrl engine.Egress
 	if egressCtrl == nil {
 		egressCtrl = egress.NewDirectController()
 	}
-	o := options{version: version.Version}
+	o := options{version: version.Version, goos: runtime.GOOS}
 	for _, fn := range opts {
 		if fn != nil {
 			fn(&o)
@@ -116,14 +141,23 @@ func NewContext(ctx context.Context, cfg config.Config, egressCtrl engine.Egress
 
 	var tierBS sender
 	var tierBIdent http.Header
+	var macOSFirefox *tierBRoute
 	switch cfg.TLSProfile {
 	case "", config.TLSProfileChrome:
-		tierBIdent = chromeIdentity()
+		tierBIdent = chromeIdentity(o.goos)
 		tierBS = newOriginPool(func() (sender, error) {
 			return newTLSSender(profiles.Chrome_154, pinnedDialer)
 		})
+		if o.goos == "darwin" {
+			macOSFirefox = &tierBRoute{
+				sender: newOriginPool(func() (sender, error) {
+					return newTLSSender(profiles.Firefox_148, pinnedDialer)
+				}),
+				identity: firefoxIdentity(o.goos),
+			}
+		}
 	case config.TLSProfileFirefox:
-		tierBIdent = firefoxIdentity()
+		tierBIdent = firefoxIdentity(o.goos)
 		tierBS = newOriginPool(func() (sender, error) {
 			return newTLSSender(profiles.Firefox_148, pinnedDialer)
 		})
@@ -139,13 +173,14 @@ func NewContext(ctx context.Context, cfg config.Config, egressCtrl engine.Egress
 	}
 
 	c := &Client{
-		cfg:             cfg,
-		version:         o.version,
-		defaultMaxBytes: maxBytes,
-		stdSender:       stdS,
-		publicStdSender: publicStdS,
-		tierBSender:     tierBS,
-		tierBIdentity:   tierBIdent,
+		cfg:               cfg,
+		version:           o.version,
+		defaultMaxBytes:   maxBytes,
+		stdSender:         stdS,
+		publicStdSender:   publicStdS,
+		tierBSender:       tierBS,
+		tierBIdentity:     tierBIdent,
+		tierBMacOSFirefox: macOSFirefox,
 	}
 
 	if rawSearXNG := strings.TrimSpace(cfg.Credentials.SearXNGURL); rawSearXNG != "" {
@@ -177,6 +212,9 @@ func (c *Client) Close() {
 	}
 	if c.tierBSender != nil && c.tierBSender != c.stdSender {
 		c.tierBSender.Close()
+	}
+	if c.tierBMacOSFirefox != nil {
+		c.tierBMacOSFirefox.sender.Close()
 	}
 	if c.pinnedSender != nil {
 		c.pinnedSender.Close()
@@ -300,9 +338,12 @@ func (c *Client) selectTransport(req engine.HTTPRequest, forcePublic bool) (send
 		return c.stdSender, c.tierAHeaders(req.Headers), nil
 	case engine.TierB:
 		if forcePublic && c.cfg.AllowPrivate && c.publicStdSender != nil {
-			return c.publicStdSender, c.tierBHeaders(req.Headers), nil
+			return c.publicStdSender, c.tierBHeaders(c.tierBIdentity, req.Headers), nil
 		}
-		return c.tierBSender, c.tierBHeaders(req.Headers), nil
+		if c.tierBMacOSFirefox != nil && slices.Contains(macOSFirefoxHosts, requestHost(req.URL)) {
+			return c.tierBMacOSFirefox.sender, c.tierBHeaders(c.tierBMacOSFirefox.identity, req.Headers), nil
+		}
+		return c.tierBSender, c.tierBHeaders(c.tierBIdentity, req.Headers), nil
 	case engine.TierC:
 		s := c.stdSender
 		if forcePublic && c.publicStdSender != nil {
@@ -329,14 +370,23 @@ func (c *Client) tierAHeaders(caller http.Header) http.Header {
 	return h
 }
 
-func (c *Client) tierBHeaders(caller http.Header) http.Header {
+// requestHost returns the lower-case host name of a request URL, or "" when it does not parse.
+func requestHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+func (c *Client) tierBHeaders(identity, caller http.Header) http.Header {
 	h := http.Header{
 		"Accept":          {"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
 		"Accept-Language": {"en-US,en;q=0.9"},
 		"Accept-Encoding": {"gzip, deflate, br, zstd"},
 	}
-	if c.tierBIdentity != nil {
-		for k, vals := range c.tierBIdentity {
+	if identity != nil {
+		for k, vals := range identity {
 			h[k] = append([]string(nil), vals...)
 		}
 	} else {
@@ -457,18 +507,42 @@ func (s tlsSender) Close() {
 	s.client.Close()
 }
 
-func chromeIdentity() http.Header {
-	return http.Header{
-		"User-Agent":         {"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"},
-		"Sec-Ch-Ua":          {`"Chromium";v="154", "Google Chrome";v="154", "Not:A-Brand";v="99"`},
-		"Sec-Ch-Ua-Mobile":   {"?0"},
-		"Sec-Ch-Ua-Platform": {`"Linux"`},
+// browserPlatform is how a browser on one operating system names itself. Chrome and Firefox report a frozen platform
+// string that does not change with the CPU, so the table has one row per operating system.
+type browserPlatform struct {
+	chromeToken  string // the platform part of the Chrome user agent
+	firefoxToken string // the platform part of the Firefox user agent
+	hintName     string // the Sec-Ch-Ua-Platform value, without quotes
+}
+
+func platformFor(goos string) browserPlatform {
+	switch goos {
+	case "darwin":
+		return browserPlatform{chromeToken: "Macintosh; Intel Mac OS X 10_15_7", firefoxToken: "Macintosh; Intel Mac OS X 10.15", hintName: "macOS"}
+	case "windows":
+		return browserPlatform{chromeToken: "Windows NT 10.0; Win64; x64", firefoxToken: "Windows NT 10.0; Win64; x64", hintName: "Windows"}
+	default:
+		return browserPlatform{chromeToken: "X11; Linux x86_64", firefoxToken: "X11; Linux x86_64", hintName: "Linux"}
 	}
 }
 
-func firefoxIdentity() http.Header {
+// chromeIdentity returns the headers of the Chrome TLS profile, with the platform of the operating system goos.
+func chromeIdentity(goos string) http.Header {
+	p := platformFor(goos)
 	return http.Header{
-		"User-Agent": {"Mozilla/5.0 (X11; Linux x86_64; rv:148.0) Gecko/20100101 Firefox/148.0"},
+		"User-Agent":         {"Mozilla/5.0 (" + p.chromeToken + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"},
+		"Sec-Ch-Ua":          {`"Chromium";v="154", "Google Chrome";v="154", "Not:A-Brand";v="99"`},
+		"Sec-Ch-Ua-Mobile":   {"?0"},
+		"Sec-Ch-Ua-Platform": {`"` + p.hintName + `"`},
+	}
+}
+
+// firefoxIdentity returns the headers of the Firefox TLS profile, with the platform of the operating system goos. Firefox
+// sends no client hints.
+func firefoxIdentity(goos string) http.Header {
+	p := platformFor(goos)
+	return http.Header{
+		"User-Agent": {"Mozilla/5.0 (" + p.firefoxToken + "; rv:148.0) Gecko/20100101 Firefox/148.0"},
 	}
 }
 
