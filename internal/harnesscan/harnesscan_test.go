@@ -45,7 +45,13 @@ func newBox(t *testing.T) *box {
 
 func (b *box) env() Env {
 	vars := b.vars
-	return Env{Home: b.home, Cwd: b.cwd, GOOS: b.goos, Getenv: func(k string) string { return vars[k] }}
+	return Env{
+		Home:                   b.home,
+		Cwd:                    b.cwd,
+		GOOS:                   b.goos,
+		Getenv:                 func(k string) string { return vars[k] },
+		disableSystemFallbacks: true,
+	}
 }
 
 func (b *box) scan() Result { return Scan(testProduct, b.env()) }
@@ -1187,6 +1193,27 @@ func TestProjectFilesThatAreUserFilesAreNotASecondScope(t *testing.T) {
 	}
 	if h := harnessOf(t, b3.scan(), "codex"); !slices.Equal(scopesOfServers(h), []string{ScopeUser}) {
 		t.Errorf("codex servers = %+v, want only the user entry for a linked project file", h.Servers)
+	}
+}
+
+func TestFallbackDirsIncludeSystemDirsByDefaultAndSkipWhenIsolated(t *testing.T) {
+	t.Parallel()
+	home := filepath.Join(t.TempDir(), "home")
+	darwinDefault := (&scanner{env: Env{Home: home, GOOS: "darwin"}}).fallbackDirs()
+	if !slices.Contains(darwinDefault, "/opt/homebrew/bin") || !slices.Contains(darwinDefault, "/usr/local/bin") {
+		t.Fatalf("darwin default fallbackDirs = %v, want /opt/homebrew/bin and /usr/local/bin", darwinDefault)
+	}
+	darwinIsolated := (&scanner{env: Env{Home: home, GOOS: "darwin", disableSystemFallbacks: true}}).fallbackDirs()
+	if slices.Contains(darwinIsolated, "/opt/homebrew/bin") || slices.Contains(darwinIsolated, "/usr/local/bin") {
+		t.Fatalf("darwin isolated fallbackDirs = %v, must omit host system dirs", darwinIsolated)
+	}
+	linuxDefault := (&scanner{env: Env{Home: home, GOOS: "linux"}}).fallbackDirs()
+	if !slices.Contains(linuxDefault, "/usr/local/bin") {
+		t.Fatalf("linux default fallbackDirs = %v, want /usr/local/bin", linuxDefault)
+	}
+	linuxIsolated := (&scanner{env: Env{Home: home, GOOS: "linux", disableSystemFallbacks: true}}).fallbackDirs()
+	if slices.Contains(linuxIsolated, "/usr/local/bin") {
+		t.Fatalf("linux isolated fallbackDirs = %v, must omit /usr/local/bin", linuxIsolated)
 	}
 }
 
