@@ -307,8 +307,8 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 		report.OK = false
 	}
 
-	if rawSearXNG := strings.TrimSpace(cfg.Credentials.SearXNGURL); rawSearXNG != "" {
-		report.SearXNG = inspectDoctorSearXNG(ctx, rawSearXNG, cfg.Egress, host.resolver)
+	if searxURLs := cfg.Credentials.EffectiveSearXNGURLs(); len(searxURLs) > 0 {
+		report.SearXNG = inspectDoctorSearXNG(ctx, searxURLs[0], cfg.Egress, host.resolver)
 	}
 
 	// Read-only PATH detection for sibling Webtile tools.
@@ -330,7 +330,7 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 	report.Harnesses = []setup.HarnessStatus{}
 
 	// D1 free-only expansion hints (NEVER paid API hints!).
-	if cfg.Credentials.SearXNGURL == "" {
+	if len(cfg.Credentials.EffectiveSearXNGURLs()) == 0 {
 		report.Hints = append(report.Hints, `Optional free web expansion: run "webtile-search searxng init" and point WEBTILE_SEARCH_SEARXNG_URL at your local or LAN SearXNG instance.`)
 	}
 	if cfg.Credentials.MarginaliaAPIKey == "" && !cfg.MarginaliaPublic {
@@ -434,7 +434,7 @@ func fillDoctorCooldowns(ctx context.Context, rt Runtime, cfg config.Config, rep
 		return cooldowns[i].Engine < cooldowns[j].Engine
 	})
 	report.EngineCooldowns = cooldowns
-	if ddgCooled && strings.TrimSpace(cfg.Credentials.SearXNGURL) == "" {
+	if ddgCooled && len(cfg.Credentials.EffectiveSearXNGURLs()) == 0 {
 		// Surface the actionable DDG cooldown -> self-hosted SearXNG hint first (D1 free-only).
 		filtered := make([]string, 0, len(report.Hints)+1)
 		filtered = append(filtered, ddgSearXNGHint)

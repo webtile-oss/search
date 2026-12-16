@@ -253,6 +253,7 @@ fusePass:
 	fused, err := fusion.FuseWithOptions(tctx, q, hitSets, p.norm, p.reranker, fusion.Options{
 		WebIncludeDomains: webIncludeDomains,
 		ReferenceYear:     p.now().UTC().Year(),
+		ReferenceTime:     p.now().UTC(),
 	})
 	if err != nil {
 		return engine.SearchResult{}, err
