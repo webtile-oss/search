@@ -43,10 +43,16 @@ type fakeHost struct {
 	now             time.Time
 	euid            int
 	opencodeVersion string
+	// opencodeVersionFor, when set, overrides opencodeVersion for a specific binary path.
+	opencodeVersionFor func(bin string) string
 	// opencodeRejects, when set, makes "debug config" of the opencode at bin fail with its message.
 	opencodeRejects func(bin string) string
-	terminalInput   *string
-	cmds            []recordedCmd
+	// opencodeOmitsServer, when set and returning true for bin, makes "debug config" omit webtile-search.
+	opencodeOmitsServer func(bin string) bool
+	// opencodeWritePath, when set, overrides the config file that fake "opencode mcp add" edits.
+	opencodeWritePath string
+	terminalInput     *string
+	cmds              []recordedCmd
 }
 
 func newFakeHost(t *testing.T, tools ...string) *fakeHost {
@@ -250,19 +256,32 @@ func (h *fakeHost) runCommand(_ context.Context, dir, bin string, args, environ 
 func (h *fakeHost) runOpencode(bin string, args []string) (CommandResult, error) {
 	switch {
 	case slices.Equal(args, []string{"--version"}):
-		return CommandResult{Stdout: h.opencodeVersion + "\n"}, nil
+		ver := h.opencodeVersion
+		if h.opencodeVersionFor != nil {
+			if override := h.opencodeVersionFor(bin); override != "" {
+				ver = override
+			}
+		}
+		return CommandResult{Stdout: ver + "\n"}, nil
 	case slices.Equal(args, []string{"debug", "config", "--standalone"}) || slices.Equal(args, []string{"debug", "config"}):
 		if h.opencodeRejects != nil {
 			if msg := h.opencodeRejects(bin); msg != "" {
 				return CommandResult{ExitCode: 1, Stderr: msg}, nil
 			}
 		}
-		if h.isRegistered("opencode") {
+		if h.opencodeOmitsServer != nil && h.opencodeOmitsServer(bin) {
+			return CommandResult{Stdout: `[{"type":"directory","path":"x"}]`}, nil
+		}
+		if h.isRegistered("opencode") || h.opencodeWritePath != "" {
 			return CommandResult{Stdout: `[{"type":"document","path":"x","info":{"mcp":{"servers":{"webtile-search":{"type":"local","command":["webtile-search","mcp"]}}}}}]`}, nil
 		}
 		return CommandResult{Stdout: `[{"type":"directory","path":"x"}]`}, nil
 	case len(args) >= 2 && args[0] == "mcp" && args[1] == "add":
-		h.writeEntry("opencode", afterDashes(args))
+		if h.opencodeWritePath != "" {
+			h.writeEntryAt(h.opencodeWritePath, "opencode", afterDashes(args))
+		} else {
+			h.writeEntry("opencode", afterDashes(args))
+		}
 		return CommandResult{}, nil
 	}
 	return CommandResult{ExitCode: 1, Stderr: "unexpected command"}, nil
@@ -629,48 +648,312 @@ func TestSetupGrokCLIAndCursorFallbackAlias(t *testing.T) {
 	})
 }
 
-// TestSetupOpencodeRestoresConfigWhenAnotherCopyRejectsIt covers a machine with opencode 2 on PATH and an older
-// opencode 1 elsewhere that rejects mcp.servers: setup must restore the previous config and report which copy failed.
-func TestSetupOpencodeRestoresConfigWhenAnotherCopyRejectsIt(t *testing.T) {
+// TestSetupOpencodeDualInstallContract verifies the shared active-vs-secondary opencode contract:
+//   - Active 2.x + stale secondary 1.x succeeds (added, exit 0), skips debug config on 1.x, emits ANSI-free note.
+//   - Active 1.x + secondary 2.x skips cleanly (exit 0, config untouched, never added).
+//   - Active 2.x failing debug config (with ANSI stderr) or omitting server restores config and exits 1.
+//   - Dual 2.x passes cleanly with zero post-apply warnings when both succeed, and warns without rollback when secondary fails.
+//   - Snapshot/restore covers .opencode/opencode.json{,c} and relative XDG_CONFIG_HOME falls back to $HOME/.config/opencode.
+func TestSetupOpencodeDualInstallContract(t *testing.T) {
 	t.Parallel()
-	h := newFakeHost(t, "opencode")
-	oldCopy := filepath.Join(h.home, ".opencode", "bin", "opencode")
-	if err := os.MkdirAll(filepath.Dir(oldCopy), 0o755); err != nil { //nolint:gosec // test dir
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(oldCopy, []byte("fake"), 0o755); err != nil { //nolint:gosec // test bin
-		t.Fatal(err)
-	}
-	cfg := filepath.Join(h.home, ".config", "opencode", "opencode.json")
-	if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	original := `{"provider":{}}`
-	if err := os.WriteFile(cfg, []byte(original), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	h.opencodeRejects = func(bin string) string {
-		if bin == oldCopy {
-			return "Error: Config file at " + cfg + " is invalid\nInvalid input mcp.servers.type"
+
+	mkBin := func(t *testing.T, p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil { //nolint:gosec // test dir
+			t.Fatal(err)
 		}
-		return ""
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // test bin
+			t.Fatal(err)
+		}
 	}
 
-	var out, errOut bytes.Buffer
-	code := Run(context.Background(), Options{Yes: true, Harness: "opencode"}, h.env(), &out, &errOut)
-	if code == ExitOK {
-		t.Fatalf("setup must fail when a copy of opencode cannot read the config; stdout=%s", out.String())
-	}
-	got, err := os.ReadFile(cfg) //nolint:gosec // test file
-	if err != nil || string(got) != original {
-		t.Fatalf("config after rollback = %q, %v; want the original %q", got, err, original)
-	}
-	all := out.String() + errOut.String()
-	for _, want := range []string{oldCopy, "Invalid input mcp.servers.type", "restored the previous opencode config"} {
-		if !strings.Contains(all, want) {
-			t.Fatalf("output is missing %q:\n%s", want, all)
+	t.Run("active 2.x plus stale secondary 1.x adds cleanly and emits non-fatal note without running debug config on 1.x", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "opencode")
+		activeBin := h.onPath["opencode"]
+		staleBin := filepath.Join(h.home, ".bun", "bin", "opencode")
+		mkBin(t, staleBin)
+		h.opencodeVersionFor = func(bin string) string {
+			if bin == staleBin {
+				return "1.14.28"
+			}
+			return "opencode v2.5.1"
 		}
-	}
+		h.opencodeRejects = func(bin string) string {
+			if bin == staleBin {
+				t.Errorf("stale secondary 1.x binary %s must never run debug config", bin)
+				return "\x1b[91m\x1b[1mError: \x1b[0mInvalid input mcp.servers.type"
+			}
+			return ""
+		}
+
+		cfg := filepath.Join(h.home, ".config", "opencode", "opencode.json")
+		if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg, []byte(`{"provider":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{Yes: true, Harness: "opencode", UpdateCheck: "off"}, h.env(), &out, &errOut)
+		if code != ExitOK {
+			t.Fatalf("code = %d, want 0; stdout=%s stderr=%s", code, out.String(), errOut.String())
+		}
+		stdout := out.String()
+		if !strings.Contains(stdout, "opencode (opencode): added\n") {
+			t.Fatalf("stdout missing added line:\n%s", stdout)
+		}
+		wantNote := "    note: older opencode 1.14.28 at " + staleBin + " cannot read opencode 2.x config (opencode v2.5.1 at " + activeBin + " is verified); upgrade or remove the older copy"
+		if !strings.Contains(stdout, wantNote) {
+			t.Fatalf("stdout missing expected note %q:\n%s", wantNote, stdout)
+		}
+		if strings.Contains(stdout+errOut.String(), "opencode opencode") {
+			t.Fatalf("duplicate opencode prefix in output:\n%s", stdout+errOut.String())
+		}
+		if strings.Contains(stdout+errOut.String(), "\x1b") {
+			t.Fatalf("ANSI escape leaked into output:\n%s", stdout+errOut.String())
+		}
+		if !h.isRegistered("opencode") {
+			t.Fatalf("config was unexpectedly rolled back; file=%q", cfg)
+		}
+		sawStaleVersion := false
+		for _, c := range h.cmds {
+			if c.bin == staleBin {
+				if slices.Equal(c.args, []string{"--version"}) {
+					sawStaleVersion = true
+				} else {
+					t.Fatalf("stale 1.x binary ran unexpected args %v (only --version allowed)", c.args)
+				}
+			}
+		}
+		if !sawStaleVersion {
+			t.Fatalf("expected stale 1.x binary to run --version; cmds=%+v", h.cmds)
+		}
+	})
+
+	t.Run("active 1.x plus secondary 2.x skips cleanly with untouched config", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "opencode")
+		activeBin := h.onPath["opencode"]
+		newerBin := filepath.Join(h.home, ".opencode", "bin", "opencode")
+		mkBin(t, newerBin)
+		h.opencodeVersionFor = func(bin string) string {
+			if bin == activeBin {
+				return "1.14.28"
+			}
+			return "opencode v2.5.1"
+		}
+
+		cfg := filepath.Join(h.home, ".config", "opencode", "opencode.json")
+		if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		original := `{"provider":{}}`
+		if err := os.WriteFile(cfg, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{Yes: true, Harness: "opencode", UpdateCheck: "off"}, h.env(), &out, &errOut)
+		if code != ExitOK {
+			t.Fatalf("code = %d, want 0; stdout=%s stderr=%s", code, out.String(), errOut.String())
+		}
+		stdout := out.String()
+		if !strings.Contains(stdout, "opencode (opencode): skipped, opencode 1.14.28 is older than 2.3") {
+			t.Fatalf("stdout missing skip line:\n%s", stdout)
+		}
+		if strings.Contains(stdout, "opencode (opencode): added") {
+			t.Fatalf("must never print added when active binary is 1.x:\n%s", stdout)
+		}
+		got, err := os.ReadFile(cfg) //nolint:gosec // test file
+		if err != nil || string(got) != original {
+			t.Fatalf("config modified despite skip: %q err=%v", got, err)
+		}
+	})
+
+	t.Run("active 2.x failing debug config with ANSI stderr restores config and exits 1", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "opencode")
+		activeBin := h.onPath["opencode"]
+		h.opencodeVersion = "opencode v2.5.1"
+		h.opencodeRejects = func(bin string) string {
+			if bin == activeBin {
+				return "\x1b[91m\x1b[1mError: \x1b[0mConfig file is invalid\n\x1b[31mInvalid input mcp.servers.type\x1b[0m"
+			}
+			return ""
+		}
+
+		cfg := filepath.Join(h.home, ".config", "opencode", "opencode.json")
+		if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		original := `{"provider":{}}`
+		if err := os.WriteFile(cfg, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{Yes: true, Harness: "opencode", UpdateCheck: "off"}, h.env(), &out, &errOut)
+		if code != ExitFailure {
+			t.Fatalf("code = %d, want %d; stdout=%s stderr=%s", code, ExitFailure, out.String(), errOut.String())
+		}
+		if strings.Contains(out.String(), "opencode (opencode): added") {
+			t.Fatalf("must never print added on active verification failure:\n%s", out.String())
+		}
+		got, err := os.ReadFile(cfg) //nolint:gosec // test file
+		if err != nil || string(got) != original {
+			t.Fatalf("config after rollback = %q, %v; want %q", got, err, original)
+		}
+		all := out.String() + errOut.String()
+		if strings.Contains(all, "\x1b") || strings.Contains(all, "[91m") {
+			t.Fatalf("ANSI escape leaked into output:\n%s", all)
+		}
+		for _, want := range []string{"opencode v2.5.1", activeBin, "Invalid input mcp.servers.type", "restored the previous opencode config"} {
+			if !strings.Contains(all, want) {
+				t.Fatalf("output missing %q:\n%s", want, all)
+			}
+		}
+	})
+
+	t.Run("active 2.x omitting server from debug config restores config and exits 1", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "opencode")
+		activeBin := h.onPath["opencode"]
+		h.opencodeVersion = "opencode v2.5.1"
+		h.opencodeOmitsServer = func(bin string) bool { return bin == activeBin }
+
+		cfg := filepath.Join(h.home, ".config", "opencode", "opencode.json")
+		if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		original := `{"provider":{}}`
+		if err := os.WriteFile(cfg, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{Yes: true, Harness: "opencode", UpdateCheck: "off"}, h.env(), &out, &errOut)
+		if code != ExitFailure {
+			t.Fatalf("code = %d, want %d; stdout=%s stderr=%s", code, ExitFailure, out.String(), errOut.String())
+		}
+		got, err := os.ReadFile(cfg) //nolint:gosec // test file
+		if err != nil || string(got) != original {
+			t.Fatalf("config after rollback = %q, %v; want %q", got, err, original)
+		}
+		if !strings.Contains(errOut.String(), "does not see webtile-search") {
+			t.Fatalf("stderr missing omission message:\n%s", errOut.String())
+		}
+	})
+
+	t.Run("dual 2.x both passing emits zero post-apply warnings", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "opencode")
+		secondDir := filepath.Join(h.home, "alt-path")
+		secondBin := filepath.Join(secondDir, "opencode")
+		mkBin(t, secondBin)
+		h.envVars["PATH"] = h.binDir + string(os.PathListSeparator) + secondDir
+		h.opencodeVersion = "opencode v2.5.1"
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{Yes: true, Harness: "opencode", UpdateCheck: "off"}, h.env(), &out, &errOut)
+		if code != ExitOK {
+			t.Fatalf("code = %d, want 0; stdout=%s stderr=%s", code, out.String(), errOut.String())
+		}
+		stdout := out.String()
+		_, afterAdded, ok := strings.Cut(stdout, "opencode (opencode): added\n")
+		if !ok {
+			t.Fatalf("stdout missing added line:\n%s", stdout)
+		}
+		if strings.Contains(afterAdded, "    note:") {
+			t.Fatalf("unexpected post-apply warning when both 2.x copies pass:\n%s", stdout)
+		}
+	})
+
+	t.Run("dual 2.x secondary failing debug config emits ANSI-free note without rolling back", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "opencode")
+		secondDir := filepath.Join(h.home, "alt-path")
+		secondBin := filepath.Join(secondDir, "opencode")
+		mkBin(t, secondBin)
+		h.envVars["PATH"] = h.binDir + string(os.PathListSeparator) + secondDir
+		h.opencodeVersion = "opencode v2.5.1"
+		h.opencodeRejects = func(bin string) string {
+			if bin == secondBin {
+				return "\x1b[91m\x1b[1mError: \x1b[0msecondary config parse failure"
+			}
+			return ""
+		}
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{Yes: true, Harness: "opencode", UpdateCheck: "off"}, h.env(), &out, &errOut)
+		if code != ExitOK {
+			t.Fatalf("code = %d, want 0; stdout=%s stderr=%s", code, out.String(), errOut.String())
+		}
+		stdout := out.String()
+		if !strings.Contains(stdout, "opencode (opencode): added\n") {
+			t.Fatalf("stdout missing added line:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "    note: secondary opencode v2.5.1 at "+secondBin+" cannot read the opencode config (Error: secondary config parse failure)") {
+			t.Fatalf("stdout missing secondary warning note:\n%s", stdout)
+		}
+		if strings.Contains(stdout+errOut.String(), "\x1b") {
+			t.Fatalf("ANSI escape leaked into output:\n%s", stdout+errOut.String())
+		}
+		if !h.isRegistered("opencode") {
+			t.Fatal("active opencode config was unexpectedly rolled back on secondary 2.x failure")
+		}
+	})
+
+	t.Run("snapshot and restore cover nested .opencode/opencode.jsonc and relative XDG_CONFIG_HOME fallback", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "opencode")
+		h.envVars["XDG_CONFIG_HOME"] = "relative/xdg"
+		files := opencodeConfigFiles(h.env())
+		wantBase := filepath.Join(h.home, ".config", "opencode")
+		wantFiles := []string{
+			filepath.Join(wantBase, "opencode.json"),
+			filepath.Join(wantBase, "opencode.jsonc"),
+			filepath.Join(wantBase, ".opencode", "opencode.json"),
+			filepath.Join(wantBase, ".opencode", "opencode.jsonc"),
+			filepath.Join(wantBase, "config.json"),
+		}
+		if !slices.Equal(files, wantFiles) {
+			t.Fatalf("opencodeConfigFiles(relative XDG) = %v, want %v", files, wantFiles)
+		}
+
+		// Pre-existing .opencode/opencode.jsonc edited by active opencode is restored on active verification failure.
+		nestedPath := filepath.Join(wantBase, ".opencode", "opencode.jsonc")
+		if err := os.MkdirAll(filepath.Dir(nestedPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		original := "// user comment\n{\"provider\":{}}\n"
+		if err := os.WriteFile(nestedPath, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h.opencodeWritePath = nestedPath
+		h.opencodeVersion = "opencode v2.5.1"
+		h.opencodeOmitsServer = func(string) bool { return true }
+
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), Options{Yes: true, Harness: "opencode", UpdateCheck: "off"}, h.env(), &out, &errOut)
+		if code != ExitFailure {
+			t.Fatalf("code = %d, want %d; stdout=%s stderr=%s", code, ExitFailure, out.String(), errOut.String())
+		}
+		got, err := os.ReadFile(nestedPath) //nolint:gosec // test file
+		if err != nil || string(got) != original {
+			t.Fatalf("nested .opencode/opencode.jsonc not restored: got=%q err=%v want=%q", got, err, original)
+		}
+
+		// Absolute XDG_CONFIG_HOME is honored directly.
+		absXDG := filepath.Join(h.home, "custom-xdg")
+		h.envVars["XDG_CONFIG_HOME"] = absXDG
+		absFiles := opencodeConfigFiles(h.env())
+		if absFiles[0] != filepath.Join(absXDG, "opencode", "opencode.json") ||
+			absFiles[2] != filepath.Join(absXDG, "opencode", ".opencode", "opencode.json") {
+			t.Fatalf("opencodeConfigFiles(abs XDG) = %v", absFiles)
+		}
+	})
 }
 
 func TestStripANSIAndRelayedCLIOutput(t *testing.T) {
@@ -701,5 +984,13 @@ func TestStripANSIAndRelayedCLIOutput(t *testing.T) {
 	}
 	if fl != "Error: Config file is invalid; Invalid input mcp.servers.type" {
 		t.Fatalf("firstLines() = %q", fl)
+	}
+
+	ansiJSON := CommandResult{
+		Stdout: "\x1b[0m[{\"info\":{\"mcp\":{\"servers\":{\"webtile-search\":{\"type\":\"local\"}}}}}]\x1b[0m\n",
+	}
+	found, err := opencodeListsServer(ansiJSON)
+	if err != nil || !found {
+		t.Fatalf("opencodeListsServer(ANSI) = (%v, %v), want (true, nil)", found, err)
 	}
 }

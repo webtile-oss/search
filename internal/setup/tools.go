@@ -224,7 +224,7 @@ func opencodeGate(ctx context.Context, env Env, dir, bin string) (string, error)
 		return fmt.Sprintf("could not read the opencode version from %q", ver), nil //nolint:nilerr // human-readable skip reason.
 	}
 	if major < opencodeMinMajor || (major == opencodeMinMajor && minor < opencodeMinMinor) {
-		return fmt.Sprintf("opencode %s is older than %d.%d; upgrade it with opencode upgrade and run %s setup again", ver, opencodeMinMajor, opencodeMinMinor, brand.BinaryName), nil
+		return fmt.Sprintf("%s is older than %d.%d; upgrade it with opencode upgrade and run %s setup again", formatOpencodeLabel(ver), opencodeMinMajor, opencodeMinMinor, brand.BinaryName), nil
 	}
 	return "", nil
 }

@@ -12,24 +12,32 @@ import (
 	"strings"
 
 	"github.com/webtile-oss/search/internal/brand"
+	"github.com/webtile-oss/search/internal/harnesscan"
 )
 
-// opencode 2 reads MCP servers from mcp.servers, while opencode 1 releases before 1.18 accept only server names
-// directly under mcp and reject the whole file otherwise ("Invalid input mcp.servers.type"). A machine can carry
-// both, for example a 2.x CLI on PATH and an older 1.x from another installer, and they share one global config.
-// So setup checks the config with every opencode it finds after "opencode mcp add", and restores the previous
-// file when one of them cannot read it.
+// opencode 2 writes MCP servers to mcp.servers, while opencode 1 releases before 1.18 accept only
+// server names directly under mcp and also reject the 2.x SQLite schema in opencode.db. A machine
+// can carry both (for example a 2.x CLI on PATH and a stale 1.x copy from another installer).
+// Setup therefore treats the active binary (bins[0]) as a hard verification gate—restoring all
+// snapshotted config files on failure—while reporting incompatible or failing secondary installs
+// (bins[1:]) as non-fatal notes without rolling back the verified active install.
 
-// opencodeConfigFiles returns the global opencode config files that "opencode mcp add --global" may write.
+// opencodeConfigFiles returns the 5 global opencode config files that "opencode mcp add --global"
+// may edit or create. XDG_CONFIG_HOME is honored only when non-empty and absolute.
 func opencodeConfigFiles(env Env) []string {
 	base := strings.TrimSpace(env.getenv("XDG_CONFIG_HOME"))
-	if base == "" {
+	if base == "" || !filepath.IsAbs(base) {
+		if env.Home == "" {
+			return nil
+		}
 		base = filepath.Join(env.Home, ".config")
 	}
 	dir := filepath.Join(base, "opencode")
 	return []string{
 		filepath.Join(dir, "opencode.json"),
 		filepath.Join(dir, "opencode.jsonc"),
+		filepath.Join(dir, ".opencode", "opencode.json"),
+		filepath.Join(dir, ".opencode", "opencode.jsonc"),
 		filepath.Join(dir, "config.json"),
 	}
 }
@@ -104,8 +112,10 @@ func opencodeInstallPaths(env Env) []string {
 	return paths
 }
 
-// opencodeBinaries returns pathBin and every other distinct opencode executable in the usual install places.
-func opencodeBinaries(env Env, pathBin string) []string {
+// opencodeBinaries returns activeBin at index 0 followed by every other distinct opencode
+// executable found by the harness scan (including non-standard PATH directories) and in standard
+// installer directories, deduplicated by resolved symlink target.
+func opencodeBinaries(env Env, activeBin string, scanned []harnesscan.Binary) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(p string) {
@@ -122,7 +132,10 @@ func opencodeBinaries(env Env, pathBin string) []string {
 		seen[key] = true
 		out = append(out, p)
 	}
-	add(pathBin)
+	add(activeBin)
+	for _, b := range scanned {
+		add(b.Path)
+	}
 	for _, p := range opencodeInstallPaths(env) {
 		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
 			add(p)
@@ -131,26 +144,41 @@ func opencodeBinaries(env Env, pathBin string) []string {
 	return out
 }
 
-// opencodeMajor returns the major version that "<bin> --version" prints, or 0 when it cannot be read.
-func opencodeMajor(ctx context.Context, env Env, dir, bin string) (int, string) {
+// opencodeVersion parses (major, minor, raw) from "<bin> --version" after stripping ANSI escapes.
+func opencodeVersion(ctx context.Context, env Env, dir, bin string) (major, minor int, raw string, ok bool) {
 	res, err := env.runCommand(ctx, dir, bin, []string{"--version"})
 	if err != nil || res.ExitCode != 0 {
-		return 0, ""
+		return 0, 0, "", false
 	}
-	ver := strings.TrimSpace(stripANSI(res.Stdout))
-	match := versionPattern.FindStringSubmatch(ver)
+	raw = strings.TrimSpace(stripANSI(res.Stdout))
+	match := versionPattern.FindStringSubmatch(raw)
 	if match == nil {
-		return 0, ver
+		return 0, 0, raw, false
 	}
-	major, err := strconv.Atoi(match[1])
-	if err != nil {
-		return 0, ver
+	maj, errMaj := strconv.Atoi(match[1])
+	minVal, errMin := strconv.Atoi(match[2])
+	if errMaj != nil || errMin != nil {
+		return 0, 0, raw, false
 	}
-	return major, ver
+	return maj, minVal, raw, true
 }
 
-// opencodeConfigArgs returns the command that prints bin's parsed config without starting MCP servers. opencode 2
-// needs --standalone so a running background service with an older view of the file is not asked.
+// formatOpencodeLabel returns a clean human label without duplicating "opencode " when raw already
+// carries that prefix (for example "opencode v2.5.1" vs "1.14.28").
+func formatOpencodeLabel(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "opencode"
+	}
+	lower := strings.ToLower(raw)
+	if lower == "opencode" || strings.HasPrefix(lower, "opencode ") {
+		return raw
+	}
+	return "opencode " + raw
+}
+
+// opencodeConfigArgs returns the command that prints bin's parsed config without starting MCP servers.
+// opencode 2 needs --standalone so a running background service with an older view is not queried.
 func opencodeConfigArgs(major int) []string {
 	if major >= 2 {
 		return []string{"debug", "config", "--standalone"}
@@ -158,28 +186,82 @@ func opencodeConfigArgs(major int) []string {
 	return []string{"debug", "config"}
 }
 
-// verifyOpencodeReaders checks that every opencode in bins parses the global config and sees the server.
-func verifyOpencodeReaders(ctx context.Context, env Env, dir string, bins []string) error {
-	for _, bin := range bins {
-		major, ver := opencodeMajor(ctx, env, dir, bin)
-		res, err := env.runCommand(ctx, dir, bin, opencodeConfigArgs(major))
-		if err != nil {
-			return fmt.Errorf("could not check the config with opencode at %s: %w", bin, err)
+func opencodeVersionSupported(major, minor int, ok bool) bool {
+	if !ok {
+		return false
+	}
+	return major > opencodeMinMajor || (major == opencodeMinMajor && minor >= opencodeMinMinor)
+}
+
+// verifyOpencodeReaders verifies the active opencode binary (bins[0]) as a hard gate and checks any
+// secondary installs (bins[1:]) as non-fatal warnings. Incompatible secondary installs (< 2.3 or
+// unreadable --version) are reported via --version only and never run debug config.
+func verifyOpencodeReaders(ctx context.Context, env Env, dir string, bins []string) (warnings []string, err error) {
+	if len(bins) == 0 {
+		return nil, nil
+	}
+
+	activeBin := bins[0]
+	activeMajor, _, activeRaw, _ := opencodeVersion(ctx, env, dir, activeBin)
+	activeLabel := formatOpencodeLabel(activeRaw)
+
+	res, runErr := env.runCommand(ctx, dir, activeBin, opencodeConfigArgs(activeMajor))
+	if runErr != nil {
+		return nil, fmt.Errorf("could not check the config with opencode at %s: %w", activeBin, runErr)
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("%s at %s cannot read the opencode config (%s); upgrade or remove that opencode and run %s setup again",
+			activeLabel, activeBin, firstLines(res.Stdout+"\n"+res.Stderr, 2), brand.BinaryName)
+	}
+	found, listErr := opencodeListsServer(res)
+	if listErr != nil {
+		return nil, fmt.Errorf("%s at %s printed a config setup cannot read: %w", activeLabel, activeBin, listErr)
+	}
+	if !found {
+		return nil, fmt.Errorf("%s at %s does not see %s in the opencode config", activeLabel, activeBin, setupServerName)
+	}
+
+	for _, secBin := range bins[1:] {
+		secMajor, secMinor, secRaw, secOK := opencodeVersion(ctx, env, dir, secBin)
+		secLabel := formatOpencodeLabel(secRaw)
+		if !opencodeVersionSupported(secMajor, secMinor, secOK) {
+			warnings = append(warnings, fmt.Sprintf(
+				"older %s at %s cannot read opencode 2.x config (%s at %s is verified); upgrade or remove the older copy",
+				secLabel, secBin, activeLabel, activeBin,
+			))
+			continue
 		}
-		label := strings.TrimSpace("opencode " + ver)
-		if res.ExitCode != 0 {
-			return fmt.Errorf("%s at %s cannot read the opencode config (%s); upgrade or remove that opencode and run %s setup again",
-				label, bin, firstLines(res.Stdout+res.Stderr, 2), brand.BinaryName)
+		secRes, secErr := env.runCommand(ctx, dir, secBin, opencodeConfigArgs(secMajor))
+		if secErr != nil {
+			warnings = append(warnings, fmt.Sprintf(
+				"could not check the opencode config with secondary %s at %s (%s); %s at %s is verified",
+				secLabel, secBin, stripANSI(secErr.Error()), activeLabel, activeBin,
+			))
+			continue
 		}
-		found, err := opencodeListsServer(res)
-		if err != nil {
-			return fmt.Errorf("%s at %s printed a config setup cannot read: %w", label, bin, err)
+		if secRes.ExitCode != 0 {
+			warnings = append(warnings, fmt.Sprintf(
+				"secondary %s at %s cannot read the opencode config (%s); %s at %s is verified",
+				secLabel, secBin, firstLines(secRes.Stdout+"\n"+secRes.Stderr, 2), activeLabel, activeBin,
+			))
+			continue
 		}
-		if !found {
-			return fmt.Errorf("%s at %s does not see %s in the opencode config", label, bin, setupServerName)
+		secFound, secListErr := opencodeListsServer(secRes)
+		if secListErr != nil {
+			warnings = append(warnings, fmt.Sprintf(
+				"secondary %s at %s printed a config setup cannot read (%s); %s at %s is verified",
+				secLabel, secBin, stripANSI(secListErr.Error()), activeLabel, activeBin,
+			))
+			continue
+		}
+		if !secFound {
+			warnings = append(warnings, fmt.Sprintf(
+				"secondary %s at %s does not see %s in the opencode config (%s at %s is verified)",
+				secLabel, secBin, setupServerName, activeLabel, activeBin,
+			))
 		}
 	}
-	return nil
+	return warnings, nil
 }
 
 // opencodeListsServer reports whether "opencode debug config" output lists the server, under mcp.servers (opencode 2)
@@ -203,7 +285,7 @@ func opencodeListsServer(res CommandResult) (bool, error) {
 		}
 		return false
 	}
-	out := strings.TrimSpace(res.Stdout)
+	out := strings.TrimSpace(stripANSI(res.Stdout))
 	if strings.HasPrefix(out, "[") {
 		var sources []struct {
 			Info mcpHolder `json:"info"`

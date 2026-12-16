@@ -245,8 +245,9 @@ type setupPlan struct {
 }
 
 type setupStep struct {
-	show string
-	run  func(ctx context.Context) error
+	show    string
+	run     func(ctx context.Context) error
+	runWarn func(ctx context.Context) ([]string, error)
 }
 
 type setupRun struct {
@@ -653,7 +654,7 @@ func applySetupPlans(ctx context.Context, plans []setupPlan, undo bool, stdout, 
 		if p.state != setupChange {
 			continue
 		}
-		err := runSetupSteps(ctx, p.steps)
+		warnings, err := runSetupSteps(ctx, p.steps)
 		skip, skipped := errors.AsType[*setupSkip](err)
 		switch {
 		case skipped:
@@ -671,8 +672,14 @@ func applySetupPlans(ctx context.Context, plans []setupPlan, undo bool, stdout, 
 			_, _ = fmt.Fprintf(stdout, "%s: removed\n", p.label)
 		case p.verb == "update":
 			_, _ = fmt.Fprintf(stdout, "%s: updated\n", p.label)
+			for _, w := range warnings {
+				_, _ = fmt.Fprintf(stdout, "    note: %s\n", w)
+			}
 		default:
 			_, _ = fmt.Fprintf(stdout, "%s: added\n", p.label)
+			for _, w := range warnings {
+				_, _ = fmt.Fprintf(stdout, "    note: %s\n", w)
+			}
 		}
 	}
 	return failures
@@ -898,7 +905,7 @@ func (r setupRun) planTool(tool setupTool) setupPlan {
 		}
 		p.state, p.verb = setupChange, "remove"
 		p.detail = note
-		p.steps = []setupStep{r.commandStep(tool, bin, "remove", tool.removeArgs)}
+		p.steps = []setupStep{r.commandStep(tool, h, bin, "remove", tool.removeArgs)}
 		return p
 	}
 	if user != nil {
@@ -962,7 +969,7 @@ func (r setupRun) planRegistered(tool setupTool, h *harnesscan.Harness, bin stri
 // addSteps returns the steps that add the server with tool: its add command and, for a tool that needs it, the variables
 // that the entry passes on to the server.
 func (r setupRun) addSteps(tool setupTool, h *harnesscan.Harness, bin string) []setupStep {
-	steps := []setupStep{r.commandStep(tool, bin, "add", r.toolAddArgs(tool))}
+	steps := []setupStep{r.commandStep(tool, h, bin, "add", r.toolAddArgs(tool))}
 	if tool.forwardEnv {
 		steps = append(steps, r.forwardEnvStep(h))
 	}
@@ -976,7 +983,7 @@ func (r setupRun) repairSteps(tool setupTool, h *harnesscan.Harness, bin string)
 	if !tool.removeFirst || tool.removeArgs == nil {
 		return steps
 	}
-	remove := r.commandStep(tool, bin, "remove", tool.removeArgs)
+	remove := r.commandStep(tool, h, bin, "remove", tool.removeArgs)
 	return append([]setupStep{{
 		show: remove.show,
 		run: func(ctx context.Context) error {
@@ -1029,7 +1036,7 @@ func (r setupRun) planDry(tool setupTool, h *harnesscan.Harness, bin string) set
 		p.verb = "remove"
 	}
 	p.detail = "whether " + setupServerName + " is already registered is checked on a real run"
-	p.steps = []setupStep{r.commandStep(tool, bin, p.verb, args)}
+	p.steps = []setupStep{r.commandStep(tool, h, bin, p.verb, args)}
 	if tool.forwardEnv && !r.undo {
 		p.steps = append(p.steps, r.forwardEnvStep(h))
 	}
@@ -1119,9 +1126,9 @@ func removeSetupFolder(stderr io.Writer, dir string) {
 	}
 }
 
-func (r setupRun) commandStep(tool setupTool, bin, verb string, args []string) setupStep {
+func (r setupRun) commandStep(tool setupTool, h *harnesscan.Harness, bin, verb string, args []string) setupStep {
 	if verb == "add" && tool.verifiedAdd {
-		return r.verifiedAddStep(tool, bin, args)
+		return r.verifiedAddStep(tool, h, bin, args)
 	}
 	return setupStep{
 		show: quoteCommand(append([]string{tool.bin}, args...)),
@@ -1145,31 +1152,37 @@ func (r setupRun) commandStep(tool setupTool, bin, verb string, args []string) s
 	}
 }
 
-// verifiedAddStep runs "add" for a tool whose config other installed copies also read (opencode). It snapshots the
-// global config files, runs the add, checks the result with every copy of the tool on the machine, and restores the
-// files when the add fails or a copy cannot read the result.
-func (r setupRun) verifiedAddStep(tool setupTool, bin string, args []string) setupStep {
+// verifiedAddStep runs "add" for a tool whose global config is verified post-add (opencode). It snapshots the
+// global config files, runs the add with the active binary, checks the result with the active binary as a hard
+// gate (restoring the snapshotted files on failure), and reports incompatible or failing secondary installs as
+// non-fatal warnings without rolling back the verified active install.
+func (r setupRun) verifiedAddStep(tool setupTool, h *harnesscan.Harness, bin string, args []string) setupStep {
 	plain := setupStep{show: quoteCommand(append([]string{tool.bin}, args...))}
-	plain.run = func(ctx context.Context) error {
+	plain.runWarn = func(ctx context.Context) ([]string, error) {
 		files := opencodeConfigFiles(r.env)
 		snaps, err := snapshotFiles(files)
 		if err != nil {
-			return fmt.Errorf("back up the %s config before adding: %w", tool.bin, err)
+			return nil, fmt.Errorf("back up the %s config before adding: %w", tool.bin, err)
 		}
 		res, err := r.env.runCommand(ctx, r.isolated, bin, args)
 		if err == nil && res.ExitCode != 0 {
 			err = res.describe(fmt.Sprintf("%s exited with status %d", tool.bin, res.ExitCode))
 		}
+		var warnings []string
 		if err == nil {
-			err = verifyOpencodeReaders(ctx, r.env, r.isolated, opencodeBinaries(r.env, bin))
+			var scanned []harnesscan.Binary
+			if h != nil {
+				scanned = h.Binaries
+			}
+			warnings, err = verifyOpencodeReaders(ctx, r.env, r.isolated, opencodeBinaries(r.env, bin, scanned))
 		}
 		if err == nil {
-			return nil
+			return warnings, nil
 		}
 		if rerr := restoreFiles(snaps); rerr != nil {
-			return errors.Join(err, fmt.Errorf("restoring the %s config also failed: %w", tool.bin, rerr))
+			return nil, errors.Join(err, fmt.Errorf("restoring the %s config also failed: %w", tool.bin, rerr))
 		}
-		return fmt.Errorf("%w (setup restored the previous %s config)", err, tool.bin)
+		return nil, fmt.Errorf("%w (setup restored the previous %s config)", err, tool.bin)
 	}
 	return plain
 }
@@ -1203,13 +1216,22 @@ func (r setupRun) cursorStep(file cursorMCPFile, entry map[string]any) setupStep
 	}
 }
 
-func runSetupSteps(ctx context.Context, steps []setupStep) error {
+func runSetupSteps(ctx context.Context, steps []setupStep) ([]string, error) {
+	var warnings []string
 	for _, step := range steps {
+		if step.runWarn != nil {
+			ws, err := step.runWarn(ctx)
+			warnings = append(warnings, ws...)
+			if err != nil {
+				return warnings, err
+			}
+			continue
+		}
 		if err := step.run(ctx); err != nil {
-			return err
+			return warnings, err
 		}
 	}
-	return nil
+	return warnings, nil
 }
 
 func countSetupState(plans []setupPlan, state setupState) int {
