@@ -1334,7 +1334,7 @@ func TestPipelineStormHitsBlockedDDGOnceAndRescues(t *testing.T) {
 func TestPipelineBackedUpSoloTierBReservesRescueBudget(t *testing.T) {
 	t.Parallel()
 
-	t.Run("solo backed-up mwmbl with ddg in cooldown caps primary dispatch and rescues cleanly", func(t *testing.T) {
+	t.Run("solo backed-up mwmbl with ddg in cooldown reserves rescueCap and shields mwmbl breaker", func(t *testing.T) {
 		now := time.Unix(1_700_000_000, 0)
 		realSched := scheduler.New(12, 16, 2,
 			scheduler.WithNow(func() time.Time { return now }),
@@ -1375,16 +1375,14 @@ func TestPipelineBackedUpSoloTierBReservesRescueBudget(t *testing.T) {
 
 		p := New(config.Default(), []engine.Engine{ddg, mwmbl, hn, gh}, fakeNorm{}, nil, realSched, &fakeMetrics{}, nil)
 		realSched.RegisterPolicy("mwmbl", engine.RateLimitPolicy{MaxConcurrency: 1, RequestsPerSecond: 1, Burst: 1})
-		p.tailCfg.rescueCap = 200 * time.Millisecond
-		p.tailCfg.degradedTierBC = 60 * time.Millisecond
+		p.tailCfg.rescueCap = 300 * time.Millisecond
 
-		start := time.Now()
+		// TimeoutMs=1000 reserves 300ms for rescue -> primaryCtx expires at ~700ms, leaving 300ms for hn+github!
 		res, err := p.Search(context.Background(), engine.Query{
 			Query:     "pi-mcp-adapter",
 			Vertical:  engine.VerticalAuto,
 			TimeoutMs: 1000,
 		})
-		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("Search error: %v", err)
 		}
@@ -1394,11 +1392,49 @@ func TestPipelineBackedUpSoloTierBReservesRescueBudget(t *testing.T) {
 		if !strings.Contains(res.Routing.Reason, "degraded Tier-A rescue") {
 			t.Fatalf("Routing.Reason = %q, want degraded Tier-A rescue", res.Routing.Reason)
 		}
-		if elapsed > 600*time.Millisecond {
-			t.Fatalf("Search took %v, expected prompt degraded Tier-B cap + rescue", elapsed)
-		}
+		// Repeated primaryCtx headroom cutoffs must not unfairly open mwmbl's breaker.
 		if ci := realSched.Circuit("mwmbl"); ci.State != "closed" {
-			t.Fatalf("mwmbl circuit after soft tail cutoff = %+v, want closed", ci)
+			t.Fatalf("mwmbl circuit after primary headroom cutoff = %+v, want closed", ci)
+		}
+	})
+
+	t.Run("bounded rescueCtx timeout never trips healthy Tier-A circuit breaker", func(t *testing.T) {
+		realSched := scheduler.New(12, 16, 2)
+		realSched.RecordOutcome("ddg", engine.StatusBlocked, 0)
+
+		ddg := &fakeEngine{id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true}
+		mwmbl := &fakeEngine{
+			id: "mwmbl", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{Status: engine.StatusEmpty}
+			},
+		}
+		hnSlow := &fakeEngine{
+			id: "hn", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalDiscussions}, searchOK: true, enabled: true,
+			searchFn: func(ctx context.Context, _ engine.Query) engine.Response {
+				select {
+				case <-ctx.Done():
+					return engine.Response{Status: engine.StatusTimeout, Reason: ctx.Err().Error()}
+				case <-time.After(2 * time.Second):
+					return engine.Response{Status: engine.StatusOK}
+				}
+			},
+		}
+
+		p := New(config.Default(), []engine.Engine{ddg, mwmbl, hnSlow}, fakeNorm{}, nil, realSched, &fakeMetrics{}, nil)
+		p.tailCfg.rescueCap = 30 * time.Millisecond
+
+		for i := range 4 {
+			if _, err := p.Search(context.Background(), engine.Query{
+				Query:     fmt.Sprintf("rescue slow query %d", i),
+				Vertical:  engine.VerticalAuto,
+				TimeoutMs: 2000,
+			}); err != nil {
+				t.Fatalf("Search %d error: %v", i, err)
+			}
+		}
+		if ci := realSched.Circuit("hn"); ci.State != "closed" {
+			t.Fatalf("hn circuit after bounded rescueCtx timeouts = %+v, want closed", ci)
 		}
 	})
 
@@ -1422,7 +1458,7 @@ func TestPipelineBackedUpSoloTierBReservesRescueBudget(t *testing.T) {
 				select {
 				case <-ctx.Done():
 					return engine.Response{Status: engine.StatusTimeout, Reason: ctx.Err().Error()}
-				case <-time.After(40 * time.Millisecond):
+				case <-time.After(90 * time.Millisecond):
 					return engine.Response{Status: engine.StatusEmpty}
 				}
 			},
@@ -1448,11 +1484,10 @@ func TestPipelineBackedUpSoloTierBReservesRescueBudget(t *testing.T) {
 
 		p := New(config.Default(), []engine.Engine{ddg, mwmbl, hn, gh}, fakeNorm{}, nil, realSched, &fakeMetrics{}, nil)
 		realSched.RegisterPolicy("ddg", engine.RateLimitPolicy{MaxConcurrency: 1, RequestsPerSecond: 0.5, Burst: 1})
-		// Serialized mwmbl queue (10 queries * 40ms = 400ms > 80ms degraded cap) forces later queries into queue starvation without rescue budget reservation.
+		// Serialized mwmbl queue (10 queries * 90ms = 900ms > 700ms primaryCtx) forces tail queries to cut over cleanly to reserved 300ms rescue budget.
 		realSched.RegisterPolicy("mwmbl", engine.RateLimitPolicy{MaxConcurrency: 1, RequestsPerSecond: 100, Burst: 10})
 		realSched.RegisterPolicy("hn", engine.RateLimitPolicy{MaxConcurrency: 3, RequestsPerSecond: 50, Burst: 5})
 		p.tailCfg.rescueCap = 300 * time.Millisecond
-		p.tailCfg.degradedTierBC = 80 * time.Millisecond
 
 		var wg sync.WaitGroup
 		errs := make(chan error, 10)
@@ -1481,6 +1516,12 @@ func TestPipelineBackedUpSoloTierBReservesRescueBudget(t *testing.T) {
 		}
 		if got := ddgHits.Load(); got != 1 {
 			t.Fatalf("ddg upstream calls = %d, want 1", got)
+		}
+		if ci := realSched.Circuit("mwmbl"); ci.State != "closed" {
+			t.Fatalf("mwmbl circuit after storm = %+v, want closed", ci)
+		}
+		if ci := realSched.Circuit("hn"); ci.State != "closed" {
+			t.Fatalf("hn circuit after storm = %+v, want closed", ci)
 		}
 	})
 }
