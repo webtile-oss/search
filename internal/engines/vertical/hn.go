@@ -3,7 +3,9 @@ package vertical
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,11 +19,15 @@ const hnHost = "hn.algolia.com"
 // HN implements the Tier A Hacker News Algolia search engine.
 type HN struct {
 	base baseConfig
+	now  func() time.Time
 }
 
 // NewHN constructs an HN engine.
 func NewHN(doer engine.HTTPDoer, cfg config.Config) *HN {
-	return &HN{base: newBaseConfig(doer, cfg)}
+	return &HN{
+		base: newBaseConfig(doer, cfg),
+		now:  time.Now,
+	}
 }
 
 // ID returns "hn".
@@ -30,8 +36,10 @@ func (h *HN) ID() string { return "hn" }
 // Tier returns TierA.
 func (h *HN) Tier() engine.Tier { return engine.TierA }
 
-// Verticals returns discussions.
-func (h *HN) Verticals() []engine.Vertical { return []engine.Vertical{engine.VerticalDiscussions} }
+// Verticals returns discussions and news.
+func (h *HN) Verticals() []engine.Vertical {
+	return []engine.Vertical{engine.VerticalDiscussions, engine.VerticalNews}
+}
 
 // SupportsSearch returns true.
 func (h *HN) SupportsSearch() bool { return true }
@@ -59,7 +67,7 @@ func (h *HN) RatePolicy() engine.RateLimitPolicy {
 	return engine.RateLimitPolicy{MaxConcurrency: 3, RequestsPerSecond: 5.0, Burst: 5}
 }
 
-// Search queries https://hn.algolia.com/api/v1/search.
+// Search queries Algolia's HN Search API (/api/v1/search or /api/v1/search_by_date for fresh news/recency queries).
 func (h *HN) Search(ctx context.Context, q engine.Query) engine.Response {
 	ctx, cancel := withRequestTimeout(ctx, q.TimeoutMs)
 	defer cancel()
@@ -68,14 +76,35 @@ func (h *HN) Search(ctx context.Context, q engine.Query) engine.Response {
 	if queryStr == "" {
 		return engine.Response{Status: engine.StatusError, Reason: "empty query"}
 	}
+	now := time.Now()
+	if h.now != nil {
+		now = h.now()
+	}
+
 	maxRes := normalizeMaxResults(q.MaxResults)
+	isNews := q.Vertical == engine.VerticalNews
+	useDateEndpoint := isNews || q.TimeRange == engine.TimeRangeDay || q.TimeRange == engine.TimeRangeWeek
+
+	fetchLimit := maxRes
+	if useDateEndpoint {
+		fetchLimit = min(max(maxRes*2, 20), 50)
+	}
+
 	params := url.Values{}
 	params.Set("query", queryStr)
-	params.Set("hitsPerPage", strconv.Itoa(maxRes))
-	if cutoff, ok := timeRangeCutoff(q.TimeRange, time.Now()); ok {
+	params.Set("hitsPerPage", strconv.Itoa(fetchLimit))
+	if isNews {
+		params.Set("tags", "story")
+	}
+	if cutoff, ok := timeRangeCutoff(q.TimeRange, now); ok {
 		params.Set("numericFilters", "created_at_i>"+strconv.FormatInt(cutoff.Unix(), 10))
 	}
-	reqURL := "https://" + hnHost + "/api/v1/search?" + params.Encode()
+
+	endpoint := "/api/v1/search"
+	if useDateEndpoint {
+		endpoint = "/api/v1/search_by_date"
+	}
+	reqURL := "https://" + hnHost + endpoint + "?" + params.Encode()
 
 	resp, status, reason, dur := doGet(ctx, h.base.doer, reqURL, []string{hnHost}, h.base.defaultHeaders("application/json"), 0, false)
 	if status != engine.StatusOK {
@@ -98,6 +127,7 @@ func (h *HN) Search(ctx context.Context, q engine.Query) engine.Response {
 			Points      int    `json:"points"`
 			NumComments int    `json:"num_comments"`
 			CreatedAt   string `json:"created_at"`
+			CreatedAtI  int64  `json:"created_at_i"`
 		} `json:"hits"`
 	}
 	if err := decodeJSONObject(resp.Body, &payload); err != nil {
@@ -107,9 +137,19 @@ func (h *HN) Search(ctx context.Context, q engine.Query) engine.Response {
 		return engine.Response{Status: engine.StatusEmpty, Duration: dur}
 	}
 
-	hits := make([]engine.RawHit, 0, min(len(payload.Hits), maxRes))
+	hitVertical := engine.VerticalDiscussions
+	if isNews {
+		hitVertical = engine.VerticalNews
+	}
+
+	type scoredHNHit struct {
+		hit   engine.RawHit
+		score float64
+	}
+	queryTokens := hnQueryTokens(queryStr)
+	candidates := make([]scoredHNHit, 0, len(payload.Hits))
 	for _, item := range payload.Hits {
-		if len(hits) >= maxRes {
+		if !useDateEndpoint && len(candidates) >= maxRes {
 			break
 		}
 		title := collapseWhitespace(item.Title)
@@ -147,12 +187,13 @@ func (h *HN) Search(ctx context.Context, q engine.Query) engine.Response {
 			snippet = meta + " — " + body
 		}
 
-		hits = append(hits, engine.RawHit{
+		publishedAt, publishedTime := normalizeHNPublishedAt(item.CreatedAt, item.CreatedAtI)
+		rawHit := engine.RawHit{
 			URL:         hitURL,
 			Title:       title,
 			Snippet:     truncateText(snippet, q.MaxSnippetChars),
-			PublishedAt: item.CreatedAt,
-			Vertical:    engine.VerticalDiscussions,
+			PublishedAt: publishedAt,
+			Vertical:    hitVertical,
 			Attribution: "Hacker News via Algolia",
 			Structured: map[string]any{
 				"objectId":    item.ObjectID,
@@ -161,10 +202,88 @@ func (h *HN) Search(ctx context.Context, q engine.Query) engine.Response {
 				"points":      item.Points,
 				"numComments": item.NumComments,
 			},
-		})
+		}
+
+		var score float64
+		if useDateEndpoint {
+			score = scoreHNDateHit(title, item.Points, item.NumComments, publishedTime, now, queryTokens)
+		}
+		candidates = append(candidates, scoredHNHit{hit: rawHit, score: score})
 	}
-	if len(hits) == 0 {
+	if len(candidates) == 0 {
 		return engine.Response{Status: engine.StatusEmpty, Duration: dur}
 	}
+
+	if useDateEndpoint && len(candidates) > 1 {
+		sort.SliceStable(candidates, func(i, j int) bool {
+			return candidates[i].score > candidates[j].score
+		})
+	}
+
+	limit := min(len(candidates), maxRes)
+	hits := make([]engine.RawHit, 0, limit)
+	for i := 0; i < limit; i++ {
+		hits = append(hits, candidates[i].hit)
+	}
 	return engine.Response{Status: engine.StatusOK, Hits: hits, Duration: dur}
+}
+
+func normalizeHNPublishedAt(createdAt string, createdAtI int64) (string, time.Time) {
+	raw := strings.TrimSpace(createdAt)
+	if raw != "" {
+		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			u := t.UTC()
+			return u.Format(time.RFC3339), u
+		}
+	}
+	if createdAtI > 0 {
+		u := time.Unix(createdAtI, 0).UTC()
+		return u.Format(time.RFC3339), u
+	}
+	return raw, time.Time{}
+}
+
+func hnQueryTokens(q string) []string {
+	fields := strings.Fields(strings.ToLower(q))
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		tok := strings.Trim(f, "\"'`,.;:!?()[]{}")
+		if len(tok) < 2 {
+			continue
+		}
+		if _, ok := seen[tok]; ok {
+			continue
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func scoreHNDateHit(title string, points, numComments int, publishedAt, now time.Time, queryTokens []string) float64 {
+	recency := 0.5
+	if !publishedAt.IsZero() {
+		ageDays := now.UTC().Sub(publishedAt.UTC()).Hours() / 24.0
+		if ageDays < 0 {
+			ageDays = 0
+		}
+		recency = 1.0 / (1.0 + ageDays/14.0)
+	}
+	signal := max(points, 0)
+	comments := max(numComments, 0)
+	engagement := 1.0 + 0.35*math.Log1p(float64(signal)+0.5*float64(comments))
+
+	titleBoost := 1.0
+	if len(queryTokens) > 0 {
+		lowerTitle := strings.ToLower(title)
+		matched := 0
+		for _, tok := range queryTokens {
+			if strings.Contains(lowerTitle, tok) {
+				matched++
+			}
+		}
+		titleBoost += 0.25 * (float64(matched) / float64(len(queryTokens)))
+	}
+	return recency * engagement * titleBoost
 }

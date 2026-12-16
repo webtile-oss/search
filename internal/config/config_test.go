@@ -350,3 +350,58 @@ func TestSaveConfigKeySymlinkedAncestorsAndDuplicateKeys(t *testing.T) {
 		t.Fatalf("SaveConfigKey created directory through symlinked ancestor")
 	}
 }
+
+func TestFeedsConfigValidationEnvAndFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	tomlBody := "feeds_path = \"" + filepath.ToSlash(filepath.Join(dir, "custom-feeds.toml")) + "\"\n" +
+		"enable_feeds = true\n" +
+		"feeds_pack = \"tech\"\n"
+	if err := os.WriteFile(cfgPath, []byte(tomlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("WEBTILE_SEARCH_CONFIG_FILE", cfgPath)
+	t.Setenv("WEBTILE_SEARCH_CREDENTIALS_FILE", filepath.Join(dir, "missing-creds.toml"))
+	loaded, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv with feeds config failed: %v", err)
+	}
+	if !loaded.EnableFeeds || loaded.FeedsPack != "tech" || !strings.HasSuffix(loaded.FeedsPath, "custom-feeds.toml") {
+		t.Fatalf("unexpected loaded feeds config: %+v", loaded)
+	}
+	if err := loaded.ValidateBase(); err != nil {
+		t.Fatalf("ValidateBase failed on valid feeds config: %v", err)
+	}
+
+	// Env overrides take precedence over config.toml.
+	envFeedsPath := filepath.Join(dir, "env-feeds.toml")
+	t.Setenv("WEBTILE_SEARCH_FEEDS_PATH", envFeedsPath)
+	t.Setenv("WEBTILE_SEARCH_ENABLE_FEEDS", "false")
+	t.Setenv("WEBTILE_SEARCH_FEEDS_PACK", "tech,world")
+	overridden, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv with feeds env overrides failed: %v", err)
+	}
+	if overridden.EnableFeeds || overridden.FeedsPack != "tech,world" || overridden.FeedsPath != envFeedsPath {
+		t.Fatalf("unexpected overridden feeds config: %+v", overridden)
+	}
+	if err := overridden.ValidateBase(); err != nil {
+		t.Fatalf("ValidateBase failed on tech,world pack: %v", err)
+	}
+
+	// Invalid feeds_pack must fail ValidateBase.
+	bad := Default()
+	bad.FeedsPack = "unknown-pack"
+	if err := bad.ValidateBase(); err == nil {
+		t.Fatal("expected ValidateBase to reject unknown feeds_pack")
+	}
+
+	// SecurityFingerprint reflects feeds configuration changes.
+	base := Default()
+	withPack := base
+	withPack.FeedsPack = "tech"
+	if base.SecurityFingerprint() == withPack.SecurityFingerprint() {
+		t.Fatal("changing FeedsPack must alter SecurityFingerprint")
+	}
+}
