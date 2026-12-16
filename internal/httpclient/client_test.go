@@ -186,6 +186,63 @@ func TestTierCPinnedSearXNGAndNoRedirectBYOK(t *testing.T) {
 	}
 }
 
+func TestTierCMultiInstancePinnedSearXNG(t *testing.T) {
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("instance-a"))
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("instance-b"))
+	}))
+	defer srvB.Close()
+
+	uA, _ := url.Parse(srvA.URL)
+	uB, _ := url.Parse(srvB.URL)
+	// Use localhost for the second URL to verify two distinct pinned host keys work simultaneously.
+	localhostURL := "http://localhost:" + uB.Port()
+
+	cfg := config.Default()
+	cfg.AllowPrivate = false
+	cfg.Credentials.SearXNGURLs = []string{srvA.URL, localhostURL}
+
+	c, err := New(cfg, nil, WithVersion("1.0.0"))
+	if err != nil {
+		t.Fatalf("New client failed: %v", err)
+	}
+	t.Cleanup(c.Close)
+
+	respA, err := c.Do(context.Background(), engine.HTTPRequest{
+		URL:          srvA.URL + "/search",
+		AllowedHosts: []string{uA.Hostname()},
+		PinnedHost:   true,
+		Tier:         engine.TierC,
+	})
+	if err != nil || string(respA.Body) != "instance-a" {
+		t.Fatalf("pinned instance A failed: resp=%q err=%v", respA.Body, err)
+	}
+
+	respB, err := c.Do(context.Background(), engine.HTTPRequest{
+		URL:          localhostURL + "/search",
+		AllowedHosts: []string{"localhost"},
+		PinnedHost:   true,
+		Tier:         engine.TierC,
+	})
+	if err != nil || string(respB.Body) != "instance-b" {
+		t.Fatalf("pinned instance B failed: resp=%q err=%v", respB.Body, err)
+	}
+
+	// Unconfigured host must be refused even when PinnedHost=true.
+	_, err = c.Do(context.Background(), engine.HTTPRequest{
+		URL:          "http://127.0.0.2:8888/search",
+		AllowedHosts: []string{"127.0.0.2"},
+		PinnedHost:   true,
+		Tier:         engine.TierC,
+	})
+	if code, ok := serr.CodeOf(err); !ok || code != serr.CodeSSRFBlocked {
+		t.Fatalf("unconfigured pinned host err = %v, want SSRF_BLOCKED", err)
+	}
+}
+
 func TestDecompressionAndBombProtection(t *testing.T) {
 	payload := []byte("hello compressed world")
 	bombPayload := bytes.Repeat([]byte("A"), 4096)

@@ -93,6 +93,11 @@ func registeredCommands() []commandSpec {
 			run:     runEgress,
 		},
 		{
+			name:    "searxng",
+			summary: "Initialize a hardened local self-hosted SearXNG Docker Compose bundle (init).",
+			run:     runSearXNG,
+		},
+		{
 			name:    "update",
 			summary: "Check for or install a SHA-256-verified release from GitHub.",
 			run:     runUpdate,
@@ -113,7 +118,7 @@ func registeredCommands() []commandSpec {
 func runHelp(_ context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, _ Runtime) int {
 	if len(args) > 0 {
 		switch args[0] {
-		case "search", "lookup", "engines", "serve", "mcp", "daemon", "setup", "doctor", "egress", "update", "version", "help":
+		case "search", "lookup", "engines", "serve", "mcp", "daemon", "setup", "doctor", "egress", "searxng", "update", "version", "help":
 			printUsage(stdout)
 			return ExitOK
 		default:

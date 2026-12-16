@@ -3,6 +3,7 @@ package fusion
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/urlnorm"
@@ -540,4 +541,291 @@ func topURLs(items []engine.ResultItem, limit int) []string {
 		out[i] = items[i].URL
 	}
 	return out
+}
+
+func TestFuseSearXNGUpstreamConsensusAndTierAMetadataPreservation(t *testing.T) {
+	norm := urlnorm.New()
+	refTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	opts := Options{ReferenceTime: refTime}
+
+	t.Run("multi-engine SearXNG consensus promotes corroborated hit over single-engine hit", func(t *testing.T) {
+		sets := []EngineHitSet{
+			{
+				EngineID: "searxng",
+				Tier:     engine.TierC,
+				Hits: []engine.RawHit{
+					{
+						URL:        "https://alpha.example.org/guide",
+						Title:      "Runner Cache Guide",
+						Snippet:    "Overview of runner cache layout.",
+						Structured: map[string]any{"upstreamEngines": []string{"bing"}, "upstreamCount": 1},
+					},
+					{
+						URL:        "https://beta.example.org/guide",
+						Title:      "Runner Cache Guide",
+						Snippet:    "Overview of runner cache layout.",
+						Structured: map[string]any{"upstreamEngines": []string{"brave", "bing", "duckduckgo", "qwant"}, "upstreamCount": 4},
+					},
+				},
+			},
+		}
+		res, err := FuseWithOptions(context.Background(), engine.Query{
+			Query:      "runner cache guide",
+			Vertical:   engine.VerticalWeb,
+			MaxResults: 5,
+		}, sets, norm, nil, opts)
+		if err != nil {
+			t.Fatalf("FuseWithOptions error: %v", err)
+		}
+		if len(res.Results) != 2 || res.Results[0].URL != "https://beta.example.org/guide" {
+			t.Fatalf("expected 4-engine consensus hit first, got %v", topURLs(res.Results, 2))
+		}
+	})
+
+	t.Run("SearXNG 4-engine consensus on tutorial still cannot beat official brand docs", func(t *testing.T) {
+		sets := []EngineHitSet{
+			{
+				EngineID: "searxng",
+				Tier:     engine.TierC,
+				Hits: []engine.RawHit{
+					{
+						URL:        "https://www.devopsschool.com/tutorials/github-actions-complete-tutorial-production-handbook/",
+						Title:      "GitHub Actions — Complete Tutorial & Production Handbook",
+						Snippet:    "Blacksmith GitHub Actions runner labels tutorial.",
+						Structured: map[string]any{"upstreamEngines": []string{"brave", "bing", "duckduckgo", "qwant"}, "upstreamCount": 4},
+					},
+					{
+						URL:        "https://docs.blacksmith.sh/blacksmith-runners/overview",
+						Title:      "Instance Types - Blacksmith",
+						Snippet:    "Configure runs-on runner labels for Blacksmith GitHub Actions runners.",
+						Structured: map[string]any{"upstreamEngines": []string{"brave"}, "upstreamCount": 1},
+					},
+				},
+			},
+		}
+		res, err := FuseWithOptions(context.Background(), engine.Query{
+			Query:      "Blacksmith GitHub Actions runner labels",
+			Vertical:   engine.VerticalAuto,
+			MaxResults: 5,
+		}, sets, norm, nil, opts)
+		if err != nil {
+			t.Fatalf("FuseWithOptions error: %v", err)
+		}
+		if len(res.Results) < 2 || res.Results[0].URL != "https://docs.blacksmith.sh/blacksmith-runners/overview" {
+			t.Fatalf("official docs must beat 4-engine tutorial consensus, got %v", topURLs(res.Results, 2))
+		}
+	})
+
+	t.Run("upstream consensus avoids double-counting direct ddg source", func(t *testing.T) {
+		sets := []EngineHitSet{
+			{
+				EngineID: "ddg",
+				Tier:     engine.TierB,
+				Hits: []engine.RawHit{
+					{URL: "https://dup.example.org/page", Title: "Page", Snippet: "Snippet"},
+					{URL: "https://multi.example.org/page", Title: "Page", Snippet: "Snippet"},
+				},
+			},
+			{
+				EngineID: "searxng",
+				Tier:     engine.TierC,
+				Hits: []engine.RawHit{
+					{
+						URL:        "https://dup.example.org/page",
+						Title:      "Page",
+						Snippet:    "Snippet",
+						Structured: map[string]any{"upstreamEngines": []string{"duckduckgo", "brave"}, "upstreamCount": 2},
+					},
+					{
+						URL:        "https://multi.example.org/page",
+						Title:      "Page",
+						Snippet:    "Snippet",
+						Structured: map[string]any{"upstreamEngines": []string{"duckduckgo", "brave", "bing"}, "upstreamCount": 3},
+					},
+				},
+			},
+		}
+		res, err := FuseWithOptions(context.Background(), engine.Query{
+			Query:      "page snippet",
+			Vertical:   engine.VerticalWeb,
+			MaxResults: 5,
+		}, sets, norm, nil, opts)
+		if err != nil {
+			t.Fatalf("FuseWithOptions error: %v", err)
+		}
+		if len(res.Results) != 2 || res.Results[0].URL != "https://multi.example.org/page" {
+			t.Fatalf("expected genuinely broader consensus hit first, got %v", topURLs(res.Results, 2))
+		}
+		// dup.example.org has only 1 novel upstream (brave) after deduping duckduckgo against ddg -> 0 extra bonus.
+		if bonus := computeUpstreamConsensusBonus(res.Results[1]); bonus != 0 {
+			t.Fatalf("expected 0 extra bonus after deduping ddg, got %.5f", bonus)
+		}
+		// multi.example.org has 2 novel upstreams (brave, bing) -> 1 extra step (0.004).
+		if bonus := computeUpstreamConsensusBonus(res.Results[0]); bonus != upstreamConsensusStep {
+			t.Fatalf("expected %.4f bonus, got %.5f", upstreamConsensusStep, bonus)
+		}
+	})
+
+	t.Run("mergeMetadata preserves SearXNG upstreamEngines and infobox alongside Tier A fields in either order", func(t *testing.T) {
+		tierAHit := EngineHitSet{
+			EngineID: "github",
+			Tier:     engine.TierA,
+			Hits: []engine.RawHit{
+				{
+					URL:        "https://github.com/org/tool",
+					Title:      "org/tool",
+					Snippet:    "Official GitHub repository.",
+					Structured: map[string]any{"stars": 900},
+				},
+			},
+		}
+		searxHit := EngineHitSet{
+			EngineID: "searxng",
+			Tier:     engine.TierC,
+			Hits: []engine.RawHit{
+				{
+					URL:     "https://github.com/org/tool",
+					Title:   "org/tool",
+					Snippet: "Repo via SearXNG.",
+					Structured: map[string]any{
+						"upstreamEngines": []string{"brave", "bing", "duckduckgo"},
+						"upstreamCount":   3,
+						"infobox":         map[string]any{"title": "Tool"},
+					},
+				},
+			},
+		}
+		for _, order := range [][]EngineHitSet{{searxHit, tierAHit}, {tierAHit, searxHit}} {
+			res, err := FuseWithOptions(context.Background(), engine.Query{
+				Query:      "org tool",
+				Vertical:   engine.VerticalAuto,
+				MaxResults: 5,
+			}, order, norm, nil, opts)
+			if err != nil || len(res.Results) != 1 {
+				t.Fatalf("FuseWithOptions failed: len=%d err=%v", len(res.Results), err)
+			}
+			st := res.Results[0].Structured
+			if st["stars"] != 900 {
+				t.Fatalf("Tier A structured stars lost: %#v", st)
+			}
+			if st["upstreamCount"] != 3 {
+				t.Fatalf("SearXNG upstreamCount lost during Tier A merge: %#v", st)
+			}
+			if _, ok := st["infobox"]; !ok {
+				t.Fatalf("SearXNG infobox lost during Tier A merge: %#v", st)
+			}
+		}
+	})
+}
+
+func TestFuseBoundedFreshnessScoring(t *testing.T) {
+	norm := urlnorm.New()
+	refTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	opts := Options{ReferenceTime: refTime}
+
+	t.Run("news vertical promotes fresh reporting over multi-year-old articles", func(t *testing.T) {
+		sets := []EngineHitSet{
+			{
+				EngineID: "searxng",
+				Tier:     engine.TierC,
+				Hits: []engine.RawHit{
+					{
+						URL:         "https://news.example.org/2023/launch",
+						Title:       "Mythos Release Coverage",
+						Snippet:     "Detailed coverage of Mythos launch.",
+						PublishedAt: "2023-06-10T09:00:00Z",
+						Vertical:    engine.VerticalNews,
+					},
+					{
+						URL:         "https://news.example.org/2026/launch",
+						Title:       "Mythos Release Coverage",
+						Snippet:     "Detailed coverage of Mythos launch.",
+						PublishedAt: "2026-12-15T09:00:00Z",
+						Vertical:    engine.VerticalNews,
+					},
+				},
+			},
+		}
+		res, err := FuseWithOptions(context.Background(), engine.Query{
+			Query:      "Mythos release coverage",
+			Vertical:   engine.VerticalNews,
+			TimeRange:  engine.TimeRangeWeek,
+			MaxResults: 5,
+		}, sets, norm, nil, opts)
+		if err != nil {
+			t.Fatalf("FuseWithOptions error: %v", err)
+		}
+		if len(res.Results) != 2 || res.Results[0].URL != "https://news.example.org/2026/launch" {
+			t.Fatalf("expected 2026 news article first, got %v", topURLs(res.Results, 2))
+		}
+	})
+
+	t.Run("evergreen official docs without PublishedAt still beat freshly dated third-party blog", func(t *testing.T) {
+		sets := []EngineHitSet{
+			{
+				EngineID: "searxng",
+				Tier:     engine.TierC,
+				Hits: []engine.RawHit{
+					{
+						URL:         "https://blog.thirdparty.example/2026/stripe-webhooks",
+						Title:       "Stripe Webhook Signature Verification",
+						Snippet:     "How to verify Stripe webhook signatures in production.",
+						PublishedAt: "2026-12-16T08:00:00Z",
+						Vertical:    engine.VerticalWeb,
+					},
+					{
+						URL:      "https://docs.stripe.com/webhooks/signatures",
+						Title:    "Verify webhook signatures",
+						Snippet:  "Check the Stripe-Signature header to verify Stripe webhook signatures.",
+						Vertical: engine.VerticalWeb,
+					},
+				},
+			},
+		}
+		res, err := FuseWithOptions(context.Background(), engine.Query{
+			Query:      "Stripe webhook signature verification",
+			Vertical:   engine.VerticalAuto,
+			MaxResults: 5,
+		}, sets, norm, nil, opts)
+		if err != nil {
+			t.Fatalf("FuseWithOptions error: %v", err)
+		}
+		if len(res.Results) != 2 || res.Results[0].URL != "https://docs.stripe.com/webhooks/signatures" {
+			t.Fatalf("evergreen official docs must beat freshly dated third-party blog, got %v", topURLs(res.Results, 2))
+		}
+	})
+
+	t.Run("explicit historical year query disables recency bias", func(t *testing.T) {
+		sets := []EngineHitSet{
+			{
+				EngineID: "searxng",
+				Tier:     engine.TierC,
+				Hits: []engine.RawHit{
+					{
+						URL:         "https://example.org/archive/2021-notes",
+						Title:       "2021 Release Notes",
+						Snippet:     "Official 2021 release notes.",
+						PublishedAt: "2021-05-01T00:00:00Z",
+					},
+					{
+						URL:         "https://example.org/archive/2026-recap",
+						Title:       "2021 Release Notes",
+						Snippet:     "Official 2021 release notes.",
+						PublishedAt: "2026-12-15T00:00:00Z",
+					},
+				},
+			},
+		}
+		res, err := FuseWithOptions(context.Background(), engine.Query{
+			Query:      "2021 release notes",
+			Vertical:   engine.VerticalWeb,
+			MaxResults: 5,
+		}, sets, norm, nil, opts)
+		if err != nil {
+			t.Fatalf("FuseWithOptions error: %v", err)
+		}
+		if len(res.Results) != 2 || res.Results[0].URL != "https://example.org/archive/2021-notes" {
+			t.Fatalf("explicit historical year query should keep rank-1 2021 hit first, got %v", topURLs(res.Results, 2))
+		}
+	})
 }

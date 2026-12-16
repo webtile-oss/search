@@ -98,6 +98,7 @@ webtile-search search "golang generics"
 webtile-search search --vertical papers "10.48550/arXiv.1706.03762"
 webtile-search lookup --ecosystem npm package zod
 webtile-search engines
+webtile-search searxng init
 webtile-search serve
 webtile-search doctor
 webtile-search daemon status   # or: daemon stop
@@ -131,6 +132,7 @@ A hardened systemd user unit is in [`deploy/webtile-search.service`](deploy/webt
 ## Documentation
 
 - [`docs/SPEC.md`](docs/SPEC.md): architecture, engine taxonomy, fusion, 3-state contracts, security, and verification gates
+- [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md): single-binary and self-hosted SearXNG deployment guide, multi-instance pools, local RSS/Atom feeds, and feature parity
 - [`docs/UNIFIED_INSTALL.md`](docs/UNIFIED_INSTALL.md): unified multi-product installer specification
 - [`SECURITY.md`](SECURITY.md): security model and vulnerability reporting
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): licensing rules, Go standards, and offline test workflow

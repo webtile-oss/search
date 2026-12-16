@@ -644,6 +644,9 @@ func scrubbedDaemonEnv(cfg config.Config) []string {
 	addCred("MARGINALIA_API_KEY", "marginalia", cfg.Credentials.MarginaliaAPIKey)
 	addCred("STACKAPPS_KEY", "stackexchange", cfg.Credentials.StackAppsKey)
 	addCred("SEARXNG_URL", "searxng", cfg.Credentials.SearXNGURL)
+	if len(cfg.Credentials.SearXNGURLs) > 0 {
+		addCred("SEARXNG_URLS", "searxng", strings.Join(cfg.Credentials.SearXNGURLs, ","))
+	}
 	addCred("KAGI_API_KEY", "kagi", cfg.Credentials.KagiAPIKey)
 	addCred("EXA_API_KEY", "exa", cfg.Credentials.ExaAPIKey)
 	addCred("TAVILY_API_KEY", "tavily", cfg.Credentials.TavilyAPIKey)
