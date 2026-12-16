@@ -221,6 +221,31 @@ func afterDashes(args []string) string {
 	return ""
 }
 
+// flagValue returns the argument following flag in args, or "" when absent.
+func flagValue(args []string, flag string) string {
+	for i := range len(args) - 1 {
+		if args[i] == flag {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+func (h *fakeHost) writePiEntryAt(path, command, exposure string) {
+	h.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		h.t.Fatal(err)
+	}
+	extra := ""
+	if exposure != "" {
+		extra = fmt.Sprintf(`,"exposure":%q`, exposure)
+	}
+	body := fmt.Sprintf(`{"mcpServers":{"webtile-search":{"command":%q,"args":["mcp"]%s}}}`, command, extra)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 func (h *fakeHost) runCommand(_ context.Context, dir, bin string, args, environ []string) (CommandResult, error) {
 	h.cmds = append(h.cmds, recordedCmd{dir: dir, bin: bin, args: append([]string(nil), args...), environ: append([]string(nil), environ...)})
 	tool := filepath.Base(bin)
@@ -240,7 +265,11 @@ func (h *fakeHost) runCommand(_ context.Context, dir, bin string, args, environ 
 		path := h.entryFileFor(tool, childGetenv)
 		switch args[1] {
 		case "add":
-			h.writeEntryAt(path, tool, afterDashes(args))
+			if tool == "pi" {
+				h.writePiEntryAt(path, afterDashes(args), flagValue(args, "--exposure"))
+			} else {
+				h.writeEntryAt(path, tool, afterDashes(args))
+			}
 			if tool == "agy" {
 				return CommandResult{Stdout: `Added MCP server "webtile-search" (stdio)` + "\n"}, nil
 			}
@@ -993,4 +1022,153 @@ func TestStripANSIAndRelayedCLIOutput(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("opencodeListsServer(ANSI) = (%v, %v), want (true, nil)", found, err)
 	}
+}
+
+func TestSetupPiAdapterExposurePolicy(t *testing.T) {
+	t.Parallel()
+
+	writePiSettings := func(t *testing.T, dir, content string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("adapter present defaults to --exposure direct without touching mcp-adapter.json and undo stays clean", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "pi")
+		piDir := filepath.Join(h.home, ".pi", "agent")
+		writePiSettings(t, piDir, `{"packages":["npm:pi-mcp-adapter@7.0.1"]}`)
+		adapterFile := filepath.Join(piDir, "mcp-adapter.json")
+		adapterOrig := "{\n  \"settings\": {\n    \"directTools\": false\n  }\n}\n"
+		if err := os.WriteFile(adapterFile, []byte(adapterOrig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Dry-run shows --exposure direct.
+		var dryOut, dryErr bytes.Buffer
+		if code := Run(context.Background(), Options{DryRun: true, Harness: "pi"}, h.env(), &dryOut, &dryErr); code != ExitOK {
+			t.Fatalf("dry-run code = %d, stderr=%s", code, dryErr.String())
+		}
+		if !strings.Contains(dryOut.String(), "--exposure direct") {
+			t.Fatalf("dry-run missing --exposure direct:\n%s", dryOut.String())
+		}
+
+		// Apply registers with --exposure direct.
+		var out, errOut bytes.Buffer
+		if code := Run(context.Background(), Options{Yes: true, Harness: "pi", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("apply code = %d, stdout=%s stderr=%s", code, out.String(), errOut.String())
+		}
+		if len(h.cmds) != 1 || flagValue(h.cmds[0].args, "--exposure") != "direct" {
+			t.Fatalf("expected pi mcp add with --exposure direct, got cmds=%+v", h.cmds)
+		}
+		gotAdapter, err := os.ReadFile(adapterFile) //nolint:gosec // test file
+		if err != nil || string(gotAdapter) != adapterOrig {
+			t.Fatalf("mcp-adapter.json was modified: got=%q err=%v", gotAdapter, err)
+		}
+
+		// Re-run is idempotent (no commands run) and scan suppresses false shadowed warning.
+		h.cmds = nil
+		out.Reset()
+		if code := Run(context.Background(), Options{Yes: true, Harness: "pi", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("rerun code = %d, stderr=%s", code, errOut.String())
+		}
+		if len(h.cmds) != 0 || !strings.Contains(out.String(), "Pi (pi): already added, not touched") {
+			t.Fatalf("expected idempotent rerun, cmds=%+v stdout=%s", h.cmds, out.String())
+		}
+		if piH := Scan(h.env()).Harness("pi"); piH == nil || !piH.PiMCPAdapterInstalled || len(reportedFindings(piH)) != 0 {
+			t.Fatalf("expected PiMCPAdapterInstalled=true and 0 warn/error findings after direct setup, got %+v", piH)
+		}
+
+		// Undo removes server cleanly and leaves mcp-adapter.json intact.
+		out.Reset()
+		if code := Run(context.Background(), Options{Yes: true, Undo: true, Harness: "pi"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("undo code = %d, stderr=%s", code, errOut.String())
+		}
+		if h.isRegistered("pi") {
+			t.Fatal("undo left webtile-search registered in Pi")
+		}
+		gotAdapter, err = os.ReadFile(adapterFile) //nolint:gosec // test file
+		if err != nil || string(gotAdapter) != adapterOrig {
+			t.Fatalf("undo touched mcp-adapter.json: got=%q err=%v", gotAdapter, err)
+		}
+	})
+
+	t.Run("adapter absent or excluded omits --exposure", func(t *testing.T) {
+		t.Parallel()
+		for _, settings := range []string{"", `{"packages":["-npm:pi-mcp-adapter@7.0.1"]}`} {
+			h := newFakeHost(t, "pi")
+			if settings != "" {
+				writePiSettings(t, filepath.Join(h.home, ".pi", "agent"), settings)
+			}
+			var out, errOut bytes.Buffer
+			if code := Run(context.Background(), Options{Yes: true, Harness: "pi", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
+				t.Fatalf("settings=%q code=%d stderr=%s", settings, code, errOut.String())
+			}
+			if len(h.cmds) != 1 || slices.Contains(h.cmds[0].args, "--exposure") {
+				t.Fatalf("settings=%q unexpectedly passed --exposure: %+v", settings, h.cmds)
+			}
+		}
+	})
+
+	t.Run("explicit --pi-exposure always overrides adapter default and updates existing entries on rerun", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "pi")
+		customPi := filepath.Join(h.home, "custom-pi")
+		h.envVars["PI_CODING_AGENT_DIR"] = customPi
+		writePiSettings(t, customPi, `{"packages":["npm:pi-mcp-adapter@7.0.1"]}`)
+
+		// Explicit codemode overrides adapter direct default.
+		var out, errOut bytes.Buffer
+		if code := Run(context.Background(), Options{Yes: true, Harness: "pi", PiExposure: "codemode", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("explicit codemode code = %d stderr=%s", code, errOut.String())
+		}
+		if len(h.cmds) != 1 || flagValue(h.cmds[0].args, "--exposure") != "codemode" {
+			t.Fatalf("expected --exposure codemode, got %+v", h.cmds)
+		}
+
+		// Re-run without --pi-exposure must NOT clobber explicit codemode choice.
+		h.cmds = nil
+		out.Reset()
+		if code := Run(context.Background(), Options{Yes: true, Harness: "pi", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("rerun without flag code = %d stderr=%s", code, errOut.String())
+		}
+		if len(h.cmds) != 0 || !strings.Contains(out.String(), "already added, not touched") {
+			t.Fatalf("rerun without flag clobbered explicit codemode choice: cmds=%+v stdout=%s", h.cmds, out.String())
+		}
+
+		// Explicit --pi-exposure deferred updates existing codemode entry cleanly.
+		out.Reset()
+		if code := Run(context.Background(), Options{Yes: true, Harness: "pi", PiExposure: "deferred", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("rerun with --pi-exposure deferred code = %d stderr=%s", code, errOut.String())
+		}
+		if len(h.cmds) != 1 || flagValue(h.cmds[0].args, "--exposure") != "deferred" {
+			t.Fatalf("expected update with --exposure deferred, got %+v", h.cmds)
+		}
+		if !strings.Contains(out.String(), "changing Pi exposure from codemode to deferred") || !strings.Contains(out.String(), "Pi (pi): updated") {
+			t.Fatalf("unexpected update output:\n%s", out.String())
+		}
+	})
+
+	t.Run("rerun without --pi-exposure upgrades legacy omitted exposure entry once when adapter is present", func(t *testing.T) {
+		t.Parallel()
+		h := newFakeHost(t, "pi")
+		piDir := filepath.Join(h.home, ".pi", "agent")
+		writePiSettings(t, piDir, `{"packages":["npm:pi-mcp-adapter@7.0.1"]}`)
+		h.writePiEntryAt(filepath.Join(piDir, "mcp.json"), h.exePath, "")
+
+		var out, errOut bytes.Buffer
+		if code := Run(context.Background(), Options{Yes: true, Harness: "pi", UpdateCheck: "off"}, h.env(), &out, &errOut); code != ExitOK {
+			t.Fatalf("upgrade code = %d stderr=%s", code, errOut.String())
+		}
+		if len(h.cmds) != 1 || flagValue(h.cmds[0].args, "--exposure") != "direct" {
+			t.Fatalf("expected upgrade to --exposure direct, got %+v", h.cmds)
+		}
+		if !strings.Contains(out.String(), "setting Pi exposure to direct for pi-mcp-adapter") || !strings.Contains(out.String(), "Pi (pi): updated") {
+			t.Fatalf("unexpected upgrade output:\n%s", out.String())
+		}
+	})
 }

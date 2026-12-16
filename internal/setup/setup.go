@@ -268,9 +268,27 @@ type setupRun struct {
 	isolated string
 }
 
+// piAdapterDefaultExposure is the Pi MCP exposure mode Search defaults to when pi-mcp-adapter is
+// detected in Pi's settings.json and --pi-exposure was not explicitly passed. Direct maps to
+// directTools: true so webtile-search tools are immediately callable without editing mcp-adapter.json.
+const piAdapterDefaultExposure = "direct"
+
+// effectivePiExposure returns the Pi --exposure value to pass to `pi mcp add`: explicit
+// --pi-exposure always wins; otherwise when pi-mcp-adapter is installed Search defaults to
+// "direct"; otherwise empty (Pi built-in codemode default).
+func (r setupRun) effectivePiExposure() string {
+	if r.piExposure != "" {
+		return r.piExposure
+	}
+	if h := r.scan.Harness("pi"); h != nil && h.PiMCPAdapterInstalled {
+		return piAdapterDefaultExposure
+	}
+	return ""
+}
+
 func (r setupRun) toolAddArgs(tool setupTool) []string {
 	if tool.name == "pi" {
-		return piAddArgsWithExposure(r.command, r.piExposure)
+		return piAddArgsWithExposure(r.command, r.effectivePiExposure())
 	}
 	return tool.addArgs(r.command)
 }
@@ -954,6 +972,24 @@ func (r setupRun) planRegistered(tool setupTool, h *harnesscan.Harness, bin stri
 		p.detail = withNote("the registered entry is replaced: "+reason, note)
 		p.steps = r.repairSteps(tool, h, bin)
 		return p
+	}
+	if tool.name == "pi" && !user.Disabled {
+		targetExposure := r.piExposure
+		if targetExposure == "" && h.PiMCPAdapterInstalled && user.Exposure == "" {
+			targetExposure = piAdapterDefaultExposure
+		}
+		if targetExposure != "" && !strings.EqualFold(user.Exposure, targetExposure) {
+			p.state, p.verb = setupChange, "update"
+			detail := "setting Pi exposure to " + targetExposure
+			if user.Exposure != "" {
+				detail = fmt.Sprintf("changing Pi exposure from %s to %s", user.Exposure, targetExposure)
+			} else if r.piExposure == "" && h.PiMCPAdapterInstalled {
+				detail = "setting Pi exposure to " + targetExposure + " for pi-mcp-adapter"
+			}
+			p.detail = withNote(detail, note)
+			p.steps = r.repairSteps(tool, h, bin)
+			return p
+		}
 	}
 	if missing := missingForwardedEnv(user); tool.forwardEnv && len(missing) > 0 && !user.Disabled {
 		p.state, p.verb = setupChange, "update"

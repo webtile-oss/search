@@ -743,7 +743,7 @@ func TestSetupSkillFileIsReadableByOthers(t *testing.T) {
 func TestSetupNotesReportWhatTheScanFound(t *testing.T) {
 	t.Parallel()
 	h := newFakeHost(t, "pi")
-	h.writeEntry("pi", h.exePath)
+	h.writePiEntryAt(h.entryFile("pi"), h.exePath, "direct")
 	writeTestFile(t, filepath.Join(h.home, ".pi", "agent", "settings.json"), `{"packages":["npm:pi-mcp-adapter@3.2.0"]}`)
 	_, stdout, _ := runSetup(t, h, Options{Harness: "pi", Yes: true, DryRun: false})
 	if !strings.Contains(stdout, "Pi (pi): already added, not touched\n    note: the pi-mcp-adapter package is installed") {
