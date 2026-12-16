@@ -52,6 +52,15 @@ Non-interactive examples for scripts and coding agents (update-check stays off u
 | `--add-to-path` / `--no-modify-path` | Controls login shell profile `PATH` updates. |
 | `--harness <csv>` / `--allow-root` | Forwarded to `<binary> setup` (`webtile-search` accepts both `grok` and `cursor` for multi-product compatibility). |
 
+### Exit Codes and Summary Output
+
+At the end of an install or setup run, the unified installer strips ANSI terminal escape codes from relayed `<binary> setup` output and prints a `Summary:` table of every selected product (`PRODUCT`, `INSTALL`, `SETUP`, plus per-harness columns when reported):
+
+- `0`: all selected binaries installed and verified, and setup succeeded (or skipped cleanly).
+- `1`: fatal install or uninstall failure (download, SHA-256 mismatch, extraction, or safety guard).
+- `2`: usage error (invalid or conflicting flags, unknown product, refused root/Administrator, or non-interactive uninstall without `--yes`).
+- `3`: partial setup failure (all selected binaries installed and verified cleanly, but one or more post-install `<binary> setup` steps exited non-zero).
+
 ---
 
 ## 3. Product Catalog Schema
