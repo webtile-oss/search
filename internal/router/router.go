@@ -10,8 +10,10 @@ import (
 )
 
 var (
-	doiPattern   = regexp.MustCompile(`(?i)\b10\.\d{4,9}/[^\s,;]+`)
-	arxivPattern = regexp.MustCompile(`(?i)\barxiv:\d{4}\.\d{4,5}(?:v\d+)?\b`)
+	doiPattern        = regexp.MustCompile(`(?i)\b10\.\d{4,9}/[^\s,;]+`)
+	arxivPattern      = regexp.MustCompile(`(?i)\barxiv:\d{4}\.\d{4,5}(?:v\d+)?\b`)
+	devSlugPattern    = regexp.MustCompile(`^[a-z0-9]+(?:[-_][a-z0-9]+)+$`)
+	versionTokPattern = regexp.MustCompile(`^v?\d+\.\d+(?:\.\d+)?$`)
 )
 
 // RouteResult describes the router selection along with short-circuit fallback and query normalization hints.
@@ -587,4 +589,114 @@ func isValidPkgToken(tok string) bool {
 		}
 	}
 	return true
+}
+
+// SelectTierARescue selects enabled, non-excluded, not-yet-selected Tier A engines
+// to rescue degraded Tier B web searches (hn, wikipedia, plus github for dev/tool queries).
+func SelectTierARescue(q engine.Query, all []engine.Engine, alreadySelected []string) []engine.Engine {
+	excluded := make(map[string]bool, len(q.ExcludeEngines))
+	for _, raw := range q.ExcludeEngines {
+		if id := strings.ToLower(strings.TrimSpace(raw)); id != "" {
+			excluded[id] = true
+		}
+	}
+	seen := make(map[string]bool, len(alreadySelected))
+	for _, raw := range alreadySelected {
+		if id := strings.ToLower(strings.TrimSpace(raw)); id != "" {
+			seen[id] = true
+		}
+	}
+
+	byID := make(map[string]engine.Engine, len(all))
+	for _, e := range all {
+		if e == nil || !e.SupportsSearch() || !e.Enabled() || e.Tier() != engine.TierA {
+			continue
+		}
+		byID[strings.ToLower(strings.TrimSpace(e.ID()))] = e
+	}
+
+	preferred := []string{"hn", "wikipedia"}
+	if IsCodeDevToolQuery(q.Query) {
+		preferred = append(preferred, "github")
+	}
+
+	var rescue []engine.Engine
+	for _, id := range preferred {
+		if excluded[id] || seen[id] {
+			continue
+		}
+		if e, ok := byID[id]; ok {
+			seen[id] = true
+			rescue = append(rescue, e)
+		}
+	}
+	return rescue
+}
+
+// IsCodeDevToolQuery reports whether query looks like a code, developer, CI/CD,
+// release, or technical tool query that benefits from GitHub during Tier A rescue.
+func IsCodeDevToolQuery(query string) bool {
+	v := detectHeuristicVertical(query)
+	if v == engine.VerticalCode || v == engine.VerticalPackages || v == engine.VerticalDocs {
+		return true
+	}
+
+	lower := " " + strings.ToLower(strings.TrimSpace(query)) + " "
+	if containsAny(lower, []string{
+		" ci/cd ", " cicd ", " ci cd ", " ci ", " cd ",
+		" runner ", " runners ", " actions ", " workflow ", " workflows ",
+		" cli ", " sdk ", " api ", " ide ", " mcp ", " adapter ",
+		" plugin ", " plugins ", " linter ", " bundler ", " runtime ",
+		" daemon ", " proxy ", " webhook ", " devops ", " terraform ",
+		" ansible ", " helm ", " nix ", " wasm ", " webassembly ",
+		" grpc ", " graphql ", " oauth ", " jwt ", " postgres ",
+		" sqlite ", " redis ", " valkey ", " searxng ", " linux ",
+		" macos ", " homebrew ", " brew ", " release notes ", " changelog ",
+		" hackathon ", " hackathons ", " devpost ", " open source ", " oss ",
+		" git ", " ssh ", " tls ", " http ", " json ", " yaml ", " toml ", " sql ",
+		" go ", " c++ ", " c# ", " java ", " zig ", " swift ", " kotlin ",
+		" ruby ", " php ", " elixir ", " bash ", " shell ", " dockerfile ",
+		" makefile ", " cmake ", " pnpm ", " yarn ", " bun ", " deno ",
+		" ruff ", " pytest ", " vitest ", " vite ", " react ", " nextjs ",
+		" next.js ", " svelte ", " tailwind ",
+	}) {
+		return true
+	}
+
+	for _, raw := range strings.Fields(strings.ToLower(query)) {
+		tok := strings.Trim(raw, "\"'`,;!?()[]{}")
+		if tok == "" {
+			continue
+		}
+		if versionTokPattern.MatchString(tok) {
+			return true
+		}
+		if devSlugPattern.MatchString(tok) && hasASCIILetter(tok) {
+			return true
+		}
+		if isOwnerRepoSlug(tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasASCIILetter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'z' {
+			return true
+		}
+	}
+	return false
+}
+
+func isOwnerRepoSlug(tok string) bool {
+	if strings.Contains(tok, "://") || strings.Count(tok, "/") != 1 {
+		return false
+	}
+	left, right, ok := strings.Cut(tok, "/")
+	if !ok || left == "" || right == "" {
+		return false
+	}
+	return hasASCIILetter(left) && hasASCIILetter(right) && isValidPkgToken(left) && isValidPkgToken(right)
 }

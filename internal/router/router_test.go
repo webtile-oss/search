@@ -229,3 +229,60 @@ func TestExtractDocsPackageHint(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectTierARescue(t *testing.T) {
+	all := sampleEngines()
+
+	t.Run("dev and tool queries include hn, wikipedia, and github", func(t *testing.T) {
+		for _, q := range []string{
+			"blacksmith cicd",
+			"pi-mcp-adapter",
+			"google antigravity ide",
+			"go 1.27 release notes",
+			"devpost hackathons devnetwork",
+			"webtile-oss/search",
+		} {
+			sel := SelectTierARescue(engine.Query{Query: q}, all, []string{"ddg", "mwmbl"})
+			got := make([]string, len(sel))
+			for i, e := range sel {
+				got[i] = e.ID()
+			}
+			if !slices.Equal(got, []string{"hn", "wikipedia", "github"}) {
+				t.Errorf("SelectTierARescue(%q) = %v, want [hn wikipedia github]", q, got)
+			}
+		}
+	})
+
+	t.Run("general queries include hn and wikipedia without consuming github quota", func(t *testing.T) {
+		for _, q := range []string{
+			"claude mythos",
+			"astra gpt",
+			"french revolution timeline",
+			"2026-12-16 weather forecast",
+		} {
+			sel := SelectTierARescue(engine.Query{Query: q}, all, []string{"ddg", "mwmbl"})
+			got := make([]string, len(sel))
+			for i, e := range sel {
+				got[i] = e.ID()
+			}
+			if !slices.Equal(got, []string{"hn", "wikipedia"}) {
+				t.Errorf("SelectTierARescue(%q) = %v, want [hn wikipedia]", q, got)
+			}
+		}
+	})
+
+	t.Run("respects ExcludeEngines and skips already-selected engines", func(t *testing.T) {
+		sel := SelectTierARescue(
+			engine.Query{Query: "blacksmith cicd", ExcludeEngines: []string{"wikipedia"}},
+			all,
+			[]string{"ddg", "github"},
+		)
+		got := make([]string, len(sel))
+		for i, e := range sel {
+			got[i] = e.ID()
+		}
+		if !slices.Equal(got, []string{"hn"}) {
+			t.Fatalf("SelectTierARescue with exclude+alreadySelected = %v, want [hn]", got)
+		}
+	})
+}

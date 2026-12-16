@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -700,7 +701,7 @@ func TestPipelineVerdictEmptyPlusFailLookupInvalidAndSpillParentSymlink(t *testi
 	now := time.Now()
 	_ = now
 	for range 3 {
-		realSched.RecordOutcome("npm", engine.StatusBlocked, 0)
+		realSched.RecordOutcome("npm", engine.StatusError, 0)
 	}
 	// Create scheduler with controllable clock so we can enter half_open cleanly.
 	clk := time.Unix(1_700_000_000, 0)
@@ -709,7 +710,7 @@ func TestPipelineVerdictEmptyPlusFailLookupInvalidAndSpillParentSymlink(t *testi
 		scheduler.WithJitter(func(base time.Duration) time.Duration { return base }),
 	)
 	for range 3 {
-		s2.RecordOutcome("npm", engine.StatusBlocked, 0)
+		s2.RecordOutcome("npm", engine.StatusError, 0)
 	}
 	clk = clk.Add(30 * time.Second) // now half_open
 
@@ -734,7 +735,7 @@ func TestPipelineVerdictEmptyPlusFailLookupInvalidAndSpillParentSymlink(t *testi
 	cancel()
 	ddgEng := &fakeEngine{id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true}
 	for range 3 {
-		s2.RecordOutcome("ddg", engine.StatusBlocked, 0)
+		s2.RecordOutcome("ddg", engine.StatusError, 0)
 	}
 	clk = clk.Add(30 * time.Second) // ddg now half_open
 	if ok, _ := s2.Allow("ddg"); !ok {
@@ -990,5 +991,342 @@ func TestPipelineBlacksmithRunnerLabelsOfflineFixture(t *testing.T) {
 	if res.Results[0].URL != "https://docs.blacksmith.sh/blacksmith-runners/overview" {
 		t.Fatalf("rank #1 = %q, want https://docs.blacksmith.sh/blacksmith-runners/overview (results=%+v)",
 			res.Results[0].URL, res.Results)
+	}
+}
+
+func TestPipelineDegradedWebTierARescue(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rescues degraded Tier B empty web query with hn, wikipedia, and github", func(t *testing.T) {
+		ddg := &fakeEngine{
+			id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{Status: engine.StatusBlocked, Reason: "HTTP 202 anomaly/block from DuckDuckGo"}
+			},
+		}
+		mwmbl := &fakeEngine{
+			id: "mwmbl", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{Status: engine.StatusEmpty, Reason: "no results"}
+			},
+		}
+		hn := &fakeEngine{
+			id: "hn", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalDiscussions}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{
+					Status: engine.StatusOK,
+					Hits:   []engine.RawHit{{URL: "https://docs.blacksmith.sh/overview", Title: "Blacksmith CI/CD Runners", Vertical: engine.VerticalDiscussions}},
+				}
+			},
+		}
+		wiki := &fakeEngine{
+			id: "wikipedia", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalReference}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{Status: engine.StatusEmpty}
+			},
+		}
+		gh := &fakeEngine{
+			id: "github", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalCode}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{
+					Status: engine.StatusOK,
+					Hits:   []engine.RawHit{{URL: "https://github.com/useblacksmith/setup-docker-builder", Title: "useblacksmith/setup-docker-builder", Vertical: engine.VerticalCode}},
+				}
+			},
+		}
+
+		p := New(config.Default(), []engine.Engine{ddg, mwmbl, hn, wiki, gh}, fakeNorm{}, nil, newFakeScheduler(), &fakeMetrics{}, nil)
+		res, err := p.Search(context.Background(), engine.Query{Query: "blacksmith cicd", Vertical: engine.VerticalAuto})
+		if err != nil {
+			t.Fatalf("Search error: %v", err)
+		}
+		if res.Status != engine.VerdictPartial {
+			t.Fatalf("Status = %q, want partial", res.Status)
+		}
+		if len(res.Results) != 2 {
+			t.Fatalf("len(Results) = %d, want 2 rescued hits (%+v)", len(res.Results), res.Results)
+		}
+		if !strings.Contains(res.Routing.Reason, "degraded Tier-A rescue") {
+			t.Fatalf("Routing.Reason = %q, want degraded Tier-A rescue suffix", res.Routing.Reason)
+		}
+		selSet := make(map[string]bool)
+		for _, id := range res.Routing.SelectedEngines {
+			selSet[id] = true
+		}
+		for _, want := range []string{"ddg", "mwmbl", "hn", "wikipedia", "github"} {
+			if !selSet[want] {
+				t.Fatalf("Routing.SelectedEngines = %v, missing %q", res.Routing.SelectedEngines, want)
+			}
+		}
+	})
+
+	t.Run("cooldown_skipped Tier B rescue still reports VerdictPartial and respects ExcludeEngines and cooldowns", func(t *testing.T) {
+		sched := newFakeScheduler()
+		sched.allowMap["ddg"] = false
+		sched.circuits["ddg"] = engine.CircuitInfo{State: "open", CooldownRemaining: 3 * time.Minute}
+		sched.circuits["github"] = engine.CircuitInfo{State: "open", CooldownRemaining: 60 * time.Second}
+
+		var ghCalls, wikiCalls atomic.Int32
+		ddg := &fakeEngine{id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true}
+		mwmbl := &fakeEngine{
+			id: "mwmbl", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{Status: engine.StatusEmpty}
+			},
+		}
+		hn := &fakeEngine{
+			id: "hn", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalDiscussions}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{
+					Status: engine.StatusOK,
+					Hits:   []engine.RawHit{{URL: "https://example.org/hn-hit", Title: "HN Hit"}},
+				}
+			},
+		}
+		wiki := &fakeEngine{
+			id: "wikipedia", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalReference}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				wikiCalls.Add(1)
+				return engine.Response{Status: engine.StatusEmpty}
+			},
+		}
+		gh := &fakeEngine{
+			id: "github", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalCode}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				ghCalls.Add(1)
+				return engine.Response{Status: engine.StatusEmpty}
+			},
+		}
+
+		p := New(config.Default(), []engine.Engine{ddg, mwmbl, hn, wiki, gh}, fakeNorm{}, nil, sched, &fakeMetrics{}, nil)
+		res, err := p.Search(context.Background(), engine.Query{
+			Query:          "blacksmith cicd",
+			Vertical:       engine.VerticalWeb,
+			ExcludeEngines: []string{"wikipedia"},
+		})
+		if err != nil {
+			t.Fatalf("Search error: %v", err)
+		}
+		if res.Status != engine.VerdictPartial {
+			t.Fatalf("Status = %q, want partial when ddg cooldown_skipped and Tier A rescued", res.Status)
+		}
+		if len(res.Results) != 1 || wikiCalls.Load() != 0 || ghCalls.Load() != 0 {
+			t.Fatalf("unexpected rescue calls/results: results=%d wiki=%d gh=%d", len(res.Results), wikiCalls.Load(), ghCalls.Load())
+		}
+	})
+
+	t.Run("skips rescue when IncludeEngines set or Tier C supplies >=5 candidates", func(t *testing.T) {
+		var hnCalls atomic.Int32
+		ddg := &fakeEngine{
+			id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				return engine.Response{Status: engine.StatusBlocked}
+			},
+		}
+		searx := &fakeEngine{
+			id: "searxng", tier: engine.TierC, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				hits := make([]engine.RawHit, 5)
+				for i := range hits {
+					hits[i] = engine.RawHit{URL: "https://docs.example.org/p/" + string(rune('a'+i)), Title: "Doc"}
+				}
+				return engine.Response{Status: engine.StatusOK, Hits: hits}
+			},
+		}
+		hn := &fakeEngine{
+			id: "hn", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalDiscussions}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				hnCalls.Add(1)
+				return engine.Response{Status: engine.StatusOK, Hits: []engine.RawHit{{URL: "https://hn.example/1", Title: "HN"}}}
+			},
+		}
+
+		p := New(config.Default(), []engine.Engine{ddg, searx, hn}, fakeNorm{}, nil, newFakeScheduler(), &fakeMetrics{}, nil)
+		res, err := p.Search(context.Background(), engine.Query{Query: "blacksmith cicd", Vertical: engine.VerticalAuto})
+		if err != nil {
+			t.Fatalf("Search error: %v", err)
+		}
+		if hnCalls.Load() != 0 || strings.Contains(res.Routing.Reason, "rescue") {
+			t.Fatalf("rescue should not run when SearXNG supplied >=5 candidates: hnCalls=%d reason=%q", hnCalls.Load(), res.Routing.Reason)
+		}
+
+		// Explicit IncludeEngines must also suppress rescue.
+		res2, err := p.Search(context.Background(), engine.Query{Query: "blacksmith cicd", IncludeEngines: []string{"ddg"}})
+		if err != nil {
+			t.Fatalf("Search IncludeEngines error: %v", err)
+		}
+		if hnCalls.Load() != 0 || res2.Status != engine.VerdictUnavailable {
+			t.Fatalf("IncludeEngines must not trigger rescue: hnCalls=%d status=%q", hnCalls.Load(), res2.Status)
+		}
+	})
+}
+
+func TestPipelineSoftTailCutoffCapsHangingBestEffortEngines(t *testing.T) {
+	t.Parallel()
+
+	realSched := scheduler.New(10, 10, 2)
+	hn := &fakeEngine{
+		id: "hn", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalNews}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			return engine.Response{
+				Status: engine.StatusOK,
+				Hits:   []engine.RawHit{{URL: "https://news.example.org/fast", Title: "Fast News", Vertical: engine.VerticalNews}},
+			}
+		},
+	}
+	ddgSlow := &fakeEngine{
+		id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+		searchFn: func(ctx context.Context, _ engine.Query) engine.Response {
+			select {
+			case <-ctx.Done():
+				return engine.Response{Status: engine.StatusTimeout, Reason: ctx.Err().Error()}
+			case <-time.After(2 * time.Second):
+				return engine.Response{Status: engine.StatusOK}
+			}
+		},
+	}
+	gdeltHang := &fakeEngine{
+		id: "gdelt", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalNews}, searchOK: true, enabled: true,
+		searchFn: func(ctx context.Context, _ engine.Query) engine.Response {
+			select {
+			case <-ctx.Done():
+				return engine.Response{Status: engine.StatusTimeout, Reason: ctx.Err().Error()}
+			case <-time.After(2 * time.Second):
+				return engine.Response{Status: engine.StatusOK}
+			}
+		},
+	}
+	p := New(config.Default(), []engine.Engine{hn, ddgSlow, gdeltHang}, fakeNorm{}, nil, realSched, &fakeMetrics{}, nil)
+	realSched.RegisterPolicy("gdelt", engine.RateLimitPolicy{
+		MaxConcurrency:      1,
+		RequestsPerSecond:   10,
+		Burst:               5,
+		FailureThreshold:    2,
+		TimeoutOpenCooldown: 5 * time.Minute,
+	})
+	p.tailCfg.softAfterHit = 40 * time.Millisecond
+	p.tailCfg.softMaxStart = 80 * time.Millisecond
+
+	start := time.Now()
+	res, err := p.Search(context.Background(), engine.Query{
+		Query:     "breaking release",
+		Vertical:  engine.VerticalNews,
+		TimeoutMs: 5000,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Search error: %v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("soft tail cutoff took %v, expected <500ms instead of 2s stall", elapsed)
+	}
+	if res.Status != engine.VerdictPartial || len(res.Results) != 1 {
+		t.Fatalf("unexpected result: status=%q len=%d", res.Status, len(res.Results))
+	}
+	sawDDGCut, sawGDELTCut := false, false
+	for _, tel := range res.Engines {
+		if tel.Engine == "ddg" && tel.Status == engine.StatusTimeout && tel.Reason == "soft tail cutoff" {
+			sawDDGCut = true
+		}
+		if tel.Engine == "gdelt" && tel.Status == engine.StatusTimeout && tel.Reason == "soft tail cutoff" {
+			sawGDELTCut = true
+		}
+	}
+	if !sawDDGCut || !sawGDELTCut {
+		t.Fatalf("expected soft tail cutoff telemetry on ddg and gdelt, got %+v", res.Engines)
+	}
+
+	// Repeated soft tail cutoffs must NOT trip healthy Tier B breaker (ddg stays closed),
+	// while hanging gdelt trips its fast 2-timeout breaker to open!
+	for range 3 {
+		if _, err := p.Search(context.Background(), engine.Query{Query: "breaking release", Vertical: engine.VerticalNews, TimeoutMs: 5000}); err != nil {
+			t.Fatalf("repeat Search error: %v", err)
+		}
+	}
+	if ci := realSched.Circuit("ddg"); ci.State != "closed" {
+		t.Fatalf("ddg circuit after soft tail cutoffs = %+v, want closed", ci)
+	}
+	if ci := realSched.Circuit("gdelt"); ci.State != "open" {
+		t.Fatalf("gdelt circuit after consecutive soft tail cutoffs = %+v, want open", ci)
+	}
+}
+
+func TestPipelineStormHitsBlockedDDGOnceAndRescues(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0)
+	realSched := scheduler.New(12, 16, 2,
+		scheduler.WithNow(func() time.Time { return now }),
+		scheduler.WithJitter(func(base time.Duration) time.Duration { return base }),
+	)
+
+	var ddgHits atomic.Int32
+	ddg := &fakeEngine{
+		id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			ddgHits.Add(1)
+			time.Sleep(25 * time.Millisecond)
+			return engine.Response{Status: engine.StatusBlocked, Reason: "HTTP 202 anomaly/block from DuckDuckGo"}
+		},
+	}
+	mwmbl := &fakeEngine{
+		id: "mwmbl", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			return engine.Response{Status: engine.StatusEmpty}
+		},
+	}
+	hn := &fakeEngine{
+		id: "hn", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalDiscussions}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, q engine.Query) engine.Response {
+			return engine.Response{
+				Status: engine.StatusOK,
+				Hits:   []engine.RawHit{{URL: "https://news.ycombinator.com/item?id=" + url.QueryEscape(q.Query), Title: q.Query}},
+			}
+		},
+	}
+
+	p := New(config.Default(), []engine.Engine{ddg, mwmbl, hn}, fakeNorm{}, nil, realSched, &fakeMetrics{}, nil)
+	// Enforce DDG's tightened 1-concurrent storm policy.
+	realSched.RegisterPolicy("ddg", engine.RateLimitPolicy{MaxConcurrency: 1, RequestsPerSecond: 0.5, Burst: 1})
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 10)
+	for i := range 10 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := p.Search(context.Background(), engine.Query{
+				Query:    fmt.Sprintf("storm query %d", idx),
+				Vertical: engine.VerticalAuto,
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if res.Status != engine.VerdictPartial || len(res.Results) == 0 {
+				errs <- errors.New("expected partial rescued results for storm query")
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("storm search failed: %v", err)
+	}
+
+	if got := ddgHits.Load(); got != 1 {
+		t.Fatalf("ddg upstream calls during 10-query storm = %d, want 1", got)
+	}
+	if ci := realSched.Circuit("ddg"); ci.State != "open" || ci.CooldownRemaining != 3*time.Minute {
+		t.Fatalf("ddg circuit after storm = %+v, want open 3m", ci)
+	}
+
+	// Engines() must surface the actionable SearXNG hint when DDG is in cooldown and SearXNG is absent.
+	engRes, err := p.Engines(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Engines error: %v", err)
+	}
+	if len(engRes.Hints) == 0 || !strings.Contains(engRes.Hints[0], "webtile-search searxng init") || !strings.Contains(engRes.Hints[0], "WEBTILE_SEARCH_SEARXNG_URL") {
+		t.Fatalf("expected actionable SearXNG hint in Engines(), got %+v", engRes.Hints)
 	}
 }

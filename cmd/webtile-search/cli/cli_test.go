@@ -261,6 +261,30 @@ func TestSearchBatchAndLookupAndEngines(t *testing.T) {
 	if code != ExitOK || !strings.Contains(out.String(), "siblings: scrape=true focus=false track=true") {
 		t.Fatalf("engines text = %d out=%s err=%s", code, out.String(), errOut.String())
 	}
+
+	// Single-dash -standalone flag must work cleanly on engines and surface cooldowns + DDG hint.
+	rtCooled := &fakeRuntime{
+		svc: &fakeService{
+			enginesFn: func(_ context.Context, _ engine.Vertical) (engine.EnginesResult, error) {
+				return engine.EnginesResult{
+					Version: "0.1.2",
+					Engines: []engine.Info{
+						{ID: "ddg", Tier: engine.TierB, Verticals: []engine.Vertical{engine.VerticalWeb}, Enabled: true, CircuitState: "open", CooldownRemainingMs: 180_000},
+						{ID: "searxng", Tier: engine.TierC, Verticals: []engine.Vertical{engine.VerticalWeb}, Enabled: false, CircuitState: "closed"},
+					},
+				}, nil
+			},
+		},
+	}
+	out.Reset()
+	errOut.Reset()
+	code = Run(context.Background(), []string{"engines", "-standalone"}, nil, &out, &errOut, rtCooled)
+	if code != ExitOK || !rtCooled.lastStandalone {
+		t.Fatalf("engines -standalone = %d standalone=%v err=%s", code, rtCooled.lastStandalone, errOut.String())
+	}
+	if !strings.Contains(out.String(), "cooldown=3m0s") || !strings.Contains(out.String(), "webtile-search searxng init") || !strings.Contains(out.String(), "WEBTILE_SEARCH_SEARXNG_URL") {
+		t.Fatalf("engines text missing cooldown or searxng hint:\n%s", out.String())
+	}
 }
 
 func TestServeMCPVersionAndEgress(t *testing.T) {

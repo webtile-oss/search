@@ -110,17 +110,29 @@ type doctorMCPInfo struct {
 	Skipped string `json:"skipped,omitempty"`
 }
 
+type doctorEngineCooldown struct {
+	Engine              string `json:"engine"`
+	Tier                string `json:"tier"`
+	CircuitState        string `json:"circuitState"`
+	CooldownRemainingMs int64  `json:"cooldownRemainingMs,omitempty"`
+}
+
+type daemonEngineInspector interface {
+	DaemonEngines(ctx context.Context, cfg config.Config) (engine.EnginesResult, error)
+}
+
 type doctorReport struct {
-	OK          bool                  `json:"ok"`
-	Version     version.Info          `json:"version"`
-	Daemon      doctorDaemonInfo      `json:"daemon"`
-	MCP         doctorMCPInfo         `json:"mcp"`
-	Config      doctorConfigInfo      `json:"config"`
-	Credentials doctorCredentialsInfo `json:"credentials"`
-	Egress      doctorEgressInfo      `json:"egress"`
-	SearXNG     *doctorSearXNGInfo    `json:"searxng,omitempty"`
-	Siblings    doctorSiblingsInfo    `json:"siblings"`
-	Harnesses   []setup.HarnessStatus `json:"harnesses"`
+	OK              bool                   `json:"ok"`
+	Version         version.Info           `json:"version"`
+	Daemon          doctorDaemonInfo       `json:"daemon"`
+	MCP             doctorMCPInfo          `json:"mcp"`
+	Config          doctorConfigInfo       `json:"config"`
+	Credentials     doctorCredentialsInfo  `json:"credentials"`
+	Egress          doctorEgressInfo       `json:"egress"`
+	SearXNG         *doctorSearXNGInfo     `json:"searxng,omitempty"`
+	EngineCooldowns []doctorEngineCooldown `json:"engineCooldowns,omitempty"`
+	Siblings        doctorSiblingsInfo     `json:"siblings"`
+	Harnesses       []setup.HarnessStatus  `json:"harnesses"`
 	// Scan is what the read-only harness scan found. It reads configuration files only: it starts no tool, no MCP server and
 	// no daemon, and it never reads a secret.
 	Scan  *harnesscan.Result `json:"scan,omitempty"`
@@ -319,7 +331,7 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 
 	// D1 free-only expansion hints (NEVER paid API hints!).
 	if cfg.Credentials.SearXNGURL == "" {
-		report.Hints = append(report.Hints, "Optional free web expansion: point WEBTILE_SEARCH_SEARXNG_URL at your local or LAN SearXNG instance.")
+		report.Hints = append(report.Hints, `Optional free web expansion: run "webtile-search searxng init" and point WEBTILE_SEARCH_SEARXNG_URL at your local or LAN SearXNG instance.`)
 	}
 	if cfg.Credentials.MarginaliaAPIKey == "" && !cfg.MarginaliaPublic {
 		report.Hints = append(report.Hints, "Optional free independent web index: set a free Marginalia key in WEBTILE_SEARCH_MARGINALIA_API_KEY (or opt into WEBTILE_SEARCH_MARGINALIA_PUBLIC=1).")
@@ -386,6 +398,53 @@ func checkDoctorDaemon(ctx context.Context, host doctorHost, rt Runtime, skipMCP
 	}
 	if daemonBad {
 		report.OK = false
+	}
+	if cfgErr == nil && report.Daemon.Running && report.Daemon.Compatible {
+		fillDoctorCooldowns(ctx, rt, cfg, report)
+	}
+}
+
+func fillDoctorCooldowns(ctx context.Context, rt Runtime, cfg config.Config, report *doctorReport) {
+	insp, ok := rt.(daemonEngineInspector)
+	if !ok {
+		return
+	}
+	engRes, err := insp.DaemonEngines(ctx, cfg)
+	if err != nil {
+		return
+	}
+	var cooldowns []doctorEngineCooldown
+	ddgCooled := false
+	for _, e := range engRes.Engines {
+		isOpen := e.CircuitState != "" && !strings.EqualFold(e.CircuitState, "closed")
+		if !isOpen && e.CooldownRemainingMs <= 0 {
+			continue
+		}
+		cooldowns = append(cooldowns, doctorEngineCooldown{
+			Engine:              e.ID,
+			Tier:                string(e.Tier),
+			CircuitState:        e.CircuitState,
+			CooldownRemainingMs: e.CooldownRemainingMs,
+		})
+		if strings.EqualFold(e.ID, "ddg") {
+			ddgCooled = true
+		}
+	}
+	sort.Slice(cooldowns, func(i, j int) bool {
+		return cooldowns[i].Engine < cooldowns[j].Engine
+	})
+	report.EngineCooldowns = cooldowns
+	if ddgCooled && strings.TrimSpace(cfg.Credentials.SearXNGURL) == "" {
+		// Surface the actionable DDG cooldown -> self-hosted SearXNG hint first (D1 free-only).
+		filtered := make([]string, 0, len(report.Hints)+1)
+		filtered = append(filtered, ddgSearXNGHint)
+		for _, h := range report.Hints {
+			if strings.Contains(h, "WEBTILE_SEARCH_SEARXNG_URL") {
+				continue
+			}
+			filtered = append(filtered, h)
+		}
+		report.Hints = filtered
 	}
 }
 
@@ -541,6 +600,17 @@ func printDoctorText(w io.Writer, r doctorReport) {
 		} else {
 			_, _ = fmt.Fprintf(w, "OK searxng: host=%s pinned_ips=%s\n", r.SearXNG.Host, strings.Join(r.SearXNG.PinnedIPs, ", "))
 		}
+	}
+	if len(r.EngineCooldowns) > 0 {
+		parts := make([]string, len(r.EngineCooldowns))
+		for i, c := range r.EngineCooldowns {
+			if c.CooldownRemainingMs > 0 {
+				parts[i] = fmt.Sprintf("%s=%s(%s)", c.Engine, c.CircuitState, formatCooldownMs(c.CooldownRemainingMs))
+			} else {
+				parts[i] = fmt.Sprintf("%s=%s", c.Engine, c.CircuitState)
+			}
+		}
+		_, _ = fmt.Fprintf(w, "WARN cooldowns: %s\n", strings.Join(parts, ", "))
 	}
 
 	_, _ = fmt.Fprintf(w, "OK siblings: webtile-scrape=%t webtile-focus=%t webtile-track=%t\n", r.Siblings.ScrapeFound, r.Siblings.FocusFound, r.Siblings.TrackFound)

@@ -221,6 +221,31 @@ func Inspect(ctx context.Context, cfg config.Config, binaryVersion string) (Stat
 	return st, nil
 }
 
+// InspectEngines queries GET /v1/engines on an already-running compatible daemon.
+// It never starts, stops, or replaces a daemon.
+func InspectEngines(ctx context.Context, cfg config.Config) (engine.EnginesResult, error) {
+	c, _, _, err := resolveClientAndSpawn(cfg)
+	if err != nil {
+		return engine.EnginesResult{}, err
+	}
+	defer c.CloseIdleConnections()
+	if supportsUnixSockets && cfg.SocketPath != "" {
+		if vErr := client.VerifyUnixSocket(cfg.SocketPath); vErr != nil {
+			return engine.EnginesResult{}, vErr
+		}
+	}
+	info, probeErr := probeClient(ctx, c)
+	if probeErr != nil {
+		return engine.EnginesResult{}, probeErr
+	}
+	if compatErr := CheckCompatibility(cfg, info); compatErr != nil {
+		return engine.EnginesResult{}, compatErr
+	}
+	engCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return c.Engines(engCtx, "")
+}
+
 // StopDaemon stops the daemon for cfg and waits until its process has exited. It first sends an
 // authenticated shutdown request; a daemon without that route (an earlier build) is sent SIGTERM
 // through the Unix socket peer credentials, and SIGKILL when it does not exit in time.

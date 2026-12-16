@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/daemon"
+	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/setup"
 )
 
@@ -190,5 +192,75 @@ func TestDoctorWarnsAboutKeptDaemon(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "WARN daemon: the running daemon is older and was started explicitly (/run/d.sock)") {
 		t.Fatalf("doctor output:\n%s", out.String())
+	}
+}
+
+type fakeDaemonWithEnginesRuntime struct {
+	fakeDaemonRuntime
+	enginesRes   engine.EnginesResult
+	enginesErr   error
+	enginesCalls int
+}
+
+func (f *fakeDaemonWithEnginesRuntime) DaemonEngines(context.Context, config.Config) (engine.EnginesResult, error) {
+	f.enginesCalls++
+	return f.enginesRes, f.enginesErr
+}
+
+func TestDoctorSurfacesActiveCooldownsAndDDGHintWithoutSpawningDaemon(t *testing.T) {
+	t.Parallel()
+
+	// 1. Running compatible daemon with active DDG cooldown surfaces cooldowns + SearXNG init hint.
+	rtRunning := &fakeDaemonWithEnginesRuntime{
+		fakeDaemonRuntime: fakeDaemonRuntime{
+			status: daemon.Status{Running: true, Compatible: true, Version: "0.1.2", Endpoint: "/run/d.sock"},
+		},
+		enginesRes: engine.EnginesResult{
+			Engines: []engine.Info{
+				{ID: "ddg", Tier: engine.TierB, Enabled: true, CircuitState: "open", CooldownRemainingMs: 175_000},
+				{ID: "gdelt", Tier: engine.TierA, Enabled: false, CircuitState: "open", CooldownRemainingMs: 300_000},
+				{ID: "hn", Tier: engine.TierA, Enabled: true, CircuitState: "closed"},
+			},
+		},
+	}
+
+	var out, errOut bytes.Buffer
+	if code := executeDoctor(t.Context(), []string{"--skip-mcp"}, daemonDoctorHost(t), &out, &errOut, rtRunning); code != ExitOK {
+		t.Fatalf("doctor text = %d: %s\n%s", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(out.String(), "WARN cooldowns: ddg=open(2m55s), gdelt=open(5m0s)") {
+		t.Fatalf("doctor text missing active cooldown line:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "webtile-search searxng init") || !strings.Contains(out.String(), "WEBTILE_SEARCH_SEARXNG_URL") {
+		t.Fatalf("doctor text missing actionable DDG -> SearXNG hint:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := executeDoctor(t.Context(), []string{"--skip-mcp", "--json"}, daemonDoctorHost(t), &out, &errOut, rtRunning); code != ExitOK {
+		t.Fatalf("doctor json = %d: %s", code, errOut.String())
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal doctor json: %v", err)
+	}
+	if len(rep.EngineCooldowns) != 2 || rep.EngineCooldowns[0].Engine != "ddg" || rep.EngineCooldowns[0].CooldownRemainingMs != 175_000 {
+		t.Fatalf("unexpected EngineCooldowns: %+v", rep.EngineCooldowns)
+	}
+	if len(rep.Hints) == 0 || !strings.Contains(rep.Hints[0], "DuckDuckGo is in cooldown") {
+		t.Fatalf("expected DDG cooldown hint first in JSON hints, got %+v", rep.Hints)
+	}
+
+	// 2. When daemon is NOT running, doctor --skip-mcp must NEVER call DaemonEngines or start a daemon.
+	rtStopped := &fakeDaemonWithEnginesRuntime{
+		fakeDaemonRuntime: fakeDaemonRuntime{
+			status: daemon.Status{Running: false, Compatible: false, Endpoint: "/run/d.sock"},
+		},
+	}
+	out.Reset()
+	if code := executeDoctor(t.Context(), []string{"--skip-mcp", "--json"}, daemonDoctorHost(t), &out, &errOut, rtStopped); code != ExitOK {
+		t.Fatalf("doctor stopped = %d: %s", code, errOut.String())
+	}
+	if rtStopped.enginesCalls != 0 {
+		t.Fatalf("DaemonEngines called %d times when daemon not running, want 0", rtStopped.enginesCalls)
 	}
 }

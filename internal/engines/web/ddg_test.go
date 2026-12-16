@@ -186,6 +186,17 @@ func TestDDGSearch(t *testing.T) {
 			t.Fatalf("scoped query = %q", got)
 		}
 	})
+
+	t.Run("uses storm-safe rate policy", func(t *testing.T) {
+		d := NewDDG(&fakeDoer{})
+		pol := d.RatePolicy()
+		if pol.MaxConcurrency != 1 || pol.RequestsPerSecond != 0.5 || pol.Burst != 1 {
+			t.Fatalf("RatePolicy = %+v, want {MaxConcurrency:1 RequestsPerSecond:0.5 Burst:1}", pol)
+		}
+		if desc := d.RateLimitDesc(); desc != "1 concurrent, 0.5 req/s" {
+			t.Fatalf("RateLimitDesc = %q, want %q", desc, "1 concurrent, 0.5 req/s")
+		}
+	})
 }
 
 func FuzzParseDDG(f *testing.F) {

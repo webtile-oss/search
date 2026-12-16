@@ -14,6 +14,7 @@ import (
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/daemon"
+	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/mcpserver"
 	"github.com/webtile-oss/search/internal/version"
 )
@@ -27,6 +28,12 @@ var _ cli.DaemonController = (*Runtime)(nil)
 // starting or stopping anything.
 func (r *Runtime) DaemonStatus(ctx context.Context, cfg config.Config) (daemon.Status, error) {
 	return daemon.Inspect(ctx, cfg, version.Version)
+}
+
+// DaemonEngines inspects engine health and active cooldowns on an already-running compatible daemon.
+// It never starts, stops, or replaces a daemon.
+func (r *Runtime) DaemonEngines(ctx context.Context, cfg config.Config) (engine.EnginesResult, error) {
+	return daemon.InspectEngines(ctx, cfg)
 }
 
 // DaemonStop stops the shared daemon and waits for its process to exit.

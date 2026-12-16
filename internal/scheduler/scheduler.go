@@ -37,6 +37,29 @@ var backoffLadder = []time.Duration{
 	1800 * time.Second,
 }
 
+var blockedBackoffLadder = []time.Duration{
+	3 * time.Minute,
+	10 * time.Minute,
+	30 * time.Minute,
+}
+
+// CooldownError is returned by Acquire when an engine is already in circuit-breaker
+// or Retry-After cooldown (for example after tripping while a caller was queued).
+type CooldownError struct {
+	EngineID   string
+	RetryAfter time.Duration
+}
+
+// Error implements error.
+func (e *CooldownError) Error() string {
+	return "circuit or rate-limit cooldown"
+}
+
+// CooldownRetryAfter returns the remaining cooldown duration for callers inspecting cooldown errors.
+func (e *CooldownError) CooldownRetryAfter() time.Duration {
+	return e.RetryAfter
+}
+
 // Option configures optional Scheduler behavior (clock, jitter, failure threshold, metrics).
 type Option func(*Scheduler)
 
@@ -209,9 +232,12 @@ func (s *fifoSem) releaseLocked() {
 type engineState struct {
 	sem                 *fifoSem
 	limiter             *rate.Limiter
+	failureThreshold    int
+	timeoutOpenCooldown time.Duration
 	state               string
 	consecutiveFailures int
 	backoffLevel        int
+	blockedLevel        int
 	openUntil           time.Time
 	retryUntil          time.Time
 	probeInFlight       bool
@@ -292,7 +318,8 @@ func defaultJitter(base time.Duration) time.Duration {
 	return d
 }
 
-// RegisterPolicy sets the per-engine concurrency limit and token-bucket rate limit.
+// RegisterPolicy sets the per-engine concurrency limit, token-bucket rate limit,
+// and optional circuit-breaker overrides.
 func (s *Scheduler) RegisterPolicy(engineID string, policy engine.RateLimitPolicy) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -307,19 +334,45 @@ func (s *Scheduler) RegisterPolicy(engineID string, policy engine.RateLimitPolic
 	} else {
 		es.limiter = nil
 	}
+	if policy.FailureThreshold > 0 {
+		es.failureThreshold = policy.FailureThreshold
+	} else {
+		es.failureThreshold = 0
+	}
+	if policy.TimeoutOpenCooldown > 0 {
+		es.timeoutOpenCooldown = min(policy.TimeoutOpenCooldown, maxBackoff)
+	} else {
+		es.timeoutOpenCooldown = 0
+	}
 }
 
 // Acquire blocks in FIFO order until the per-engine concurrency semaphore, per-engine token bucket,
 // and tier semaphore (verticalSem for TierA; webSem for TierB/TierC) grant permission, or ctx expires.
+// If the engine enters cooldown before or while queued, Acquire returns *CooldownError immediately
+// without waiting on the rate limiter.
 func (s *Scheduler) Acquire(ctx context.Context, engineID string, tier engine.Tier) (func(), error) {
+	if rem, cooled := s.cooldownRemaining(engineID); cooled {
+		return nil, &CooldownError{EngineID: engineID, RetryAfter: rem}
+	}
+
 	es := s.engineState(engineID)
 	if err := es.sem.acquire(ctx); err != nil {
 		return nil, err
 	}
 
+	if rem, cooled := s.cooldownRemaining(engineID); cooled {
+		es.sem.release()
+		return nil, &CooldownError{EngineID: engineID, RetryAfter: rem}
+	}
+
 	if err := s.waitRateLimit(ctx, engineID); err != nil {
 		es.sem.release()
 		return nil, err
+	}
+
+	if rem, cooled := s.cooldownRemaining(engineID); cooled {
+		es.sem.release()
+		return nil, &CooldownError{EngineID: engineID, RetryAfter: rem}
 	}
 
 	tierSem := s.tierSemaphore(tier)
@@ -335,6 +388,25 @@ func (s *Scheduler) Acquire(ctx context.Context, engineID string, tier engine.Ti
 			es.sem.release()
 		})
 	}, nil
+}
+
+func (s *Scheduler) cooldownRemaining(engineID string) (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now()
+	es := s.engineLocked(engineID)
+	if es.state == circuitStateOpen && now.Before(es.openUntil) {
+		rem := es.openUntil.Sub(now)
+		if es.retryUntil.After(es.openUntil) {
+			rem = es.retryUntil.Sub(now)
+		}
+		return rem, true
+	}
+	if now.Before(es.retryUntil) {
+		return es.retryUntil.Sub(now), true
+	}
+	return 0, false
 }
 
 func (s *Scheduler) waitRateLimit(ctx context.Context, engineID string) error {
@@ -448,6 +520,7 @@ func (s *Scheduler) RecordOutcome(engineID string, status engine.Status, retryAf
 	case engine.StatusOK, engine.StatusEmpty:
 		es.consecutiveFailures = 0
 		es.backoffLevel = 0
+		es.blockedLevel = 0
 		es.probeInFlight = false
 		es.probeStartedAt = time.Time{}
 		es.openUntil = time.Time{}
@@ -467,37 +540,97 @@ func (s *Scheduler) RecordOutcome(engineID string, status engine.Status, retryAf
 	case engine.StatusCooldownSkipped, engine.StatusDisabled:
 		// Skipped/disabled engines do not alter circuit health.
 
-	case engine.StatusBlocked, engine.StatusRateLimited, engine.StatusParseDrift, engine.StatusTimeout, engine.StatusError:
+	case engine.StatusBlocked:
+		es.consecutiveFailures++
+		var clamped time.Duration
+		if retryAfter > 0 {
+			clamped = min(retryAfter, maxBackoff)
+			if until := now.Add(clamped); until.After(es.retryUntil) {
+				es.retryUntil = until
+			}
+		}
+		s.tripBlockedLocked(engineID, es, now, clamped)
+
+	case engine.StatusRateLimited, engine.StatusParseDrift, engine.StatusTimeout, engine.StatusError:
 		es.consecutiveFailures++
 		if retryAfter > 0 {
 			clamped := min(retryAfter, maxBackoff)
 			if until := now.Add(clamped); until.After(es.retryUntil) {
 				es.retryUntil = until
 			}
-			s.tripOpenLocked(engineID, es, now, clamped)
+			s.tripOpenLocked(engineID, es, now, clamped, 0)
 			return
 		}
-		if es.state == circuitStateHalfOpen || es.consecutiveFailures >= s.failureThreshold {
-			s.tripOpenLocked(engineID, es, now, 0)
+		thresh := s.failureThresholdForLocked(es)
+		if es.state == circuitStateHalfOpen || es.consecutiveFailures >= thresh {
+			var minCooldown time.Duration
+			if (status == engine.StatusTimeout || status == engine.StatusError) && es.timeoutOpenCooldown > 0 {
+				minCooldown = es.timeoutOpenCooldown
+			}
+			s.tripOpenLocked(engineID, es, now, 0, minCooldown)
 		}
 	}
 }
 
-func (s *Scheduler) tripOpenLocked(engineID string, es *engineState, now time.Time, retryAfter time.Duration) {
+func (s *Scheduler) failureThresholdForLocked(es *engineState) int {
+	if es.failureThreshold > 0 {
+		return es.failureThreshold
+	}
+	return s.failureThreshold
+}
+
+func (s *Scheduler) tripBlockedLocked(engineID string, es *engineState, now time.Time, retryAfter time.Duration) {
+	if es.state == circuitStateOpen && now.Before(es.openUntil) {
+		if retryAfter > 0 {
+			if until := now.Add(min(retryAfter, maxBackoff)); until.After(es.openUntil) {
+				es.openUntil = until
+			}
+		}
+		return
+	}
+	idx := min(es.blockedLevel, len(blockedBackoffLadder)-1)
+	cooldown := s.jitter(blockedBackoffLadder[idx])
+	if retryAfter > cooldown {
+		cooldown = min(retryAfter, maxBackoff)
+	}
+	if es.blockedLevel < len(blockedBackoffLadder)-1 {
+		es.blockedLevel++
+	}
+	s.openCircuitLocked(engineID, es, now, cooldown)
+}
+
+func (s *Scheduler) tripOpenLocked(engineID string, es *engineState, now time.Time, retryAfter, minCooldown time.Duration) {
+	thresh := s.failureThresholdForLocked(es)
 	var cooldown time.Duration
-	if retryAfter > 0 && es.state == circuitStateClosed && es.consecutiveFailures < s.failureThreshold {
+	if retryAfter > 0 && es.state == circuitStateClosed && es.consecutiveFailures < thresh {
 		cooldown = min(retryAfter, maxBackoff)
 	} else {
 		idx := min(es.backoffLevel, len(backoffLadder)-1)
-		cooldown = s.jitter(backoffLadder[idx])
+		base := backoffLadder[idx]
+		if minCooldown > base {
+			base = minCooldown
+			// Advance backoffLevel past minCooldown so subsequent half-open failures escalate cleanly.
+			for next := idx; next < len(backoffLadder); next++ {
+				if backoffLadder[next] >= minCooldown {
+					idx = next
+					break
+				}
+			}
+		}
+		cooldown = s.jitter(base)
 		if retryAfter > cooldown {
 			cooldown = min(retryAfter, maxBackoff)
 		}
-		if es.backoffLevel < len(backoffLadder)-1 {
-			es.backoffLevel++
+		if idx < len(backoffLadder)-1 {
+			es.backoffLevel = idx + 1
+		} else {
+			es.backoffLevel = len(backoffLadder) - 1
 		}
 	}
+	s.openCircuitLocked(engineID, es, now, cooldown)
+}
 
+func (s *Scheduler) openCircuitLocked(engineID string, es *engineState, now time.Time, cooldown time.Duration) {
 	es.state = circuitStateOpen
 	es.probeInFlight = false
 	es.probeStartedAt = time.Time{}

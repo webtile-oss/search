@@ -13,7 +13,10 @@ import (
 	"github.com/webtile-oss/search/internal/engine"
 )
 
-const gdeltHost = "api.gdeltproject.org"
+const (
+	gdeltHost       = "api.gdeltproject.org"
+	gdeltMaxTimeout = 3 * time.Second
+)
 
 // GDELT implements the opt-in Tier A GDELT Doc 2.0 news search engine.
 type GDELT struct {
@@ -59,14 +62,26 @@ func (g *GDELT) DefaultLicense() string { return "Source link attribution" }
 // RateLimitDesc describes the single-flight 1 req/5s GDELT policy.
 func (g *GDELT) RateLimitDesc() string { return "1 req/5s single-flight (opt-in news)" }
 
-// RatePolicy returns the strict 1 req/5s single-flight rate limit policy.
+// RatePolicy returns the strict 1 req/5s single-flight rate limit policy and fast timeout circuit policy.
 func (g *GDELT) RatePolicy() engine.RateLimitPolicy {
-	return engine.RateLimitPolicy{MaxConcurrency: 1, RequestsPerSecond: 0.2, Burst: 1}
+	return engine.RateLimitPolicy{
+		MaxConcurrency:      1,
+		RequestsPerSecond:   0.2,
+		Burst:               1,
+		FailureThreshold:    2,
+		TimeoutOpenCooldown: 5 * time.Minute,
+	}
 }
 
 // Search queries https://api.gdeltproject.org/api/v2/doc/doc.
 func (g *GDELT) Search(ctx context.Context, q engine.Query) engine.Response {
-	ctx, cancel := withRequestTimeout(ctx, q.TimeoutMs)
+	capDur := gdeltMaxTimeout
+	if q.TimeoutMs > 0 {
+		if reqDur := time.Duration(q.TimeoutMs) * time.Millisecond; reqDur < capDur {
+			capDur = reqDur
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, capDur)
 	defer cancel()
 
 	queryStr := strings.TrimSpace(q.Query)

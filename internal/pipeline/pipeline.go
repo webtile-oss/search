@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/webtile-oss/search/internal/brand"
@@ -56,6 +57,19 @@ func WithClock(fn func() time.Time) Option {
 	}
 }
 
+const (
+	defaultRescueTimeout    = 1500 * time.Millisecond
+	defaultSoftTailAfterHit = 1500 * time.Millisecond
+	defaultSoftTailMaxStart = 2500 * time.Millisecond
+	ddgCooldownHint         = `DuckDuckGo is in cooldown; run "webtile-search searxng init" and set WEBTILE_SEARCH_SEARXNG_URL for reliable self-hosted web search.`
+)
+
+type tailConfig struct {
+	rescueCap    time.Duration
+	softAfterHit time.Duration
+	softMaxStart time.Duration
+}
+
 // Pipeline orchestrates search, batch search, lookup, engine inspection, and readiness checks.
 type Pipeline struct {
 	cfg         config.Config
@@ -69,6 +83,7 @@ type Pipeline struct {
 	reranker    engine.Reranker
 	lookPath    func(string) (string, error)
 	now         func() time.Time
+	tailCfg     tailConfig
 }
 
 // New constructs a Pipeline and registers engine rate policies with sched.
@@ -94,6 +109,11 @@ func New(
 		reranker:    reranker,
 		lookPath:    exec.LookPath,
 		now:         time.Now,
+		tailCfg: tailConfig{
+			rescueCap:    defaultRescueTimeout,
+			softAfterHit: defaultSoftTailAfterHit,
+			softMaxStart: defaultSoftTailMaxStart,
+		},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -118,6 +138,10 @@ func New(
 
 // Search executes a single routed, fused, and conditionally cached search query.
 func (p *Pipeline) Search(ctx context.Context, q engine.Query) (engine.SearchResult, error) {
+	return p.search(ctx, q, false)
+}
+
+func (p *Pipeline) search(ctx context.Context, q engine.Query, batchMode bool) (engine.SearchResult, error) {
 	start := p.now()
 	if err := q.ApplyDefaults(); err != nil {
 		return engine.SearchResult{}, err
@@ -142,7 +166,7 @@ func (p *Pipeline) Search(ctx context.Context, q engine.Query) (engine.SearchRes
 	}
 
 	execSearch := func(runCtx context.Context) (any, error) {
-		return p.executeSearch(runCtx, q, cacheKey)
+		return p.executeSearch(runCtx, q, cacheKey, batchMode)
 	}
 
 	var (
@@ -164,7 +188,7 @@ func (p *Pipeline) Search(ctx context.Context, q engine.Query) (engine.SearchRes
 	return cloneSearchResult(res), nil
 }
 
-func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey string) (engine.SearchResult, error) {
+func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey string, batchMode bool) (engine.SearchResult, error) {
 	start := p.now()
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(q.TimeoutMs)*time.Millisecond)
 	defer cancel()
@@ -204,15 +228,15 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 		}
 	}
 
-	telemetry, hitSets := p.dispatchEngines(tctx, engineQuery, rr.Selected, webIncludeDomains)
+	telemetry, hitSets := p.dispatchEngines(tctx, engineQuery, rr.Selected, webIncludeDomains, true, batchMode)
 
 	// Runtime web fallback when exact DOI/arXiv or ecosystem-prefix short-circuit returns zero hits (P2-1).
 	if rr.ShortCircuit && len(q.IncludeEngines) == 0 && len(hitSets) == 0 && len(rr.WebFallback) > 0 {
-		fbTel, fbHits := p.dispatchEngines(tctx, engineQuery, rr.WebFallback, webIncludeDomains)
+		fbTel, fbHits := p.dispatchEngines(tctx, engineQuery, rr.WebFallback, webIncludeDomains, true, batchMode)
 		telemetry = append(telemetry, fbTel...)
 		hitSets = append(hitSets, fbHits...)
 		for _, fb := range rr.WebFallback {
-			routing.SelectedEngines = append(routing.SelectedEngines, fb.ID())
+			routing.SelectedEngines = appendUniqueID(routing.SelectedEngines, fb.ID())
 		}
 		routing.Reason += " -> web fallback"
 	}
@@ -224,6 +248,8 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 		hitSets = append(extraHitSets, hitSets...)
 	}
 
+	rescueRan := false
+fusePass:
 	fused, err := fusion.FuseWithOptions(tctx, q, hitSets, p.norm, p.reranker, fusion.Options{
 		WebIncludeDomains: webIncludeDomains,
 		ReferenceYear:     p.now().UTC().Year(),
@@ -232,7 +258,41 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 		return engine.SearchResult{}, err
 	}
 
+	// Cross-tier degraded-web rescue: when auto/web loses Tier B web engines and
+	// returns thin or empty results, run a bounded Tier A rescue pass.
+	if !rescueRan && tctx.Err() == nil && shouldRunDegradedTierARescue(q, telemetry, fused) {
+		rescueEngines := p.filterHealthyRescueEngines(router.SelectTierARescue(engineQuery, p.engines, routing.SelectedEngines))
+		if len(rescueEngines) > 0 {
+			rescueTimeout := p.tailCfg.rescueCap
+			if rescueTimeout <= 0 {
+				rescueTimeout = defaultRescueTimeout
+			}
+			rescueCtx, rescueCancel := context.WithTimeout(tctx, rescueTimeout)
+			rescueTel, rescueHits := p.dispatchEngines(rescueCtx, engineQuery, rescueEngines, nil, false, false)
+			rescueCancel()
+
+			if len(rescueTel) > 0 {
+				rescueRan = true
+				telemetry = append(telemetry, rescueTel...)
+				for _, re := range rescueEngines {
+					routing.SelectedEngines = appendUniqueID(routing.SelectedEngines, re.ID())
+				}
+				routing.Reason += " -> degraded Tier-A rescue"
+			}
+			if len(rescueHits) > 0 {
+				hitSets = append(hitSets, rescueHits...)
+				goto fusePass
+			}
+		}
+	}
+
 	verdict, singleEngineEmpty := computeVerdict(telemetry, len(fused.Results))
+	if rescueRan && verdict == engine.VerdictOK {
+		// Preserve 3-state verdict honesty when Tier B web was degraded (including cooldown_skipped)
+		// and Tier A cross-tier rescue supplied results.
+		verdict = engine.VerdictPartial
+		singleEngineEmpty = false
+	}
 	dur := p.now().Sub(start)
 
 	res := engine.SearchResult{
@@ -259,7 +319,12 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 	return res, nil
 }
 
-func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected []engine.Engine, webIncludeDomains []string) ([]engine.Telemetry, []fusion.EngineHitSet) {
+type engineOutcome struct {
+	tel engine.Telemetry
+	hs  *fusion.EngineHitSet
+}
+
+func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected []engine.Engine, webIncludeDomains []string, allowSubstitute, batchMode bool) ([]engine.Telemetry, []fusion.EngineHitSet) {
 	if len(selected) == 0 {
 		return nil, nil
 	}
@@ -287,9 +352,11 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 					RetryAfterS: int(math.Ceil(retryAfter.Seconds())),
 					Reason:      "circuit or rate-limit cooldown",
 				})
-				if sub := p.findHealthySubstitute(q, e, selectedIDs, excludedIDs); sub != nil {
-					selectedIDs[strings.ToLower(sub.ID())] = true
-					active = append(active, sub)
+				if allowSubstitute {
+					if sub := p.findHealthySubstitute(q, e, selectedIDs, excludedIDs); sub != nil {
+						selectedIDs[strings.ToLower(sub.ID())] = true
+						active = append(active, sub)
+					}
 				}
 				continue
 			}
@@ -297,24 +364,82 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 		active = append(active, e)
 	}
 
-	type outcome struct {
-		tel engine.Telemetry
-		hs  *fusion.EngineHitSet
+	if len(active) == 0 {
+		return skippedTelemetry, nil
 	}
-	outcomes := make([]outcome, len(active))
-	var wg sync.WaitGroup
+
+	type indexedOutcome struct {
+		idx int
+		out engineOutcome
+	}
+
+	dispatchStart := p.now()
+	outcomes := make([]engineOutcome, len(active))
+	ch := make(chan indexedOutcome, len(active))
+
+	var softCancels []context.CancelFunc
+	var softTailFired atomic.Bool
+	canSoftTail := len(active) > 1 && p.tailCfg.softAfterHit > 0 && p.tailCfg.softMaxStart > 0
+
 	for i, eng := range active {
-		wg.Add(1)
-		go func(idx int, e engine.Engine) {
-			defer wg.Done()
+		runCtx := ctx
+		bestEffort := canSoftTail && isSoftTailEngine(eng)
+		if bestEffort {
+			var cancelFn context.CancelFunc
+			runCtx, cancelFn = context.WithCancel(ctx)
+			softCancels = append(softCancels, cancelFn)
+		}
+		go func(idx int, e engine.Engine, engCtx context.Context, isBestEffort bool) {
 			eq := q
 			if len(webIncludeDomains) > 0 && (e.Tier() == engine.TierB || e.Tier() == engine.TierC) && len(eq.IncludeDomains) == 0 {
 				eq.IncludeDomains = append([]string(nil), webIncludeDomains...)
 			}
-			outcomes[idx] = p.runSingleEngine(ctx, eq, e)
-		}(i, eng)
+			ch <- indexedOutcome{
+				idx: idx,
+				out: p.runSingleEngineWithTail(ctx, engCtx, eq, e, isBestEffort, batchMode, &softTailFired),
+			}
+		}(i, eng, runCtx, bestEffort)
 	}
-	wg.Wait()
+
+	var softTimer *time.Timer
+	var softTimerCh <-chan time.Time
+	softArmed := false
+	defer func() {
+		if softTimer != nil {
+			softTimer.Stop()
+		}
+		for _, cancelFn := range softCancels {
+			cancelFn()
+		}
+	}()
+
+	for remaining := len(active); remaining > 0; {
+		select {
+		case item := <-ch:
+			outcomes[item.idx] = item.out
+			remaining--
+			if remaining > 0 && !softArmed && len(softCancels) > 0 && item.out.hs != nil && len(item.out.hs.Hits) > 0 {
+				softArmed = true
+				elapsed := p.now().Sub(dispatchStart)
+				wait := max(p.tailCfg.softMaxStart-elapsed, p.tailCfg.softAfterHit)
+				if wait <= 0 {
+					softTailFired.Store(true)
+					for _, cancelFn := range softCancels {
+						cancelFn()
+					}
+				} else {
+					softTimer = time.NewTimer(wait)
+					softTimerCh = softTimer.C
+				}
+			}
+		case <-softTimerCh:
+			softTimerCh = nil
+			softTailFired.Store(true)
+			for _, cancelFn := range softCancels {
+				cancelFn()
+			}
+		}
+	}
 
 	telemetry := make([]engine.Telemetry, 0, len(skippedTelemetry)+len(outcomes))
 	telemetry = append(telemetry, skippedTelemetry...)
@@ -326,6 +451,71 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 		}
 	}
 	return telemetry, hitSets
+}
+
+func isSoftTailEngine(e engine.Engine) bool {
+	if e == nil {
+		return false
+	}
+	return e.Tier() == engine.TierB || strings.EqualFold(e.ID(), "gdelt")
+}
+
+func shouldRunDegradedTierARescue(q engine.Query, telemetry []engine.Telemetry, fused fusion.FusedResult) bool {
+	if len(q.IncludeEngines) > 0 {
+		return false
+	}
+	if q.Vertical != "" && q.Vertical != engine.VerticalAuto && q.Vertical != engine.VerticalWeb {
+		return false
+	}
+	if !hasDegradedTierB(telemetry) {
+		return false
+	}
+	minResults := 3
+	if q.MaxResults > 0 && q.MaxResults < minResults {
+		minResults = q.MaxResults
+	}
+	return len(fused.Results) < minResults || fused.TotalCandidates < 5
+}
+
+func hasDegradedTierB(telemetry []engine.Telemetry) bool {
+	for _, t := range telemetry {
+		if t.Tier != engine.TierB {
+			continue
+		}
+		switch t.Status {
+		case engine.StatusBlocked, engine.StatusRateLimited, engine.StatusCooldownSkipped,
+			engine.StatusTimeout, engine.StatusError, engine.StatusParseDrift:
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pipeline) filterHealthyRescueEngines(candidates []engine.Engine) []engine.Engine {
+	if len(candidates) == 0 {
+		return nil
+	}
+	if p.sched == nil {
+		return candidates
+	}
+	healthy := make([]engine.Engine, 0, len(candidates))
+	for _, c := range candidates {
+		ci := p.sched.Circuit(c.ID())
+		if strings.EqualFold(ci.State, "open") || ci.CooldownRemaining > 0 {
+			continue
+		}
+		healthy = append(healthy, c)
+	}
+	return healthy
+}
+
+func appendUniqueID(ids []string, id string) []string {
+	for _, existing := range ids {
+		if strings.EqualFold(existing, id) {
+			return ids
+		}
+	}
+	return append(ids, id)
 }
 
 func (p *Pipeline) findHealthySubstitute(q engine.Query, skipped engine.Engine, selectedIDs, excludedIDs map[string]bool) engine.Engine {
@@ -369,24 +559,42 @@ func sharesVertical(a, b engine.Engine) bool {
 	return false
 }
 
-func (p *Pipeline) runSingleEngine(ctx context.Context, q engine.Query, e engine.Engine) struct {
-	tel engine.Telemetry
-	hs  *fusion.EngineHitSet
-} {
-	var out struct {
-		tel engine.Telemetry
-		hs  *fusion.EngineHitSet
-	}
+func (p *Pipeline) runSingleEngine(ctx context.Context, q engine.Query, e engine.Engine) engineOutcome {
+	return p.runSingleEngineWithTail(ctx, ctx, q, e, false, false, nil)
+}
+
+func (p *Pipeline) runSingleEngineWithTail(parentCtx, engCtx context.Context, q engine.Query, e engine.Engine, bestEffort, batchMode bool, softTailFired *atomic.Bool) engineOutcome {
+	var out engineOutcome
 	start := p.now()
 
-	var release func()
+	// In SearchBatch, let Tier B engines pace cleanly through per-engine rate limits (e.g. DDG 0.5 req/s)
+	// under parentCtx while still fast-failing on CooldownError if the circuit opens and capping in-flight HTTP.
+	acquireCtx := engCtx
+	if batchMode && e.Tier() == engine.TierB {
+		acquireCtx = parentCtx
+	}
+
 	if p.sched != nil {
-		var err error
-		release, err = p.sched.Acquire(ctx, e.ID(), e.Tier())
+		release, err := p.sched.Acquire(acquireCtx, e.ID(), e.Tier())
 		if err != nil {
+			releaseProbe(p.sched, e.ID())
+			var ce cooldownError
+			if errors.As(err, &ce) {
+				out.tel = engine.Telemetry{
+					Engine:      e.ID(),
+					Tier:        e.Tier(),
+					Status:      engine.StatusCooldownSkipped,
+					RetryAfterS: int(math.Ceil(ce.CooldownRetryAfter().Seconds())),
+					Reason:      "circuit or rate-limit cooldown",
+				}
+				return out
+			}
 			dur := p.now().Sub(start)
 			st := classifyAcquireError(err)
-			releaseProbe(p.sched, e.ID())
+			reason := err.Error()
+			if bestEffort && softTailFired != nil && softTailFired.Load() && parentCtx.Err() == nil && st == engine.StatusTimeout {
+				reason = "soft tail cutoff"
+			}
 			if p.metrics != nil {
 				p.metrics.RecordEngine(e.ID(), e.Tier(), st, dur)
 			}
@@ -395,23 +603,57 @@ func (p *Pipeline) runSingleEngine(ctx context.Context, q engine.Query, e engine
 				Tier:       e.Tier(),
 				Status:     st,
 				DurationMs: dur.Milliseconds(),
-				Reason:     err.Error(),
+				Reason:     reason,
+			}
+			return out
+		}
+		defer release()
+
+		// Guard against circuits that tripped while queued on schedulers that do not return CooldownError.
+		if ci := p.sched.Circuit(e.ID()); strings.EqualFold(ci.State, "open") || ci.CooldownRemaining > 0 {
+			releaseProbe(p.sched, e.ID())
+			out.tel = engine.Telemetry{
+				Engine:      e.ID(),
+				Tier:        e.Tier(),
+				Status:      engine.StatusCooldownSkipped,
+				RetryAfterS: int(math.Ceil(ci.CooldownRemaining.Seconds())),
+				Reason:      "circuit or rate-limit cooldown",
 			}
 			return out
 		}
 	}
 
-	resp := e.Search(ctx, q)
-	if release != nil {
-		release()
+	searchCtx := engCtx
+	var batchCancel context.CancelFunc
+	if batchMode && e.Tier() == engine.TierB && bestEffort && softTailFired != nil && softTailFired.Load() && parentCtx.Err() == nil {
+		capDur := p.tailCfg.softAfterHit
+		if capDur <= 0 {
+			capDur = defaultSoftTailAfterHit
+		}
+		searchCtx, batchCancel = context.WithTimeout(parentCtx, capDur)
+		defer batchCancel()
 	}
 
+	resp := e.Search(searchCtx, q)
 	dur := resp.Duration
 	if dur <= 0 {
 		dur = p.now().Sub(start)
 	}
+
+	softCut := bestEffort && softTailFired != nil && softTailFired.Load() && parentCtx.Err() == nil && resp.Status == engine.StatusTimeout
+	if softCut {
+		resp.Reason = "soft tail cutoff"
+	}
+
+	// RecordOutcome runs BEFORE deferred release() so queued storm callers immediately observe
+	// newly opened circuits (for example DDG HTTP 202) and skip without hammering upstream.
 	if p.sched != nil {
-		p.sched.RecordOutcome(e.ID(), resp.Status, resp.RetryAfter)
+		if softCut && e.Tier() == engine.TierB {
+			// Do not let soft tail cutoffs unfairly trip healthy Tier B circuit breakers.
+			releaseProbe(p.sched, e.ID())
+		} else {
+			p.sched.RecordOutcome(e.ID(), resp.Status, resp.RetryAfter)
+		}
 	}
 	if p.metrics != nil {
 		p.metrics.RecordEngine(e.ID(), e.Tier(), resp.Status, dur)
@@ -691,7 +933,7 @@ func (p *Pipeline) SearchBatch(ctx context.Context, req engine.BatchRequest) (en
 			defer func() { <-sem }()
 
 			q := mergeBatchQuery(req, bq)
-			sr, err := p.Search(bctx, q)
+			sr, err := p.search(bctx, q, true)
 			if err != nil {
 				code := string(serr.CodeInternal)
 				if c, ok := serr.CodeOf(err); ok {
@@ -1012,6 +1254,30 @@ func (p *Pipeline) Engines(_ context.Context, vertical engine.Vertical) (engine.
 	_, focusErr := p.lookPath(brand.ProductFocus.Binary)
 	_, trackErr := p.lookPath(brand.ProductTrack.Binary)
 
+	var hints []string
+	if vertical == "" || vertical == engine.VerticalAuto || vertical == engine.VerticalWeb {
+		ddgCooled := false
+		searxngReady := false
+		for _, e := range p.engines {
+			if e == nil {
+				continue
+			}
+			id := strings.ToLower(strings.TrimSpace(e.ID()))
+			if id == "ddg" && p.sched != nil {
+				ci := p.sched.Circuit(e.ID())
+				if !strings.EqualFold(ci.State, "closed") && ci.State != "" || ci.CooldownRemaining > 0 {
+					ddgCooled = true
+				}
+			}
+			if id == "searxng" && (e.Enabled() || e.KeyConfigured()) {
+				searxngReady = true
+			}
+		}
+		if ddgCooled && !searxngReady {
+			hints = append(hints, ddgCooldownHint)
+		}
+	}
+
 	return engine.EnginesResult{
 		Engines: list,
 		Siblings: engine.SiblingStatus{
@@ -1022,6 +1288,7 @@ func (p *Pipeline) Engines(_ context.Context, vertical engine.Vertical) (engine.
 		EgressMode:   string(p.cfg.Egress),
 		CacheEnabled: p.cache != nil && p.cfg.CacheMB > 0,
 		Version:      version.Version,
+		Hints:        hints,
 	}, nil
 }
 
@@ -1213,6 +1480,11 @@ func lookupToEngineStatus(st engine.LookupStatus) engine.Status {
 
 type probeReleaser interface {
 	ReleaseProbe(engineID string)
+}
+
+type cooldownError interface {
+	error
+	CooldownRetryAfter() time.Duration
 }
 
 func releaseProbe(sched engine.Scheduler, engineID string) {

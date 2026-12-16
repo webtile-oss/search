@@ -7,11 +7,14 @@ import (
 	"time"
 )
 
-// RateLimitPolicy declares an engine's per-engine concurrency and token-bucket rate budget.
+// RateLimitPolicy declares an engine's per-engine concurrency, token-bucket rate budget,
+// and optional circuit-breaker overrides.
 type RateLimitPolicy struct {
-	MaxConcurrency    int
-	RequestsPerSecond float64
-	Burst             int
+	MaxConcurrency      int
+	RequestsPerSecond   float64
+	Burst               int
+	FailureThreshold    int           // Optional consecutive-failure override before opening circuit (0 uses scheduler default).
+	TimeoutOpenCooldown time.Duration // Optional minimum cooldown when timeout/error trips the circuit (0 uses standard backoff ladder).
 }
 
 // HTTPRequest describes an outbound HTTP request executed by an upstream engine.

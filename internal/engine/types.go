@@ -512,6 +512,7 @@ type EnginesResult struct {
 	EgressMode   string        `json:"egressMode"`
 	CacheEnabled bool          `json:"cacheEnabled"`
 	Version      string        `json:"version"`
+	Hints        []string      `json:"hints,omitempty"`
 }
 
 // Response is returned by one Engine.Search invocation.

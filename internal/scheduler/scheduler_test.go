@@ -95,8 +95,8 @@ func TestCircuitBreakerBackoffAndHalfOpenProbe(t *testing.T) {
 		WithJitter(func(base time.Duration) time.Duration { return base }),
 	)
 
-	// 3 consecutive failures open the circuit for 30s.
-	s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+	// 3 consecutive generic failures open the circuit for 30s.
+	s.RecordOutcome("ddg", engine.StatusTimeout, 0)
 	s.RecordOutcome("ddg", engine.StatusParseDrift, 0)
 	if c := s.Circuit("ddg"); c.State != "closed" {
 		t.Fatalf("state after 2 failures = %q, want closed", c.State)
@@ -121,7 +121,7 @@ func TestCircuitBreakerBackoffAndHalfOpenProbe(t *testing.T) {
 	}
 
 	// Probe fails -> escalates to 60s, then 120s, then 300s.
-	s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+	s.RecordOutcome("ddg", engine.StatusError, 0)
 	if c := s.Circuit("ddg"); c.State != "open" || c.CooldownRemaining != 60*time.Second {
 		t.Fatalf("circuit after half_open fail = %+v, want open 60s", c)
 	}
@@ -279,7 +279,7 @@ func TestHalfOpenProbeReleaseAndSafetyExpiry(t *testing.T) {
 
 	// Open the circuit.
 	for range 3 {
-		s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+		s.RecordOutcome("ddg", engine.StatusError, 0)
 	}
 	now = now.Add(30 * time.Second)
 	if ok, _ := s.Allow("ddg"); !ok {
@@ -331,7 +331,7 @@ func TestStackExchangeOKBackoffAnd30mLadderConsistency(t *testing.T) {
 
 	// Backoff ladder climbs all the way to 30m (1800s).
 	for range 3 {
-		s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+		s.RecordOutcome("ddg", engine.StatusError, 0)
 	}
 	wantDurations := []time.Duration{
 		30 * time.Second,
@@ -409,5 +409,142 @@ func TestDecreasingRetryAfterDoesNotShortenOpenUntil(t *testing.T) {
 	ci = s.Circuit("ddg")
 	if ci.State != "open" || ci.CooldownRemaining != 110*time.Second {
 		t.Fatalf("Circuit after subsequent error = %+v, want open 110s", ci)
+	}
+}
+
+func TestStatusBlockedProgressiveCooldownAndReset(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := New(10, 10, 2,
+		WithNow(func() time.Time { return now }),
+		WithJitter(func(base time.Duration) time.Duration { return base }),
+	)
+
+	// 1st StatusBlocked trips immediately for 3m (no waiting for 3 failures).
+	s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+	if c := s.Circuit("ddg"); c.State != "open" || c.CooldownRemaining != 3*time.Minute {
+		t.Fatalf("circuit after 1st block = %+v, want open 3m", c)
+	}
+	// Duplicate block from same in-flight wave must not double-escalate while already open.
+	s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+	if c := s.Circuit("ddg"); c.State != "open" || c.CooldownRemaining != 3*time.Minute {
+		t.Fatalf("circuit after duplicate wave block = %+v, want open 3m", c)
+	}
+
+	// Half-open probe fails -> escalates to 10m -> 30m -> capped at 30m.
+	for _, want := range []time.Duration{10 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+		prev := s.Circuit("ddg").CooldownRemaining
+		now = now.Add(prev)
+		if ok, _ := s.Allow("ddg"); !ok {
+			t.Fatalf("expected half-open probe allowed after %v", prev)
+		}
+		s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+		if c := s.Circuit("ddg"); c.State != "open" || c.CooldownRemaining != want {
+			t.Fatalf("circuit after half-open block = %+v, want open %v", c, want)
+		}
+	}
+
+	// Successful probe resets progressive blocked level back to 3m on next block.
+	now = now.Add(30 * time.Minute)
+	if ok, _ := s.Allow("ddg"); !ok {
+		t.Fatal("expected probe allowed after 30m")
+	}
+	s.RecordOutcome("ddg", engine.StatusOK, 0)
+	if c := s.Circuit("ddg"); c.State != "closed" || c.CooldownRemaining != 0 {
+		t.Fatalf("circuit after OK = %+v, want closed", c)
+	}
+	s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+	if c := s.Circuit("ddg"); c.State != "open" || c.CooldownRemaining != 3*time.Minute {
+		t.Fatalf("circuit after reset + block = %+v, want open 3m", c)
+	}
+}
+
+func TestPerEngineFastTimeoutPolicyAndEscalation(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := New(10, 10, 2,
+		WithNow(func() time.Time { return now }),
+		WithJitter(func(base time.Duration) time.Duration { return base }),
+	)
+	s.RegisterPolicy("gdelt", engine.RateLimitPolicy{
+		MaxConcurrency:      1,
+		RequestsPerSecond:   0.2,
+		Burst:               1,
+		FailureThreshold:    2,
+		TimeoutOpenCooldown: 5 * time.Minute,
+	})
+
+	// 1st timeout stays closed; 2nd timeout opens immediately for 5m.
+	s.RecordOutcome("gdelt", engine.StatusTimeout, 0)
+	if c := s.Circuit("gdelt"); c.State != "closed" {
+		t.Fatalf("state after 1st timeout = %q, want closed", c.State)
+	}
+	s.RecordOutcome("gdelt", engine.StatusTimeout, 0)
+	if c := s.Circuit("gdelt"); c.State != "open" || c.CooldownRemaining != 5*time.Minute {
+		t.Fatalf("circuit after 2nd timeout = %+v, want open 5m", c)
+	}
+
+	// Half-open timeout escalates cleanly to 10m (600s).
+	now = now.Add(5 * time.Minute)
+	if ok, _ := s.Allow("gdelt"); !ok {
+		t.Fatal("expected half-open probe allowed after 5m")
+	}
+	s.RecordOutcome("gdelt", engine.StatusTimeout, 0)
+	if c := s.Circuit("gdelt"); c.State != "open" || c.CooldownRemaining != 10*time.Minute {
+		t.Fatalf("circuit after half-open timeout = %+v, want open 10m", c)
+	}
+
+	// OK resets circuit back to closed.
+	now = now.Add(10 * time.Minute)
+	if ok, _ := s.Allow("gdelt"); !ok {
+		t.Fatal("expected half-open probe allowed after 10m")
+	}
+	s.RecordOutcome("gdelt", engine.StatusOK, 0)
+	if c := s.Circuit("gdelt"); c.State != "closed" || c.CooldownRemaining != 0 {
+		t.Fatalf("circuit after OK = %+v, want closed", c)
+	}
+}
+
+func TestAcquireReturnsCooldownErrorWhenCircuitTripsWhileQueued(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := New(10, 10, 2,
+		WithNow(func() time.Time { return now }),
+		WithJitter(func(base time.Duration) time.Duration { return base }),
+	)
+	s.RegisterPolicy("ddg", engine.RateLimitPolicy{
+		MaxConcurrency:    1,
+		RequestsPerSecond: 0.5,
+		Burst:             1,
+	})
+
+	rel, err := s.Acquire(context.Background(), "ddg", engine.TierB)
+	if err != nil {
+		t.Fatalf("first Acquire failed: %v", err)
+	}
+
+	// Queue a second caller while first holds the single DDG slot.
+	errCh := make(chan error, 1)
+	go func() {
+		r2, aErr := s.Acquire(context.Background(), "ddg", engine.TierB)
+		if r2 != nil {
+			r2()
+		}
+		errCh <- aErr
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// First caller records StatusBlocked BEFORE releasing slot.
+	s.RecordOutcome("ddg", engine.StatusBlocked, 0)
+	rel()
+
+	select {
+	case aErr := <-errCh:
+		var ce *CooldownError
+		if !errors.As(aErr, &ce) {
+			t.Fatalf("queued Acquire err = %v, want *CooldownError", aErr)
+		}
+		if ce.CooldownRetryAfter() != 3*time.Minute {
+			t.Fatalf("CooldownRetryAfter = %v, want 3m", ce.CooldownRetryAfter())
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("queued Acquire hung instead of fast-failing on cooldown")
 	}
 }

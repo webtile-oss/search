@@ -56,14 +56,14 @@ func (d *DDG) KeySource() string { return "none" }
 func (d *DDG) DefaultLicense() string { return "" }
 
 // RateLimitDesc returns a human-readable rate limit description.
-func (d *DDG) RateLimitDesc() string { return "2 concurrent, 1 req/s" }
+func (d *DDG) RateLimitDesc() string { return "1 concurrent, 0.5 req/s" }
 
 // RatePolicy returns the per-engine concurrency and token-bucket policy.
 func (d *DDG) RatePolicy() engine.RateLimitPolicy {
 	return engine.RateLimitPolicy{
-		MaxConcurrency:    2,
-		RequestsPerSecond: 1.0,
-		Burst:             2,
+		MaxConcurrency:    1,
+		RequestsPerSecond: 0.5,
+		Burst:             1,
 	}
 }
 

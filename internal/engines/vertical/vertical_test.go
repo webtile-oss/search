@@ -830,7 +830,7 @@ func TestGDELTSearchAndDefaultDisabled(t *testing.T) {
 	if !gd.Enabled() {
 		t.Fatal("gdelt must be enabled when EnableGDELT=true")
 	}
-	if pol := gd.RatePolicy(); pol.MaxConcurrency != 1 || pol.RequestsPerSecond != 0.2 || pol.Burst != 1 {
+	if pol := gd.RatePolicy(); pol.MaxConcurrency != 1 || pol.RequestsPerSecond != 0.2 || pol.Burst != 1 || pol.FailureThreshold != 2 || pol.TimeoutOpenCooldown != 5*time.Minute {
 		t.Errorf("unexpected gdelt rate policy: %+v", pol)
 	}
 	sr := gd.Search(context.Background(), engine.Query{Query: "open search", TimeRange: engine.TimeRangeDay})
@@ -840,6 +840,34 @@ func TestGDELTSearchAndDefaultDisabled(t *testing.T) {
 	if sr.Hits[0].PublishedAt != "2026-12-08T14:30:00Z" || sr.Hits[0].Vertical != engine.VerticalNews {
 		t.Errorf("unexpected gdelt hit: %+v", sr.Hits[0])
 	}
+
+	// Verify GDELT tightens an 8s parent deadline down to <=3s and honors smaller q.TimeoutMs.
+	var remaining time.Duration
+	deadlineDoer := ctxFuncDoer(func(ctx context.Context, _ engine.HTTPRequest) (engine.HTTPResponse, error) {
+		dl, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("expected deadline on GDELT request context")
+		}
+		remaining = time.Until(dl)
+		return engine.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"articles":[]}`)}, nil
+	})
+	gdTimed := vertical.NewGDELT(deadlineDoer, cfg)
+	parentCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_ = gdTimed.Search(parentCtx, engine.Query{Query: "open search", TimeoutMs: 8000})
+	if remaining > 3100*time.Millisecond || remaining <= 0 {
+		t.Fatalf("GDELT deadline remaining = %v, want <= 3s cap", remaining)
+	}
+	_ = gdTimed.Search(parentCtx, engine.Query{Query: "open search", TimeoutMs: 1200})
+	if remaining > 1300*time.Millisecond || remaining <= 0 {
+		t.Fatalf("GDELT small TimeoutMs remaining = %v, want <= 1.2s", remaining)
+	}
+}
+
+type ctxFuncDoer func(ctx context.Context, req engine.HTTPRequest) (engine.HTTPResponse, error)
+
+func (f ctxFuncDoer) Do(ctx context.Context, req engine.HTTPRequest) (engine.HTTPResponse, error) {
+	return f(ctx, req)
 }
 
 func TestStatusMappingsAcrossEngines(t *testing.T) {

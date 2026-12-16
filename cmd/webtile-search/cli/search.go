@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/engine"
@@ -554,6 +555,8 @@ func printLookupText(w io.Writer, res engine.LookupResult) {
 	}
 }
 
+const ddgSearXNGHint = `DuckDuckGo is in cooldown; run "webtile-search searxng init" and set WEBTILE_SEARCH_SEARXNG_URL for reliable self-hosted web search.`
+
 func printEnginesText(w io.Writer, res engine.EnginesResult) {
 	_, _ = fmt.Fprintf(w, "version: %s | egress: %s | cache: %t | siblings: scrape=%t focus=%t track=%t\n\n",
 		res.Version, res.EgressMode, res.CacheEnabled, res.Siblings.ScrapeDetected, res.Siblings.FocusDetected, res.Siblings.TrackDetected)
@@ -562,9 +565,49 @@ func printEnginesText(w io.Writer, res engine.EnginesResult) {
 		if e.Enabled {
 			state = "enabled"
 		}
-		_, _ = fmt.Fprintf(w, "%-14s tier=%s state=%-8s circuit=%-10s verticals=%s\n",
-			e.ID, e.Tier, state, e.CircuitState, verticalListString(e.Verticals))
+		cooldown := ""
+		if e.CooldownRemainingMs > 0 {
+			cooldown = " cooldown=" + formatCooldownMs(e.CooldownRemainingMs)
+		}
+		_, _ = fmt.Fprintf(w, "%-14s tier=%s state=%-8s circuit=%-10s%s verticals=%s\n",
+			e.ID, e.Tier, state, e.CircuitState, cooldown, verticalListString(e.Verticals))
 	}
+	hints := collectEngineHints(res)
+	if len(hints) > 0 {
+		_, _ = fmt.Fprintln(w)
+		for _, hint := range hints {
+			_, _ = fmt.Fprintf(w, "hint: %s\n", hint)
+		}
+	}
+}
+
+func collectEngineHints(res engine.EnginesResult) []string {
+	if len(res.Hints) > 0 {
+		return res.Hints
+	}
+	ddgCooled := false
+	searxngConfigured := false
+	for _, e := range res.Engines {
+		id := strings.ToLower(strings.TrimSpace(e.ID))
+		if id == "ddg" && ((e.CircuitState != "" && !strings.EqualFold(e.CircuitState, "closed")) || e.CooldownRemainingMs > 0) {
+			ddgCooled = true
+		}
+		if id == "searxng" && (e.Enabled || e.KeyConfigured) {
+			searxngConfigured = true
+		}
+	}
+	if ddgCooled && !searxngConfigured {
+		return []string{ddgSearXNGHint}
+	}
+	return nil
+}
+
+func formatCooldownMs(ms int64) string {
+	if ms <= 0 {
+		return "0s"
+	}
+	secs := (ms + 999) / 1000
+	return (time.Duration(secs) * time.Second).String()
 }
 
 func verticalListString(vs []engine.Vertical) string {
