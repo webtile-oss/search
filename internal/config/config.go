@@ -137,10 +137,9 @@ type Config struct {
 func Default() Config {
 	cfgDir, _ := os.UserConfigDir()
 	cacheDir, _ := os.UserCacheDir()
-	runtimeDir := defaultRuntimeDir(cacheDir)
 	return Config{
 		ListenAddr:       brand.DefaultListenAddr,
-		SocketPath:       filepath.Join(runtimeDir, "daemon.sock"),
+		SocketPath:       DefaultSocketPath(),
 		DaemonIdle:       30 * time.Minute,
 		CacheMB:          16,
 		CacheTTLWeb:      5 * time.Minute,
@@ -175,18 +174,6 @@ func safeDirPath(base, elem string) string {
 		return ""
 	}
 	return brand.DirPath(base, elem)
-}
-
-func defaultRuntimeDir(cacheDir string) string {
-	if runtime.GOOS != "windows" {
-		if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
-			return brand.DirPath(xdg)
-		}
-	}
-	if strings.TrimSpace(cacheDir) != "" {
-		return brand.DirPath(cacheDir, "run")
-	}
-	return ""
 }
 
 // LoadFromEnv loads config.toml (if present), credentials.toml (if present and 0600),

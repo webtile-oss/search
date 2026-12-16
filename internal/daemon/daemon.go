@@ -284,8 +284,8 @@ func (s *Server) newHTTPServer(handler http.Handler) *http.Server {
 }
 
 func acquireAndListenUnix(socketPath string) (net.Listener, func() error, error) {
-	if len(socketPath) >= 104 {
-		return nil, nil, serr.New(serr.CodeInvalidRequest, fmt.Sprintf("daemon: unix socket path exceeds 103 bytes (%d): %s", len(socketPath), socketPath))
+	if err := config.CheckSocketPath(socketPath); err != nil {
+		return nil, nil, serr.New(serr.CodeInvalidRequest, "daemon: "+err.Error())
 	}
 	if err := ensurePrivateDir(filepath.Dir(socketPath)); err != nil {
 		return nil, nil, err
@@ -458,6 +458,9 @@ func resolveClientAndSpawn(cfg config.Config) (*client.Client, []string, string,
 		idle = 30 * time.Minute
 	}
 	if supportsUnixSockets && cfg.SocketPath != "" {
+		if err := cfg.ValidateSocket(); err != nil {
+			return nil, nil, "", err
+		}
 		c, err := client.NewUnix(cfg.SocketPath, cfg.AuthToken)
 		if err != nil {
 			return nil, nil, "", err

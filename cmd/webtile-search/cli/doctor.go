@@ -201,6 +201,11 @@ func buildDoctorReport(ctx context.Context, host doctorHost, rt Runtime) doctorR
 				report.Config.Error = listenerErr.Error()
 			}
 		}
+		if socketErr := cfg.ValidateSocket(); socketErr != nil {
+			report.OK = false
+			report.Config.Valid = false
+			report.Config.Error = socketErr.Error()
+		}
 	}
 
 	// Credentials inspection: key names + provenance ONLY, NEVER values!

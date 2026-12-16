@@ -127,6 +127,11 @@ func (c *commonConfigFlags) resolve(fs *flag.FlagSet, standalone bool) (config.C
 	if err := cfg.Validate(); err != nil {
 		return config.Config{}, err
 	}
+	if !standalone {
+		if err := cfg.ValidateSocket(); err != nil {
+			return config.Config{}, err
+		}
+	}
 	return cfg, nil
 }
 

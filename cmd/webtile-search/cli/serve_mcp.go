@@ -104,6 +104,10 @@ func runServe(ctx context.Context, args []string, _ io.Reader, _, stderr io.Writ
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return ExitUsage
 	}
+	if err := cfg.ValidateSocket(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		return ExitUsage
+	}
 
 	if rt == nil {
 		_, _ = fmt.Fprintf(stderr, "%s: runtime is not configured\n", brand.BinaryName)
