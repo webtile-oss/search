@@ -99,11 +99,32 @@ func NewWithLogger(svc engine.Service, notice engine.UpdateNoticeProvider, logge
 	return srv
 }
 
-// RunStdio serves srv over stdin/stdout using newline-delimited JSON-RPC.
-func RunStdio(ctx context.Context, srv *mcp.Server) error {
-	if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil {
+// RunStdio serves srv over newline-delimited JSON-RPC read from in and written to out. It returns when the client closes
+// in or the session fails. out receives only JSON-RPC frames. Closing in and out is left to the caller.
+//
+// When in ends, RunStdio waits up to stdinDrainTimeout for the requests that it read to be answered and written, so a
+// client that pipes its requests and closes stdin at once still receives every response, and a tool call that is still
+// running is not cancelled by the end of input. A request that the client cancels is not waited for: the SDK still
+// answers it, with an isError result, and the tool logs the cancellation at debug level.
+func RunStdio(ctx context.Context, srv *mcp.Server, in io.Reader, out io.Writer) error {
+	pending := newPendingRequests()
+	transport := &mcp.IOTransport{
+		Reader: io.NopCloser(&requestReader{ctx: ctx, in: in, pending: pending}),
+		Writer: nopWriteCloser{Writer: &responseWriter{out: out, pending: pending}},
+	}
+	if err := srv.Run(ctx, transport); err != nil {
 		return fmt.Errorf("serve mcp over stdio: %w", err)
 	}
+	return nil
+}
+
+// nopWriteCloser adds a no-op Close to an io.Writer, so the caller keeps ownership of the stream.
+type nopWriteCloser struct {
+	io.Writer
+}
+
+// Close does nothing.
+func (nopWriteCloser) Close() error {
 	return nil
 }
 

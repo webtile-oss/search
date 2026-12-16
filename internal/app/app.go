@@ -333,8 +333,8 @@ func (r *Runtime) RunServe(ctx context.Context, cfg config.Config, idle time.Dur
 	})
 }
 
-// RunMCP runs the native MCP server over stdio, attaching to or starting the shared local daemon
-// unless standalone is requested.
+// RunMCP runs the native MCP server over stdio. Unless standalone is requested, the first tool call attaches
+// to or starts the shared local daemon; initialize and tools/list never do.
 func (r *Runtime) RunMCP(ctx context.Context, cfg config.Config, standalone bool) error {
 	logger := newLogger(r.logWriter(), cfg.LogLevel)
 
@@ -358,18 +358,16 @@ func (r *Runtime) RunMCP(ctx context.Context, cfg config.Config, standalone bool
 			st.Notifier.Check(checkCtx)
 		}()
 		mcpSrv := mcpserver.NewWithLogger(st.Service, st.Notifier, logger)
-		return mcpserver.RunStdio(ctx, mcpSrv)
+		return mcpserver.RunStdio(ctx, mcpSrv, os.Stdin, os.Stdout)
 	}
 
-	// Attach now so the daemon starts with the MCP server, but keep serving when that fails: every tool
-	// call retries and returns the cause, which the harness shows to the user.
+	// The daemon is attached on the first tool call, not at startup. A client that only lists the tools
+	// (a harness probing its servers, or "doctor") starts no daemon, and a failed attach is reported in the
+	// tool result and retried by the next call.
 	svc := newLazyService(func(ctx context.Context) (engine.Service, func(), error) {
 		return r.GetService(ctx, cfg, false)
 	}, logger)
 	defer svc.Close()
-	if _, err := svc.connect(ctx); err != nil {
-		logger.WarnContext(ctx, "serving MCP without the daemon; tool calls retry and report the error", "error", err)
-	}
 
 	var bgWG sync.WaitGroup
 	bgCtx, cancelBG := context.WithCancel(ctx)
@@ -414,7 +412,7 @@ func (r *Runtime) RunMCP(ctx context.Context, cfg config.Config, standalone bool
 	}
 
 	mcpSrv := mcpserver.NewWithLogger(svc, notifier, logger)
-	return mcpserver.RunStdio(ctx, mcpSrv)
+	return mcpserver.RunStdio(ctx, mcpSrv, os.Stdin, os.Stdout)
 }
 
 // EgressStatus probes the configured outbound egress layer and checks for duplicate WireGuard keys.
