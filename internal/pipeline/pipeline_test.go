@@ -18,6 +18,7 @@ import (
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/scheduler"
 	"github.com/webtile-oss/search/internal/serr"
+	"github.com/webtile-oss/search/internal/urlnorm"
 )
 
 type fakeEngine struct {
@@ -879,5 +880,115 @@ func TestPipelineLookupPaperArXivVariantsAndInvalidMultiCandidate(t *testing.T) 
 	if oaCalls.Load() != 1 || crCalls.Load() != 1 || axCalls.Load() != 1 {
 		t.Fatalf("expected openalex->crossref->arxiv continuation on local errors, got oa=%d cr=%d ax=%d",
 			oaCalls.Load(), crCalls.Load(), axCalls.Load())
+	}
+}
+
+func TestPipelineBlacksmithRunnerLabelsOfflineFixture(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	ddg := &fakeEngine{
+		id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			return engine.Response{
+				Status: engine.StatusOK,
+				Hits: []engine.RawHit{
+					{
+						URL:      "https://www.devopsschool.com/tutorials/github-actions-complete-tutorial-production-handbook/",
+						Title:    "GitHub Actions — Complete Tutorial & Production Handbook – Tutorials",
+						Snippet:  "2026 note Current GitHub-hosted runner labels include modern images such as ubuntu-26.04.",
+						Vertical: engine.VerticalWeb,
+					},
+					{
+						URL:      "https://docs.blacksmith.sh/blacksmith-runners/overview",
+						Title:    "Instance Types - Blacksmith",
+						Snippet:  "Configure runs-on runner labels for Blacksmith GitHub Actions runners such as blacksmith-4vcpu-ubuntu-2404.",
+						Vertical: engine.VerticalWeb,
+					},
+				},
+			}
+		},
+	}
+	mwmbl := &fakeEngine{
+		id: "mwmbl", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			return engine.Response{
+				Status: engine.StatusOK,
+				Hits: []engine.RawHit{
+					{
+						URL:      "https://github.blog/changelog/2021-11-24-api-support-for-managing-labels-of-actions-self-hosted-runners",
+						Title:    "API support for managing labels of Actions self-hosted runners - The GitHub Blog",
+						Snippet:  "It is now possible to list, add, and remove runner labels for Actions self-hosted runners via API.",
+						Vertical: engine.VerticalWeb,
+					},
+					{
+						URL:      "http://github.com/Shinobi881/Spec_runner/labels",
+						Title:    "Labels · Shinobi881/Spec_runner · GitHub",
+						Snippet:  "Saved searches Use saved searches to filter your results more quickly You signed in with another tab or window. Reload to refresh your session.",
+						Vertical: engine.VerticalWeb,
+					},
+					{
+						URL:      "https://www.devopsschool.com/tutorials/github-actions-complete-tutorial-production-handbook/",
+						Title:    "GitHub Actions — Complete Tutorial & Production Handbook – Tutorials",
+						Snippet:  "2026 note Current GitHub-hosted runner labels include modern images such as ubuntu-26.04.",
+						Vertical: engine.VerticalWeb,
+					},
+					{
+						URL:      "https://github.blog/changelog/2021-11-30-configure-email-notifications-for-new-deploy-keys",
+						Title:    "Configure email notifications for new deploy keys - The GitHub Blog",
+						Snippet:  "It is now possible to list, add, and remove runner labels for Actions self-hosted runners via API.",
+						Vertical: engine.VerticalWeb,
+					},
+					{
+						URL:      "https://docs.github.com/billing/reference/actions-runner-pricing",
+						Title:    "Actions runner pricing - GitHub Docs",
+						Snippet:  "Reference information for calculating the cost of using different GitHub-hosted runners.",
+						Vertical: engine.VerticalWeb,
+					},
+				},
+			}
+		},
+	}
+	github := &fakeEngine{
+		id: "github", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalCode}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			return engine.Response{Status: engine.StatusEmpty}
+		},
+	}
+	se := &fakeEngine{
+		id: "stackexchange", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalDiscussions}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			return engine.Response{Status: engine.StatusEmpty}
+		},
+	}
+
+	p := New(
+		config.Default(),
+		[]engine.Engine{ddg, mwmbl, github, se},
+		urlnorm.New(),
+		newFakeCache(),
+		newFakeScheduler(),
+		&fakeMetrics{},
+		nil,
+		WithClock(func() time.Time { return fixedNow }),
+	)
+	res, err := p.Search(context.Background(), engine.Query{
+		Query:      "Blacksmith GitHub Actions runner labels",
+		Vertical:   engine.VerticalAuto,
+		MaxResults: 10,
+	})
+	if err != nil {
+		t.Fatalf("Search error: %v", err)
+	}
+	if res.Status != engine.VerdictOK {
+		t.Fatalf("Status = %q, want ok", res.Status)
+	}
+	if len(res.Results) < 3 {
+		t.Fatalf("expected >=3 results, got %d", len(res.Results))
+	}
+	if res.Results[0].URL != "https://docs.blacksmith.sh/blacksmith-runners/overview" {
+		t.Fatalf("rank #1 = %q, want https://docs.blacksmith.sh/blacksmith-runners/overview (results=%+v)",
+			res.Results[0].URL, res.Results)
 	}
 }

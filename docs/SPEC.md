@@ -156,8 +156,8 @@ Verticals: `auto`, `web`, `code`, `packages`, `papers`, `discussions`, `referenc
 1. Applies `includeDomains` / `excludeDomains` before scoring and top-N slicing.
 2. Merges duplicate canonical URLs across engines into one item, preserving all `sources[]` (`{engine, tier, rank}`) and preferring richer Tier A descriptions.
 3. **Defined Score Formula (Pure Go, Zero Neural Weights):**
-   $$\text{score}(d) = \sum_{e \in \text{sources}(d)} \frac{w_e}{60 + \text{rank}_e(d)} + 0.05 \cdot \text{termOverlap}(q, d_{\text{title+snippet}})$$
-   where `w_e` defaults to `1.0` (`1.15` for Tier A vertical matches when a vertical was explicitly requested), `termOverlap` is the bounded `[0, 1]` fraction of unique normalized query tokens present in title/snippet (no unstable mini-batch IDF), and tie-breaks favor multi-engine consensus count then canonical URL order.
+   $$\text{score}(d) = \sum_{e \in \text{sources}(d)} \frac{w_e}{60 + \text{rank}_e(d)} + 0.04 \cdot \text{fieldedOverlap}(q, d) + \text{authority}(q, d) + \text{surfaceAdj}(q, d)$$
+   where `w_e` defaults to `1.0` (`1.15` for Tier A vertical matches when a vertical was explicitly requested), `fieldedOverlap` scores normalized query tokens (with light singular/plural matching and bounded `[1, 2]` rarity weighting on pools of 4+ candidates) across domain, title, URL path, and non-boilerplate snippet fields, `authority` boosts official product documentation hosts/paths whose domain matches query brand terms, `surfaceAdj` gently downranks third-party tutorials, stale dated changelogs, and code-host tracker/login-wall chrome unless the query asks for them, and tie-breaks favor multi-engine consensus count then canonical URL order.
 4. **Pluggable `Reranker` seam** (`Rerank(ctx, query, candidates) ([]float64, error)`) matches `webtile-focus`'s `symsearch.Scorer`; defaults to `nil` in v0.1.
 
 ### 5.3 Token-Lean Budgets & Scrape-Aligned Batch Spill

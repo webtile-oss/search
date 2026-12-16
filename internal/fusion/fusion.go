@@ -38,6 +38,8 @@ type candidateEntry struct {
 // Options configures per-invocation fusion behavior without altering query-wide filters.
 type Options struct {
 	WebIncludeDomains []string
+	// ReferenceYear optionally overrides the current UTC year used for stale-date checks (defaults to current UTC year).
+	ReferenceYear int
 }
 
 // Fuse normalizes, domain-filters, deduplicates, scores, optionally reranks, and caps hits.
@@ -114,12 +116,14 @@ func FuseWithOptions(ctx context.Context, q engine.Query, responses []EngineHitS
 	}
 
 	items := make([]engine.ResultItem, 0, len(order))
-	queryTokens := tokenize(q.Query)
 	for _, cid := range order {
-		item := byCanonical[cid].item
-		item.Score = computeScore(item, queryTokens, explicitVertical)
-		items = append(items, item)
+		items = append(items, byCanonical[cid].item)
 	}
+	refYear := opts.ReferenceYear
+	if refYear <= 0 {
+		refYear = defaultReferenceYear()
+	}
+	scoreItems(items, q, explicitVertical, refYear)
 
 	if reranker != nil && len(items) > 0 {
 		if scores, err := reranker.Rerank(ctx, q.Query, items); err == nil && len(scores) == len(items) {
@@ -273,40 +277,6 @@ func mergeMetadata(dst *engine.ResultItem, hasTierA *bool, tier engine.Tier, hit
 	if dst.Vertical == "" || (preferTierA && hit.Vertical != "") {
 		dst.Vertical = hit.Vertical
 	}
-}
-
-func computeScore(item engine.ResultItem, queryTokens []string, explicitVertical bool) float64 {
-	var rrf float64
-	for _, s := range item.Sources {
-		w := 1.0
-		if s.Tier == engine.TierA && explicitVertical {
-			w = 1.15
-		}
-		rrf += w / (60.0 + float64(s.Rank))
-	}
-	overlap := termOverlap(queryTokens, item.Title+" "+item.Snippet)
-	score := rrf + 0.05*overlap
-	if item.Cloaked {
-		score *= 0.5
-	}
-	return score
-}
-
-func termOverlap(queryTokens []string, text string) float64 {
-	if len(queryTokens) == 0 {
-		return 0
-	}
-	docSet := make(map[string]bool)
-	for _, tok := range tokenize(text) {
-		docSet[tok] = true
-	}
-	matched := 0
-	for _, qt := range queryTokens {
-		if docSet[qt] {
-			matched++
-		}
-	}
-	return float64(matched) / float64(len(queryTokens))
 }
 
 func tokenize(s string) []string {

@@ -148,7 +148,10 @@ func (m *Mwmbl) Search(ctx context.Context, q engine.Query) engine.Response {
 		}
 	}
 
-	limit := webParseCap(q)
+	// Mwmbl returns the full candidate list in a single response without an upstream limit parameter.
+	// Retain a wider candidate pool (up to 30, or higher when requested, capped at 50) so fusion can
+	// promote specific matches that Mwmbl ranks below noisy generic pages.
+	limit := minInt(max(webParseCap(q), 30), 50)
 
 	hits := make([]engine.RawHit, 0, minInt(len(items), limit))
 	for _, it := range items {

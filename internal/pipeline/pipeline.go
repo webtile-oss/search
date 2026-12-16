@@ -226,6 +226,7 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 
 	fused, err := fusion.FuseWithOptions(tctx, q, hitSets, p.norm, p.reranker, fusion.Options{
 		WebIncludeDomains: webIncludeDomains,
+		ReferenceYear:     p.now().UTC().Year(),
 	})
 	if err != nil {
 		return engine.SearchResult{}, err

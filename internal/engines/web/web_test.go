@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/webtile-oss/search/internal/config"
@@ -122,6 +123,28 @@ func TestMwmbl(t *testing.T) {
 	if resp.Hits[0].Title != "Mwmbl Doc" || resp.Hits[0].Snippet != "Open search index." {
 		t.Fatalf("unexpected hit: %+v", resp.Hits[0])
 	}
+
+	t.Run("retains wider candidate pool up to 30 for fusion", func(t *testing.T) {
+		var items strings.Builder
+		items.WriteByte('[')
+		for i := range 35 {
+			if i > 0 {
+				items.WriteByte(',')
+			}
+			items.WriteString(`{"url":"https://example.org/p/`)
+			items.WriteByte(byte('a' + (i % 26)))
+			items.WriteByte(byte('0' + (i / 26)))
+			items.WriteString(`","title":"Doc","extract":"Snippet"}`)
+		}
+		items.WriteByte(']')
+		mWide := NewMwmbl(&fakeDoer{fn: func(_ context.Context, _ engine.HTTPRequest) (engine.HTTPResponse, error) {
+			return engine.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(items.String())}, nil
+		}}, cfg)
+		wideResp := mWide.Search(context.Background(), engine.Query{Query: "search", MaxResults: 10})
+		if wideResp.Status != engine.StatusOK || len(wideResp.Hits) != 30 {
+			t.Fatalf("status=%q len=%d, want ok/30", wideResp.Status, len(wideResp.Hits))
+		}
+	})
 }
 
 type timeoutNetErr struct{}
