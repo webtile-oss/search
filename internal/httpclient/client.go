@@ -510,19 +510,19 @@ func (s tlsSender) Close() {
 // browserPlatform is how a browser on one operating system names itself. Chrome and Firefox report a frozen platform
 // string that does not change with the CPU, so the table has one row per operating system.
 type browserPlatform struct {
-	chromeToken  string // the platform part of the Chrome user agent
-	firefoxToken string // the platform part of the Firefox user agent
-	hintName     string // the Sec-Ch-Ua-Platform value, without quotes
+	chromeOS  string // the platform part of the Chrome user agent
+	firefoxOS string // the platform part of the Firefox user agent
+	hintName  string // the Sec-Ch-Ua-Platform value, without quotes
 }
 
 func platformFor(goos string) browserPlatform {
 	switch goos {
 	case "darwin":
-		return browserPlatform{chromeToken: "Macintosh; Intel Mac OS X 10_15_7", firefoxToken: "Macintosh; Intel Mac OS X 10.15", hintName: "macOS"}
+		return browserPlatform{chromeOS: "Macintosh; Intel Mac OS X 10_15_7", firefoxOS: "Macintosh; Intel Mac OS X 10.15", hintName: "macOS"}
 	case "windows":
-		return browserPlatform{chromeToken: "Windows NT 10.0; Win64; x64", firefoxToken: "Windows NT 10.0; Win64; x64", hintName: "Windows"}
+		return browserPlatform{chromeOS: "Windows NT 10.0; Win64; x64", firefoxOS: "Windows NT 10.0; Win64; x64", hintName: "Windows"}
 	default:
-		return browserPlatform{chromeToken: "X11; Linux x86_64", firefoxToken: "X11; Linux x86_64", hintName: "Linux"}
+		return browserPlatform{chromeOS: "X11; Linux x86_64", firefoxOS: "X11; Linux x86_64", hintName: "Linux"}
 	}
 }
 
@@ -530,7 +530,7 @@ func platformFor(goos string) browserPlatform {
 func chromeIdentity(goos string) http.Header {
 	p := platformFor(goos)
 	return http.Header{
-		"User-Agent":         {"Mozilla/5.0 (" + p.chromeToken + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"},
+		"User-Agent":         {"Mozilla/5.0 (" + p.chromeOS + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"},
 		"Sec-Ch-Ua":          {`"Chromium";v="154", "Google Chrome";v="154", "Not:A-Brand";v="99"`},
 		"Sec-Ch-Ua-Mobile":   {"?0"},
 		"Sec-Ch-Ua-Platform": {`"` + p.hintName + `"`},
@@ -542,7 +542,7 @@ func chromeIdentity(goos string) http.Header {
 func firefoxIdentity(goos string) http.Header {
 	p := platformFor(goos)
 	return http.Header{
-		"User-Agent": {"Mozilla/5.0 (" + p.firefoxToken + "; rv:148.0) Gecko/20100101 Firefox/148.0"},
+		"User-Agent": {"Mozilla/5.0 (" + p.firefoxOS + "; rv:148.0) Gecko/20100101 Firefox/148.0"},
 	}
 }
 

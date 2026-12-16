@@ -177,6 +177,8 @@ func safeDirPath(base, elem string) string {
 }
 
 // Suffixes of the environment variables that carry a credential or a private endpoint, after the WEBTILE_SEARCH_ prefix.
+//
+//nolint:gosec // G101: environment variable name suffixes, never secret values.
 const (
 	credentialGitHubToken   = "GITHUB_TOKEN"
 	credentialOpenAlexKey   = "OPENALEX_API_KEY"

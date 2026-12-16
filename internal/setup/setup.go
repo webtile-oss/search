@@ -308,7 +308,7 @@ func (e usageError) Unwrap() error { return e.err }
 
 // Plan inspects the local machine and computes the setup plan without modifying user files or
 // registering MCP servers. Callers that execute Apply or finish inspecting should call Cleanup.
-func Plan(ctx context.Context, opts Options, env Env) (PlanResult, error) {
+func Plan(_ context.Context, opts Options, env Env) (PlanResult, error) {
 	if opts.UpdateCheck != "" {
 		if opts.UpdateCheck != "on" && opts.UpdateCheck != "off" {
 			return PlanResult{}, usageError{fmt.Errorf("--update-check must be on or off, got %q", opts.UpdateCheck)}

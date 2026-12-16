@@ -311,9 +311,13 @@ func editCodexEnvVars(path string, names []string, scanEnv harnesscan.Env) error
 }
 
 // replaceFileAtomically writes data to path through a temporary file in the same folder, so a reader never sees half of it.
-// path must not be a symbolic link that should survive: the caller resolves the link first.
+// A symbolic link at path is resolved first so the temporary file is created next to the target and the link stays in place.
 func replaceFileAtomically(path string, data []byte, mode fs.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+"-*")
 	if err != nil {
 		return err
 	}
@@ -326,7 +330,7 @@ func replaceFileAtomically(path string, data []byte, mode fs.FileMode) error {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(name, path)
+		err = os.Rename(name, target)
 	}
 	if err != nil {
 		_ = os.Remove(name)

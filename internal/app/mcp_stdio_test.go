@@ -31,7 +31,7 @@ func runMCPOnPipe(t *testing.T, rt *app.Runtime, cfg config.Config, standalone b
 	}
 	_ = pw.Close()
 	outPath := filepath.Join(t.TempDir(), "stdout")
-	out, err := os.Create(outPath)
+	out, err := os.Create(outPath) //nolint:gosec // G304: test capture file under t.TempDir().
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func runMCPOnPipe(t *testing.T, rt *app.Runtime, cfg config.Config, standalone b
 	}()
 
 	runErr := rt.RunMCP(t.Context(), cfg, standalone)
-	data, readErr := os.ReadFile(outPath)
+	data, readErr := os.ReadFile(outPath) //nolint:gosec // G304: test capture file under t.TempDir().
 	if readErr != nil {
 		t.Fatal(readErr)
 	}

@@ -613,6 +613,19 @@ func TestEditCodexEnvVarsRefusesWhatItCannotEdit(t *testing.T) {
 	if err := editCodexEnvVars(filepath.Join(h.home, "missing.toml"), codexForwardedEnv(), h.env().scanEnv()); err == nil {
 		t.Fatal("editCodexEnvVars() on a missing file succeeded")
 	}
+	dangling := filepath.Join(h.home, "dangling.toml")
+	if err := os.Symlink(filepath.Join(h.home, "nowhere.toml"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := editCodexEnvVars(dangling, codexForwardedEnv(), h.env().scanEnv()); err == nil {
+		t.Fatal("editCodexEnvVars() on a dangling symlink succeeded")
+	}
+	if info, err := os.Lstat(dangling); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("dangling symlink was altered: %v, %v", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(h.home, "nowhere.toml")); !os.IsNotExist(err) {
+		t.Fatalf("dangling symlink target was created: %v", err)
+	}
 }
 
 func skillPathIn(base string, rel ...string) string {
