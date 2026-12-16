@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/webtile-oss/search/internal/serr"
@@ -70,5 +71,38 @@ func TestBatchRequestDefaults(t *testing.T) {
 	empty := BatchRequest{}
 	if err := empty.ApplyDefaults(false); err == nil {
 		t.Fatalf("expected empty batch to fail")
+	}
+}
+
+// TestQueryLengthCountsCharactersNotBytes checks that a query, a batch query and a lookup target are limited to 512
+// characters, so 200 Chinese characters (600 UTF-8 bytes) are accepted and 513 are refused.
+func TestQueryLengthCountsCharactersNotBytes(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		text    string
+		wantErr bool
+	}{
+		{name: "200 CJK characters, 600 bytes", text: strings.Repeat("日", 200)},
+		{name: "512 CJK characters, 1536 bytes", text: strings.Repeat("日", 512)},
+		{name: "513 CJK characters", text: strings.Repeat("日", 513), wantErr: true},
+		{name: "512 ASCII characters", text: strings.Repeat("a", 512)},
+		{name: "513 ASCII characters", text: strings.Repeat("a", 513), wantErr: true},
+		{name: "512 emoji, 2048 bytes", text: strings.Repeat("🔎", 512)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			q := Query{Query: tt.text}
+			batch := BatchRequest{Queries: []BatchQueryItem{{Query: tt.text}}}
+			lookup := LookupRequest{Kind: LookupKindWiki, Target: tt.text}
+			for label, err := range map[string]error{"search": q.ApplyDefaults(), "batch": batch.ApplyDefaults(false), "lookup": lookup.ApplyDefaults()} {
+				if gotErr := err != nil; gotErr != tt.wantErr {
+					t.Errorf("%s: error = %v, want error %v", label, err, tt.wantErr)
+				}
+				if err != nil && !strings.Contains(err.Error(), "512 characters") {
+					t.Errorf("%s: error %q does not name the 512-character limit", label, err)
+				}
+			}
+		})
 	}
 }

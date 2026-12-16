@@ -6,9 +6,14 @@ import (
 	"context"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/webtile-oss/search/internal/serr"
 )
+
+// maxQueryRunes is the longest query, batch query or lookup target in characters. It counts characters, not UTF-8 bytes,
+// so a query in a script that needs three bytes per character gets the same room as an ASCII one.
+const maxQueryRunes = 512
 
 // Tier classifies an upstream search engine by provenance and activation policy.
 type Tier string
@@ -141,7 +146,7 @@ type Query struct {
 // ApplyDefaults fills unset Query fields with canonical defaults and validates bounds.
 func (q *Query) ApplyDefaults() error {
 	q.Query = strings.TrimSpace(q.Query)
-	if q.Query == "" || len(q.Query) > 512 {
+	if q.Query == "" || utf8.RuneCountInString(q.Query) > maxQueryRunes {
 		return serr.New(serr.CodeInvalidRequest, "query must be 1 to 512 characters")
 	}
 	if q.Vertical == "" {
@@ -269,7 +274,7 @@ func (b *BatchRequest) ApplyDefaults(defaultSpill bool) error {
 	for i := range b.Queries {
 		item := &b.Queries[i]
 		item.Query = strings.TrimSpace(item.Query)
-		if item.Query == "" || len(item.Query) > 512 {
+		if item.Query == "" || utf8.RuneCountInString(item.Query) > maxQueryRunes {
 			return serr.New(serr.CodeInvalidRequest, "each batch query must be 1 to 512 characters")
 		}
 		if item.Vertical != "" && !ValidVertical(item.Vertical) {
@@ -305,7 +310,7 @@ type LookupRequest struct {
 // ApplyDefaults validates and fills LookupRequest defaults, resolving eco:name conflicts (m3).
 func (r *LookupRequest) ApplyDefaults() error {
 	r.Target = strings.TrimSpace(r.Target)
-	if r.Target == "" || len(r.Target) > 512 {
+	if r.Target == "" || utf8.RuneCountInString(r.Target) > maxQueryRunes {
 		return serr.New(serr.CodeInvalidRequest, "target must be 1 to 512 characters")
 	}
 	switch r.Kind {
