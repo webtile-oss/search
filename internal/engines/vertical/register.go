@@ -5,7 +5,7 @@ import (
 	"github.com/webtile-oss/search/internal/engine"
 )
 
-// RegisterAll constructs all 13 Tier A vertical engines in deterministic order.
+// RegisterAll constructs all 15 Tier A vertical engines in deterministic order.
 func RegisterAll(doer engine.HTTPDoer, cfg config.Config) []engine.Engine {
 	return []engine.Engine{
 		NewGitHub(doer, cfg),
@@ -19,7 +19,9 @@ func RegisterAll(doer engine.HTTPDoer, cfg config.Config) []engine.Engine {
 		NewHN(doer, cfg),
 		NewStackExchange(doer, cfg),
 		NewWikipedia(doer, cfg),
+		NewWikinews(doer, cfg),
 		NewGDELT(doer, cfg),
+		NewFeeds(doer, cfg),
 		NewLLMsTxt(doer, cfg),
 	}
 }

@@ -4,15 +4,23 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/webtile-oss/search/internal/config"
+	"github.com/webtile-oss/search/internal/egress"
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/engines/vertical"
+	"github.com/webtile-oss/search/internal/httpclient"
 	"github.com/webtile-oss/search/internal/serr"
 )
 
@@ -65,11 +73,13 @@ func baseTestConfig() config.Config {
 func TestRegisterAllDeterministicAndInvariants(t *testing.T) {
 	t.Parallel()
 	doer := newMockDoer(nil)
-	engines := vertical.RegisterAll(doer, config.Default())
+	cfg := config.Default()
+	cfg.FeedsPath = filepath.Join(t.TempDir(), "missing-feeds.toml")
+	engines := vertical.RegisterAll(doer, cfg)
 	wantIDs := []string{
 		"github", "npm", "pypi", "crates", "gopkg",
 		"openalex", "arxiv", "crossref",
-		"hn", "stackexchange", "wikipedia", "gdelt", "llms_txt",
+		"hn", "stackexchange", "wikipedia", "wikinews", "gdelt", "feeds", "llms_txt",
 	}
 	if len(engines) != len(wantIDs) {
 		t.Fatalf("RegisterAll returned %d engines, want %d", len(engines), len(wantIDs))
@@ -87,6 +97,21 @@ func TestRegisterAllDeterministicAndInvariants(t *testing.T) {
 		if eng.ID() == "gdelt" && eng.Enabled() {
 			t.Errorf("gdelt should be disabled by default")
 		}
+		if eng.ID() == "feeds" && eng.Enabled() {
+			t.Errorf("feeds should be disabled when unconfigured")
+		}
+		if eng.ID() == "hn" {
+			verts := eng.Verticals()
+			if !slices.Contains(verts, engine.VerticalDiscussions) || !slices.Contains(verts, engine.VerticalNews) {
+				t.Errorf("hn verticals = %v, want discussions and news", verts)
+			}
+		}
+		if eng.ID() == "wikinews" {
+			verts := eng.Verticals()
+			if !eng.Enabled() || len(verts) != 1 || verts[0] != engine.VerticalNews {
+				t.Errorf("wikinews enabled=%t verticals=%v, want enabled=true [news]", eng.Enabled(), verts)
+			}
+		}
 		if eng.ID() == "wikipedia" {
 			verts := eng.Verticals()
 			if len(verts) != 1 || verts[0] != engine.VerticalReference {
@@ -96,6 +121,9 @@ func TestRegisterAllDeterministicAndInvariants(t *testing.T) {
 		if (eng.ID() == "pypi" || eng.ID() == "llms_txt") && eng.SupportsSearch() {
 			t.Errorf("%s SupportsSearch() = true, want false", eng.ID())
 		}
+	}
+	if len(doer.Requests()) != 0 {
+		t.Errorf("RegisterAll must make 0 HTTP calls, made %d", len(doer.Requests()))
 	}
 }
 
@@ -1034,5 +1062,377 @@ func TestExactDOIArXivEcoPrefixesDotRejectionAndSecretRedaction(t *testing.T) {
 	}}, cfgSec)
 	if r := seSec.Search(context.Background(), engine.Query{Query: "go"}); strings.Contains(r.Reason, "se-secret-888") {
 		t.Fatalf("StackExchange leaked key in Reason: %q", r.Reason)
+	}
+}
+
+func TestHNNewsSearchByDateAndPublishedAtNormalization(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	recentTS := now.Add(-2 * time.Hour).Format("2006-01-02T15:04:05.000Z")
+	recentMajorUnix := now.Add(-12 * time.Hour).Unix()
+	staleUnix := now.Add(-400 * 24 * time.Hour).Unix()
+
+	doer := newMockDoer(map[string]stubResponse{
+		"https://hn.algolia.com/api/v1/search_by_date": {
+			resp: engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body: []byte(`{
+					"hits": [
+						{
+							"objectID": "5001",
+							"title": "Low signal ping",
+							"url": "https://blog.example.com/noise",
+							"author": "user1",
+							"points": 1,
+							"num_comments": 0,
+							"created_at": "` + recentTS + `"
+						},
+						{
+							"objectID": "5002",
+							"title": "Major Go 1.27 Release Announced",
+							"url": "https://go.dev/blog/go1.27",
+							"author": "gopher",
+							"points": 640,
+							"num_comments": 210,
+							"created_at_i": ` + strconv.FormatInt(recentMajorUnix, 10) + `
+						},
+						{
+							"objectID": "5003",
+							"title": "Ancient Go Post",
+							"url": "https://old.example.com/go",
+							"author": "retro",
+							"points": 900,
+							"num_comments": 300,
+							"created_at_i": ` + strconv.FormatInt(staleUnix, 10) + `
+						}
+					]
+				}`),
+			},
+		},
+		"https://hn.algolia.com/api/v1/search?": {
+			resp: engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body: []byte(`{
+					"hits": [{
+						"objectID": "6001",
+						"title": "Long-horizon Go Discussion",
+						"url": "https://go.dev/doc",
+						"author": "alice",
+						"points": 220,
+						"num_comments": 55,
+						"created_at": "2026-06-01T10:00:00.000Z"
+					}]
+				}`),
+			},
+		},
+	})
+
+	hn := vertical.NewHN(doer, baseTestConfig())
+	if !slices.Contains(hn.Verticals(), engine.VerticalNews) || !slices.Contains(hn.Verticals(), engine.VerticalDiscussions) {
+		t.Fatalf("unexpected HN verticals: %v", hn.Verticals())
+	}
+
+	// News query uses /api/v1/search_by_date + tags=story, normalizes PublishedAt to RFC3339,
+	// and ranks fresh high-signal story ahead of 1-point noise and multi-year-old post.
+	newsRes := hn.Search(context.Background(), engine.Query{
+		Query:      "Go 1.27 release",
+		Vertical:   engine.VerticalNews,
+		TimeRange:  engine.TimeRangeWeek,
+		MaxResults: 3,
+	})
+	if newsRes.Status != engine.StatusOK || len(newsRes.Hits) != 3 {
+		t.Fatalf("hn news search failed: %+v", newsRes)
+	}
+	if newsRes.Hits[0].URL != "https://go.dev/blog/go1.27" || newsRes.Hits[0].Vertical != engine.VerticalNews {
+		t.Fatalf("expected major fresh story #1 with VerticalNews, got %+v", newsRes.Hits[0])
+	}
+	if newsRes.Hits[0].PublishedAt != time.Unix(recentMajorUnix, 0).UTC().Format(time.RFC3339) {
+		t.Errorf("created_at_i fallback PublishedAt = %q", newsRes.Hits[0].PublishedAt)
+	}
+	if _, err := time.Parse(time.RFC3339, newsRes.Hits[1].PublishedAt); err != nil {
+		t.Errorf("expected RFC3339 PublishedAt, got %q: %v", newsRes.Hits[1].PublishedAt, err)
+	}
+	reqNews := doer.Requests()[0].URL
+	if !strings.Contains(reqNews, "/api/v1/search_by_date?") || !strings.Contains(reqNews, "tags=story") || !strings.Contains(reqNews, "numericFilters=created_at_i%3E") {
+		t.Errorf("unexpected HN news request URL: %s", reqNews)
+	}
+
+	// Year-range discussions query keeps /api/v1/search with numericFilters for strong multi-word relevance.
+	yearRes := hn.Search(context.Background(), engine.Query{
+		Query:      "go runtime",
+		Vertical:   engine.VerticalDiscussions,
+		TimeRange:  engine.TimeRangeYear,
+		MaxResults: 5,
+	})
+	if yearRes.Status != engine.StatusOK || len(yearRes.Hits) != 1 || yearRes.Hits[0].Vertical != engine.VerticalDiscussions {
+		t.Fatalf("hn year discussions search failed: %+v", yearRes)
+	}
+	if yearRes.Hits[0].PublishedAt != "2026-06-01T10:00:00Z" {
+		t.Errorf("expected millis stripped to RFC3339 UTC, got %q", yearRes.Hits[0].PublishedAt)
+	}
+	reqYear := doer.Requests()[1].URL
+	if !strings.Contains(reqYear, "/api/v1/search?") || !strings.Contains(reqYear, "numericFilters=created_at_i%3E") {
+		t.Errorf("unexpected HN year request URL: %s", reqYear)
+	}
+}
+
+func TestWikinewsSearchAndTimeRange(t *testing.T) {
+	t.Parallel()
+	recentTS := time.Now().UTC().Add(-6 * time.Hour).Format(time.RFC3339)
+	oldTS := time.Now().UTC().Add(-45 * 24 * time.Hour).Format(time.RFC3339)
+
+	doer := newMockDoer(map[string]stubResponse{
+		"https://en.wikinews.org/w/api.php": {
+			resp: engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body: []byte(`{
+					"query": {
+						"search": [
+							{
+								"title": "Open search standards advance in Europe",
+								"pageid": 91001,
+								"snippet": "<span class=\"searchmatch\">Open</span> search standards &amp; feeds gain adoption.",
+								"timestamp": "` + recentTS + `",
+								"wordcount": 420
+							},
+							{
+								"title": "Older Archived Report",
+								"pageid": 91002,
+								"snippet": "Older story outside weekly window.",
+								"timestamp": "` + oldTS + `",
+								"wordcount": 300
+							}
+						]
+					}
+				}`),
+			},
+		},
+	})
+
+	wn := vertical.NewWikinews(doer, baseTestConfig())
+	if wn.ID() != "wikinews" || wn.Tier() != engine.TierA || wn.DefaultLicense() != "CC-BY-SA-4.0" {
+		t.Fatalf("unexpected Wikinews identity/license")
+	}
+	if pol := wn.RatePolicy(); pol.MaxConcurrency != 2 || pol.RequestsPerSecond != 2.0 || pol.Burst != 2 {
+		t.Fatalf("unexpected Wikinews rate policy: %+v", pol)
+	}
+
+	// Default search returns both hits with clean URLs, stripped HTML, and CC-BY-SA-4.0 attribution.
+	sr := wn.Search(context.Background(), engine.Query{Query: "open search", MaxResults: 5})
+	if sr.Status != engine.StatusOK || len(sr.Hits) != 2 {
+		t.Fatalf("wikinews search failed: %+v", sr)
+	}
+	if sr.Hits[0].URL != "https://en.wikinews.org/wiki/Open_search_standards_advance_in_Europe" {
+		t.Errorf("unexpected Wikinews URL: %q", sr.Hits[0].URL)
+	}
+	if sr.Hits[0].Snippet != "Open search standards & feeds gain adoption." || sr.Hits[0].Vertical != engine.VerticalNews || sr.Hits[0].License != "CC-BY-SA-4.0" {
+		t.Errorf("unexpected Wikinews hit: %+v", sr.Hits[0])
+	}
+	req0 := doer.Requests()[0]
+	if len(req0.AllowedHosts) != 1 || req0.AllowedHosts[0] != "en.wikinews.org" {
+		t.Errorf("bad Wikinews AllowedHosts: %v", req0.AllowedHosts)
+	}
+	if !strings.Contains(req0.URL, "srnamespace=0") || !strings.Contains(req0.URL, "formatversion=2") {
+		t.Errorf("expected srnamespace=0 and formatversion=2 in URL: %s", req0.URL)
+	}
+	if ua := req0.Headers.Get("User-Agent"); !strings.Contains(ua, "ops@example.com") {
+		t.Errorf("Wikinews User-Agent missing contact email: %q", ua)
+	}
+
+	// TimeRange=week sends srsort=create_timestamp_desc and filters out 45-day-old story.
+	srWeek := wn.Search(context.Background(), engine.Query{Query: "open search", TimeRange: engine.TimeRangeWeek, MaxResults: 5})
+	if srWeek.Status != engine.StatusOK || len(srWeek.Hits) != 1 {
+		t.Fatalf("wikinews weekly search failed: %+v", srWeek)
+	}
+	if !strings.Contains(doer.Requests()[1].URL, "srsort=create_timestamp_desc") {
+		t.Errorf("expected srsort=create_timestamp_desc in weekly request: %s", doer.Requests()[1].URL)
+	}
+
+	// MediaWiki error object maps to StatusError.
+	errDoer := newMockDoer(map[string]stubResponse{
+		"https://en.wikinews.org/w/api.php": {
+			resp: engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body:       []byte(`{"error":{"code":"badquery","info":"invalid search syntax"}}`),
+			},
+		},
+	})
+	errRes := vertical.NewWikinews(errDoer, baseTestConfig()).Search(context.Background(), engine.Query{Query: "bad"})
+	if errRes.Status != engine.StatusError || !strings.Contains(errRes.Reason, "invalid search syntax") {
+		t.Fatalf("expected MediaWiki error mapping, got %+v", errRes)
+	}
+}
+
+func TestFeedsEngineConfigLazyRefreshAndSSRF(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// 1. Unconfigured feeds engine is disabled and makes zero network requests.
+	unconfCfg := baseTestConfig()
+	unconfCfg.FeedsPath = filepath.Join(dir, "does-not-exist.toml")
+	unconfCfg.SpillDir = filepath.Join(dir, "spill")
+	mock := newMockDoer(nil)
+	unconf := vertical.NewFeeds(mock, unconfCfg)
+	if unconf.Enabled() {
+		t.Fatal("unconfigured feeds engine must be disabled")
+	}
+	if res := unconf.Search(context.Background(), engine.Query{Query: "anything"}); res.Status != engine.StatusDisabled {
+		t.Fatalf("expected StatusDisabled when unconfigured, got %+v", res)
+	}
+	if len(mock.Requests()) != 0 {
+		t.Fatalf("unconfigured feeds engine made %d HTTP calls", len(mock.Requests()))
+	}
+
+	// 2. Configured via feeds.toml with RSS + Atom fixtures.
+	feedsTOML := filepath.Join(dir, "feeds.toml")
+	tomlContent := `[[feeds]]
+name = "Go Blog"
+url = "https://go.dev/blog/feed.atom"
+tags = ["go", "releases"]
+vertical = "news"
+
+[[feeds]]
+name = "Internal Docs Changelog"
+url = "https://docs.example.com/changelog.xml"
+tags = ["docs", "cicd"]
+vertical = "web"
+`
+	if err := os.WriteFile(feedsTOML, []byte(tomlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	feedDoer := newMockDoer(map[string]stubResponse{
+		"https://go.dev/blog/feed.atom": {
+			resp: engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body: []byte(`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
+<title>The Go Blog</title>
+<entry>
+  <id>https://go.dev/blog/go1.27</id>
+  <title>Go 1.27 Release Notes</title>
+  <link rel="alternate" href="https://go.dev/blog/go1.27"/>
+  <published>2026-12-15T12:00:00Z</published>
+  <summary>Highlights from the Go 1.27 toolchain and stdlib release.</summary>
+</entry>
+</feed>`),
+			},
+		},
+		"https://docs.example.com/changelog.xml": {
+			resp: engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body: []byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Docs Changelog</title>
+<item>
+  <title>Blacksmith Runner Labels Changelog</title>
+  <link>https://docs.example.com/runners/labels</link>
+  <description>Updated GitHub Actions runner labels for Linux arm64.</description>
+  <pubDate>Tue, 15 Dec 2026 08:00:00 GMT</pubDate>
+</item>
+</channel></rss>`),
+			},
+		},
+	})
+
+	cfg := baseTestConfig()
+	cfg.FeedsPath = feedsTOML
+	cfg.SpillDir = filepath.Join(dir, "spill")
+	fe := vertical.NewFeeds(feedDoer, cfg)
+	if !fe.Enabled() {
+		t.Fatal("feeds engine must be enabled when feeds.toml exists")
+	}
+	if len(feedDoer.Requests()) != 0 {
+		t.Fatal("NewFeeds must NOT fetch feeds eagerly at construction time")
+	}
+
+	res := fe.Search(context.Background(), engine.Query{Query: "blacksmith runner labels", MaxResults: 5})
+	if res.Status != engine.StatusOK || len(res.Hits) != 1 {
+		t.Fatalf("feeds search failed: %+v", res)
+	}
+	if res.Hits[0].URL != "https://docs.example.com/runners/labels" || res.Hits[0].Vertical != engine.VerticalWeb {
+		t.Errorf("unexpected feeds web hit: %+v", res.Hits[0])
+	}
+	if res.Hits[0].PublishedAt != "2026-12-15T08:00:00Z" || res.Hits[0].Attribution != "Internal Docs Changelog" {
+		t.Errorf("unexpected feeds metadata: %+v", res.Hits[0])
+	}
+
+	// Second query hits RAM cache with 0 additional HTTP calls.
+	reqsAfterFirst := len(feedDoer.Requests())
+	res2 := fe.Search(context.Background(), engine.Query{Query: "go 1.27 release", MaxResults: 5})
+	if res2.Status != engine.StatusOK || len(res2.Hits) != 1 || res2.Hits[0].Vertical != engine.VerticalNews {
+		t.Fatalf("feeds cached news search failed: %+v", res2)
+	}
+	if len(feedDoer.Requests()) != reqsAfterFirst {
+		t.Errorf("expected 0 extra HTTP requests on warm cache, got %d -> %d", reqsAfterFirst, len(feedDoer.Requests()))
+	}
+
+	// 3. Curated pack activation via FeedsPack="tech" and EnableFeeds=true default.
+	packCfg := baseTestConfig()
+	packCfg.FeedsPath = filepath.Join(dir, "missing.toml")
+	packCfg.FeedsPack = "tech"
+	packCfg.SpillDir = ""
+	if !vertical.NewFeeds(mock, packCfg).Enabled() {
+		t.Fatal("feeds must be enabled when FeedsPack=tech")
+	}
+	enCfg := baseTestConfig()
+	enCfg.FeedsPath = filepath.Join(dir, "missing.toml")
+	enCfg.EnableFeeds = true
+	enCfg.SpillDir = ""
+	if !vertical.NewFeeds(mock, enCfg).Enabled() {
+		t.Fatal("feeds must be enabled when EnableFeeds=true")
+	}
+
+	// 4. Symlinked feeds.toml must be rejected cleanly on Unix.
+	if runtime.GOOS != "windows" {
+		symTOML := filepath.Join(dir, "sym-feeds.toml")
+		if err := os.Symlink(feedsTOML, symTOML); err != nil {
+			t.Fatal(err)
+		}
+		symCfg := baseTestConfig()
+		symCfg.FeedsPath = symTOML
+		symCfg.SpillDir = ""
+		symRes := vertical.NewFeeds(mock, symCfg).Search(context.Background(), engine.Query{Query: "go"})
+		if symRes.Status != engine.StatusError {
+			t.Fatalf("expected StatusError for symlinked feeds.toml, got %+v", symRes)
+		}
+	}
+
+	// 5. Real httpclient.Client SSRF refusal without AllowPrivate vs success with AllowPrivate.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Sandbox Wire</title>
+<item><title>Sandbox Local Story</title><link>https://sandbox.example.com/story</link><description>Sandbox test item.</description></item>
+</channel></rss>`))
+	}))
+	defer srv.Close()
+
+	localTOML := filepath.Join(dir, "local-feeds.toml")
+	if err := os.WriteFile(localTOML, []byte("[[feeds]]\nname = \"Sandbox\"\nurl = \""+srv.URL+"/rss.xml\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pubCfg := baseTestConfig()
+	pubCfg.AllowPrivate = false
+	pubCfg.FeedsPath = localTOML
+	pubCfg.SpillDir = ""
+	pubClient, err := httpclient.New(pubCfg, egress.NewDirectController())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pubClient.Close()
+	pubRes := vertical.NewFeeds(pubClient, pubCfg).Search(context.Background(), engine.Query{Query: "sandbox"})
+	if pubRes.Status != engine.StatusBlocked {
+		t.Fatalf("expected StatusBlocked for loopback feed without AllowPrivate, got %+v", pubRes)
+	}
+
+	privCfg := baseTestConfig()
+	privCfg.AllowPrivate = true
+	privCfg.FeedsPath = localTOML
+	privCfg.SpillDir = ""
+	privClient, err := httpclient.New(privCfg, egress.NewDirectController())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer privClient.Close()
+	privRes := vertical.NewFeeds(privClient, privCfg).Search(context.Background(), engine.Query{Query: "sandbox"})
+	if privRes.Status != engine.StatusOK || len(privRes.Hits) != 1 || privRes.Hits[0].Title != "Sandbox Local Story" {
+		t.Fatalf("expected StatusOK for loopback feed with AllowPrivate=true, got %+v", privRes)
 	}
 }

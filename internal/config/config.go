@@ -123,6 +123,9 @@ type Config struct {
 	MarginaliaPublic bool
 	EnableGDELT      bool
 	EnableMwmbl      bool
+	FeedsPath        string
+	EnableFeeds      bool
+	FeedsPack        string
 	ContactEmail     string
 	GitHubTokenSrc   GitHubTokenSource
 	SpillDir         string
@@ -159,7 +162,10 @@ func Default() Config {
 		MarginaliaPublic: false, // Settled owner decision D3 (opt-in only).
 		EnableGDELT:      false, // M1: off by default unless requested or enabled.
 		EnableMwmbl:      true,  // Best-effort secondary Tier B index.
-		ContactEmail:     "",    // M11: empty by default, never read from git/OS.
+		FeedsPath:        safeDirPath(cfgDir, "feeds.toml"),
+		EnableFeeds:      false,
+		FeedsPack:        "",
+		ContactEmail:     "", // M11: empty by default, never read from git/OS.
 		GitHubTokenSrc:   GitHubTokenSourceWebtile,
 		SpillDir:         safeDirPath(cacheDir, "spill"),
 		SpillMaxBytes:    256 * 1024 * 1024, // M4: 256 MiB cap aligned with webtile-scrape.
@@ -371,6 +377,19 @@ func applyEnv(cfg *Config) error {
 			return serr.Wrap(serr.CodeInvalidRequest, "invalid WEBTILE_SEARCH_ENABLE_MWMBL", err)
 		}
 		cfg.EnableMwmbl = b
+	}
+	if v, ok := strEnv("FEEDS_PATH"); ok {
+		cfg.FeedsPath = v
+	}
+	if v, ok := strEnv("ENABLE_FEEDS"); ok && v != "" {
+		b, err := parseBool(v)
+		if err != nil {
+			return serr.Wrap(serr.CodeInvalidRequest, "invalid WEBTILE_SEARCH_ENABLE_FEEDS", err)
+		}
+		cfg.EnableFeeds = b
+	}
+	if v, ok := strEnv("FEEDS_PACK"); ok {
+		cfg.FeedsPack = strings.ToLower(v)
 	}
 	if v, ok := strEnv("LOG_LEVEL"); ok && v != "" {
 		cfg.LogLevel = strings.ToLower(v)
@@ -591,6 +610,16 @@ func LoadConfigFile(cfg *Config, path string) error {
 				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
 			}
 			cfg.EnableGDELT = b
+		case "feeds_path":
+			cfg.FeedsPath = val
+		case "enable_feeds":
+			b, err := parseBool(val)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
+			}
+			cfg.EnableFeeds = b
+		case "feeds_pack":
+			cfg.FeedsPack = strings.ToLower(strings.TrimSpace(val))
 		case "marginalia_public":
 			b, err := parseBool(val)
 			if err != nil {
@@ -746,7 +775,7 @@ func ensureSafeConfigDir(dir string) error {
 
 func formatTOMLValue(key, value string) string {
 	switch key {
-	case "allow_private", "log_queries", "enable_gdelt", "marginalia_public":
+	case "allow_private", "log_queries", "enable_gdelt", "enable_feeds", "marginalia_public":
 		if b, err := parseBool(value); err == nil {
 			return strconv.FormatBool(b)
 		}
@@ -990,7 +1019,25 @@ func (c Config) ValidateBase() error {
 	default:
 		return serr.New(serr.CodeInvalidRequest, "log-level must be debug, info, warn, or error")
 	}
+	if !isValidFeedsPack(c.FeedsPack) {
+		return serr.New(serr.CodeInvalidRequest, "feeds-pack must be empty, none, off, tech, world, or all")
+	}
 	return nil
+}
+
+func isValidFeedsPack(spec string) bool {
+	s := strings.ToLower(strings.TrimSpace(spec))
+	if s == "" || s == "none" || s == "off" {
+		return true
+	}
+	for _, part := range splitCommaList(s) {
+		switch part {
+		case "tech", "world", "all", "none", "off":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateListener checks TCP listener format and authentication invariants (M5).
@@ -1101,6 +1148,13 @@ func (c Config) SecurityFingerprint() string {
 		c.ContactEmail != "",
 		searxHost,
 		strings.Join(credSpecs, ","),
+	)
+	_, _ = fmt.Fprintf(
+		mac,
+		"|feeds=%t|feeds_pack=%s|feeds_path=%s",
+		c.EnableFeeds,
+		strings.ToLower(strings.TrimSpace(c.FeedsPack)),
+		strings.TrimSpace(c.FeedsPath),
 	)
 	return hex.EncodeToString(mac.Sum(nil))[:24]
 }
