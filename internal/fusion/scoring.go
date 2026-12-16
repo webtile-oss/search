@@ -20,6 +20,12 @@ const (
 	codeHostLabelsPen     = -0.014
 	codeHostTrackerPen    = -0.008
 	boilerplateSnippetPen = -0.006
+	upstreamConsensusStep = 0.004
+	upstreamConsensusMax  = 0.012
+	freshnessNewsMax      = 0.012
+	freshnessNewsHalfDays = 14.0
+	freshnessWebMax       = 0.003
+	freshnessWebHalfDays  = 30.0
 	minPositiveScore      = 0.0001
 	staleAgeYears         = 3
 )
@@ -135,7 +141,10 @@ type queryContext struct {
 	wantsTutorial        bool
 	wantsIssuesOrPR      bool
 	explicitVertical     bool
+	hasTimeRange         bool
+	explicitYear         int
 	referenceYear        int
+	referenceTime        time.Time
 }
 
 type docFeatures struct {
@@ -159,17 +168,24 @@ type brandMatchResult struct {
 	sharedDocsHost bool
 }
 
-func analyzeQuery(q engine.Query, explicitVertical bool, refYear int) queryContext {
+func analyzeQuery(q engine.Query, explicitVertical bool, refYear int, refTime time.Time) queryContext {
 	raw := tokenize(q.Query)
 	meaningful := make([]string, 0, len(raw))
 	qc := queryContext{
 		wantsChangelogOrNews: q.Vertical == engine.VerticalNews,
 		explicitVertical:     explicitVertical,
+		hasTimeRange:         q.TimeRange != "" && q.TimeRange != engine.TimeRangeAny,
 		referenceYear:        refYear,
+		referenceTime:        refTime,
 	}
 	for _, tok := range raw {
 		if changelogIntentTokens[tok] || isYearToken(tok) {
 			qc.wantsChangelogOrNews = true
+		}
+		if isYearToken(tok) {
+			if y, err := strconv.Atoi(tok); err == nil && y > qc.explicitYear {
+				qc.explicitYear = y
+			}
 		}
 		if tutorialIntentTokens[tok] {
 			qc.wantsTutorial = true
@@ -188,15 +204,15 @@ func analyzeQuery(q engine.Query, explicitVertical bool, refYear int) queryConte
 	return qc
 }
 
-func defaultReferenceYear() int {
-	return time.Now().UTC().Year()
+func defaultReferenceTime() time.Time {
+	return time.Now().UTC()
 }
 
-func scoreItems(items []engine.ResultItem, q engine.Query, explicitVertical bool, refYear int) {
+func scoreItems(items []engine.ResultItem, q engine.Query, explicitVertical bool, refYear int, refTime time.Time) {
 	if len(items) == 0 {
 		return
 	}
-	qc := analyzeQuery(q, explicitVertical, refYear)
+	qc := analyzeQuery(q, explicitVertical, refYear, refTime)
 	feats := make([]docFeatures, len(items))
 	for i := range items {
 		feats[i] = extractDocFeatures(items[i])
@@ -276,8 +292,10 @@ func computeItemScore(
 	bm := matchHostBrand(feat, qc.meaningful, tokenRarity)
 	authority := computeAuthorityBonus(feat, bm, qc.meaningful, tokenRarity, candidateCount)
 	quality := computeQualityAdjustment(item, feat, bm, qc)
+	consensus := computeUpstreamConsensusBonus(item)
+	freshness := computeFreshnessBonus(item, qc)
 
-	score := rrf + fieldedOverlapWeight*overlap + authority + quality
+	score := rrf + fieldedOverlapWeight*overlap + authority + quality + consensus + freshness
 	if score < minPositiveScore {
 		score = minPositiveScore
 	}
@@ -710,4 +728,131 @@ func extractYearPrefix(s string) int {
 		return y
 	}
 	return 0
+}
+
+func extractStructuredEngines(structured map[string]any) []string {
+	if len(structured) == 0 {
+		return nil
+	}
+	var out []string
+	switch v := structured["upstreamEngines"].(type) {
+	case []string:
+		out = append(out, v...)
+	case []any:
+		for _, elem := range v {
+			if s, ok := elem.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	if len(out) == 0 {
+		if single, ok := structured["upstreamEngine"].(string); ok && strings.TrimSpace(single) != "" {
+			out = append(out, single)
+		}
+	}
+	return out
+}
+
+func canonicalUpstreamID(raw string) string {
+	name := strings.ToLower(strings.TrimSpace(raw))
+	switch name {
+	case "duckduckgo", "duckduckgo news", "ddg":
+		return "ddg"
+	case "brave", "brave.news", "brave news":
+		return "brave"
+	case "bing", "bing news":
+		return "bing"
+	case "qwant", "qwant news":
+		return "qwant"
+	case "hackernews", "hacker news", "hn":
+		return "hn"
+	case "stackoverflow", "stack overflow", "stackexchange":
+		return "stackexchange"
+	case "wikipedia", "wikidata":
+		return "wikipedia"
+	default:
+		return name
+	}
+}
+
+func computeUpstreamConsensusBonus(item engine.ResultItem) float64 {
+	rawUpstreams := extractStructuredEngines(item.Structured)
+	if len(rawUpstreams) < 2 {
+		return 0
+	}
+
+	directSources := make(map[string]bool, len(item.Sources))
+	for _, s := range item.Sources {
+		id := strings.ToLower(strings.TrimSpace(s.Engine))
+		if id == "" || id == "searxng" {
+			continue
+		}
+		directSources[canonicalUpstreamID(id)] = true
+	}
+
+	novel := make(map[string]bool, len(rawUpstreams))
+	for _, up := range rawUpstreams {
+		canon := canonicalUpstreamID(up)
+		if canon == "" || directSources[canon] {
+			continue
+		}
+		novel[canon] = true
+	}
+	// One novel upstream is already accounted for by SearXNG's own RRF contribution.
+	if len(novel) <= 1 {
+		return 0
+	}
+	extra := len(novel) - 1
+	bonus := float64(extra) * upstreamConsensusStep
+	if bonus > upstreamConsensusMax {
+		return upstreamConsensusMax
+	}
+	return bonus
+}
+
+var freshnessTimeLayouts = []string{
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02T15:04:05",
+	"2006-01-02 15:04:05",
+	"2006-01-02",
+}
+
+func parsePublishedTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range freshnessTimeLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func computeFreshnessBonus(item engine.ResultItem, qc queryContext) float64 {
+	if qc.referenceTime.IsZero() || strings.TrimSpace(item.PublishedAt) == "" {
+		return 0
+	}
+	// Do not bias toward recent articles when the query explicitly names a historical year.
+	if qc.explicitYear > 0 && qc.explicitYear < qc.referenceYear {
+		return 0
+	}
+	pubTime, ok := parsePublishedTime(item.PublishedAt)
+	if !ok {
+		return 0
+	}
+	ageHours := qc.referenceTime.Sub(pubTime).Hours()
+	if ageHours < -168 {
+		return 0
+	}
+	ageDays := ageHours / 24.0
+	if ageDays < 0 {
+		ageDays = 0
+	}
+	if qc.wantsChangelogOrNews || qc.hasTimeRange {
+		return freshnessNewsMax / (1.0 + ageDays/freshnessNewsHalfDays)
+	}
+	return freshnessWebMax / (1.0 + ageDays/freshnessWebHalfDays)
 }

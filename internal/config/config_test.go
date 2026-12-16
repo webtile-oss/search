@@ -350,3 +350,71 @@ func TestSaveConfigKeySymlinkedAncestorsAndDuplicateKeys(t *testing.T) {
 		t.Fatalf("SaveConfigKey created directory through symlinked ancestor")
 	}
 }
+
+func TestSearXNGURLsLayeringAndFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	credPath := filepath.Join(dir, "credentials.toml")
+
+	// 1. config.toml searxng_urls preserved when credentials.toml only sets another key.
+	if err := os.WriteFile(cfgPath, []byte("searxng_urls = [\"http://127.0.0.1:8888\", \"http://10.0.0.5:8888\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credPath, []byte("github_token = \"ghp_tok\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WEBTILE_SEARCH_CONFIG_FILE", cfgPath)
+	t.Setenv("WEBTILE_SEARCH_CREDENTIALS_FILE", credPath)
+
+	loaded, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv failed: %v", err)
+	}
+	want := []string{"http://127.0.0.1:8888", "http://10.0.0.5:8888"}
+	if !reflect.DeepEqual(loaded.Credentials.EffectiveSearXNGURLs(), want) {
+		t.Fatalf("EffectiveSearXNGURLs = %v, want %v", loaded.Credentials.EffectiveSearXNGURLs(), want)
+	}
+	if loaded.Credentials.SourceOf("searxng") != "config.toml" {
+		t.Fatalf("SourceOf(searxng) = %q, want config.toml", loaded.Credentials.SourceOf("searxng"))
+	}
+	if loaded.Credentials.SearXNGURL != "http://127.0.0.1:8888" {
+		t.Fatalf("primary SearXNGURL = %q, want http://127.0.0.1:8888", loaded.Credentials.SearXNGURL)
+	}
+
+	// 2. credentials.toml searxng_urls overrides config.toml.
+	if err := os.WriteFile(credPath, []byte("searxng_urls = [\"http://192.168.1.20:8888\", \"http://100.64.0.9:8888\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedCred, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv creds override failed: %v", err)
+	}
+	wantCred := []string{"http://192.168.1.20:8888", "http://100.64.0.9:8888"}
+	if !reflect.DeepEqual(loadedCred.Credentials.EffectiveSearXNGURLs(), wantCred) {
+		t.Fatalf("creds EffectiveSearXNGURLs = %v, want %v", loadedCred.Credentials.EffectiveSearXNGURLs(), wantCred)
+	}
+	if loadedCred.Credentials.SourceOf("searxng") != "credentials.toml" {
+		t.Fatalf("SourceOf(searxng) = %q, want credentials.toml", loadedCred.Credentials.SourceOf("searxng"))
+	}
+
+	// 3. WEBTILE_SEARCH_SEARXNG_URLS env overrides files, and SecurityFingerprint reflects pool changes.
+	t.Setenv("WEBTILE_SEARCH_SEARXNG_URLS", "http://127.0.0.1:8888, http://127.0.0.1:8889/")
+	loadedEnv, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv env override failed: %v", err)
+	}
+	wantEnv := []string{"http://127.0.0.1:8888", "http://127.0.0.1:8889/"}
+	if !reflect.DeepEqual(loadedEnv.Credentials.EffectiveSearXNGURLs(), wantEnv) {
+		t.Fatalf("env EffectiveSearXNGURLs = %v, want %v", loadedEnv.Credentials.EffectiveSearXNGURLs(), wantEnv)
+	}
+	if loadedEnv.Credentials.SourceOf("searxng") != "env" {
+		t.Fatalf("SourceOf(searxng) = %q, want env", loadedEnv.Credentials.SourceOf("searxng"))
+	}
+
+	single := Default()
+	single.Credentials.SearXNGURL = "http://127.0.0.1:8888"
+	single.Credentials.Sources = map[string]string{"searxng": "env"}
+	if single.SecurityFingerprint() == loadedEnv.SecurityFingerprint() {
+		t.Fatalf("adding a second SearXNG pool URL must change SecurityFingerprint")
+	}
+}

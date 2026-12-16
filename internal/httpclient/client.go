@@ -75,7 +75,9 @@ type Client struct {
 	// tierBMacOSFirefox replaces the configured Chrome Tier B transport for macOSFirefoxHosts. It is nil on every other
 	// system and for every other profile.
 	tierBMacOSFirefox *tierBRoute
-	pinnedSender      sender
+	pinnedSenders     map[string]sender
+	pinnedSenderList  []sender
+	pinnedHostErrs    map[string]error
 	pinnedHostErr     error
 }
 
@@ -183,16 +185,36 @@ func NewContext(ctx context.Context, cfg config.Config, egressCtrl engine.Egress
 		tierBMacOSFirefox: macOSFirefox,
 	}
 
-	if rawSearXNG := strings.TrimSpace(cfg.Credentials.SearXNGURL); rawSearXNG != "" {
-		u, err := validateHTTPURL(rawSearXNG)
-		if err != nil {
-			c.pinnedHostErr = err
-		} else {
+	searxURLs := cfg.Credentials.EffectiveSearXNGURLs()
+	if len(searxURLs) > 0 {
+		c.pinnedSenders = make(map[string]sender, len(searxURLs))
+		c.pinnedHostErrs = make(map[string]error)
+		for _, rawSearXNG := range searxURLs {
+			u, err := validateHTTPURL(rawSearXNG)
+			if err != nil {
+				if c.pinnedHostErr == nil {
+					c.pinnedHostErr = err
+				}
+				continue
+			}
+			hostKey := pinnedHostKey(u.Hostname())
+			if _, exists := c.pinnedSenders[hostKey]; exists {
+				continue
+			}
 			hpDialer, err := netutil.NewHostPinnedDialer(ctx, u.Hostname(), cachedResolver, egressCtrl)
 			if err != nil {
-				c.pinnedHostErr = err
-			} else {
-				c.pinnedSender = newStdSender(hpDialer)
+				c.pinnedHostErrs[hostKey] = err
+				if c.pinnedHostErr == nil {
+					c.pinnedHostErr = err
+				}
+				continue
+			}
+			ps := newStdSender(hpDialer)
+			c.pinnedSenderList = append(c.pinnedSenderList, ps)
+			c.pinnedSenders[hostKey] = ps
+			canonKey := pinnedHostKey(hpDialer.Host())
+			if canonKey != "" && canonKey != hostKey {
+				c.pinnedSenders[canonKey] = ps
 			}
 		}
 	} else {
@@ -216,8 +238,10 @@ func (c *Client) Close() {
 	if c.tierBMacOSFirefox != nil {
 		c.tierBMacOSFirefox.sender.Close()
 	}
-	if c.pinnedSender != nil {
-		c.pinnedSender.Close()
+	for _, ps := range c.pinnedSenderList {
+		if ps != nil {
+			ps.Close()
+		}
 	}
 }
 
@@ -350,10 +374,16 @@ func (c *Client) selectTransport(req engine.HTTPRequest, forcePublic bool) (send
 			s = c.publicStdSender
 		}
 		if req.PinnedHost {
-			if c.pinnedSender == nil {
+			hostKey := pinnedHostKey(requestHost(req.URL))
+			if ps, ok := c.pinnedSenders[hostKey]; ok {
+				s = ps
+			} else if perr, ok := c.pinnedHostErrs[hostKey]; ok {
+				return nil, nil, perr
+			} else if len(c.pinnedSenders) == 0 && c.pinnedHostErr != nil {
 				return nil, nil, c.pinnedHostErr
+			} else {
+				return nil, nil, serr.New(serr.CodeSSRFBlocked, "host "+hostKey+" is not a configured pinned host")
 			}
-			s = c.pinnedSender
 		}
 		return s, c.tierAHeaders(req.Headers), nil
 	default:
@@ -377,6 +407,10 @@ func requestHost(raw string) string {
 		return ""
 	}
 	return strings.ToLower(u.Hostname())
+}
+
+func pinnedHostKey(host string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 
 func (c *Client) tierBHeaders(identity, caller http.Header) http.Header {

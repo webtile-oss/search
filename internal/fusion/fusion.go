@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/webtile-oss/search/internal/engine"
@@ -40,6 +41,8 @@ type Options struct {
 	WebIncludeDomains []string
 	// ReferenceYear optionally overrides the current UTC year used for stale-date checks (defaults to current UTC year).
 	ReferenceYear int
+	// ReferenceTime optionally overrides the current UTC clock used for recency scoring (defaults to current UTC time).
+	ReferenceTime time.Time
 }
 
 // Fuse normalizes, domain-filters, deduplicates, scores, optionally reranks, and caps hits.
@@ -119,11 +122,20 @@ func FuseWithOptions(ctx context.Context, q engine.Query, responses []EngineHitS
 	for _, cid := range order {
 		items = append(items, byCanonical[cid].item)
 	}
+	refTime := opts.ReferenceTime.UTC()
 	refYear := opts.ReferenceYear
-	if refYear <= 0 {
-		refYear = defaultReferenceYear()
+	if refTime.IsZero() {
+		now := defaultReferenceTime()
+		if refYear > 0 && refYear != now.Year() {
+			refTime = time.Date(refYear, time.December, 31, 23, 59, 59, 0, time.UTC)
+		} else {
+			refTime = now
+		}
 	}
-	scoreItems(items, q, explicitVertical, refYear)
+	if refYear <= 0 {
+		refYear = refTime.Year()
+	}
+	scoreItems(items, q, explicitVertical, refYear, refTime)
 
 	if reranker != nil && len(items) > 0 {
 		if scores, err := reranker.Rerank(ctx, q.Query, items); err == nil && len(scores) == len(items) {
@@ -271,8 +283,8 @@ func mergeMetadata(dst *engine.ResultItem, hasTierA *bool, tier engine.Tier, hit
 			dst.Attribution = a
 		}
 	}
-	if len(hit.Structured) > 0 && (len(dst.Structured) == 0 || preferTierA) {
-		dst.Structured = cloneMap(hit.Structured)
+	if len(hit.Structured) > 0 {
+		dst.Structured = mergeStructuredMetadata(dst.Structured, hit.Structured, preferTierA)
 	}
 	if dst.Vertical == "" || (preferTierA && hit.Vertical != "") {
 		dst.Vertical = hit.Vertical
@@ -441,5 +453,64 @@ func cloneMap(in map[string]any) map[string]any {
 	for k, v := range in {
 		out[k] = v
 	}
+	return out
+}
+
+func mergeStructuredMetadata(dst, src map[string]any, preferSrc bool) map[string]any {
+	if len(src) == 0 {
+		return dst
+	}
+	if len(dst) == 0 {
+		return cloneMap(src)
+	}
+
+	var base, other map[string]any
+	if preferSrc {
+		base = cloneMap(src)
+		other = dst
+	} else {
+		base = cloneMap(dst)
+		other = src
+	}
+
+	mergedUpstreams := mergeUpstreamEngineLists(
+		extractStructuredEngines(dst),
+		extractStructuredEngines(src),
+	)
+	if len(mergedUpstreams) > 0 {
+		base["upstreamEngines"] = mergedUpstreams
+		base["upstreamCount"] = len(mergedUpstreams)
+		if _, ok := base["upstreamEngine"]; !ok {
+			base["upstreamEngine"] = mergedUpstreams[0]
+		}
+	}
+	for _, key := range []string{"infobox", "upstreamPositions", "upstreamScore", "category"} {
+		if _, exists := base[key]; !exists {
+			if val, ok := other[key]; ok {
+				base[key] = val
+			}
+		}
+	}
+	return base
+}
+
+func mergeUpstreamEngineLists(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	add := func(list []string) {
+		for _, item := range list {
+			name := strings.ToLower(strings.TrimSpace(item))
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	add(a)
+	add(b)
 	return out
 }

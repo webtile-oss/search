@@ -264,8 +264,8 @@ func TestValidateSocketRefusesAPathOverTheLimit(t *testing.T) {
 // reads the variables.
 func TestCredentialEnvVarsAreTheOnesTheConfigurationReads(t *testing.T) {
 	names := CredentialEnvVars()
-	if len(names) != 12 {
-		t.Fatalf("CredentialEnvVars() lists %d names, want 12: %v", len(names), names)
+	if len(names) != 13 {
+		t.Fatalf("CredentialEnvVars() lists %d names, want 13: %v", len(names), names)
 	}
 	t.Setenv("WEBTILE_SEARCH_CONFIG_FILE", filepath.Join(t.TempDir(), "none.toml"))
 	t.Setenv("WEBTILE_SEARCH_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none.toml"))
@@ -276,8 +276,12 @@ func TestCredentialEnvVarsAreTheOnesTheConfigurationReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFromEnv: %v", err)
 	}
-	if got := len(cfg.Credentials.Sources); got != len(names) {
-		t.Fatalf("%d credential sources came from the environment, want %d: %v", got, len(names), cfg.Credentials.Sources)
+	// WEBTILE_SEARCH_SEARXNG_URL and WEBTILE_SEARCH_SEARXNG_URLS both record provenance under "searxng".
+	if got := len(cfg.Credentials.Sources); got != len(names)-1 {
+		t.Fatalf("%d credential sources came from the environment, want %d: %v", got, len(names)-1, cfg.Credentials.Sources)
+	}
+	if len(cfg.Credentials.SearXNGURLs) != 1 || cfg.Credentials.SearXNGURLs[0] != "sentinel-value" {
+		t.Fatalf("expected WEBTILE_SEARCH_SEARXNG_URLS to populate SearXNGURLs, got %v", cfg.Credentials.SearXNGURLs)
 	}
 	for source, from := range cfg.Credentials.Sources {
 		if from != "env" {

@@ -62,6 +62,7 @@ type Credentials struct {
 	MarginaliaAPIKey string
 	StackAppsKey     string
 	SearXNGURL       string
+	SearXNGURLs      []string
 	KagiAPIKey       string
 	ExaAPIKey        string
 	TavilyAPIKey     string
@@ -92,6 +93,30 @@ func (c Credentials) HasPaidBYOK() bool {
 		c.SerperAPIKey != "" ||
 		c.ParallelAPIKey != "" ||
 		c.MojeekAPIKey != ""
+}
+
+// EffectiveSearXNGURLs returns the deduplicated, ordered list of configured SearXNG base URLs,
+// combining SearXNGURL and SearXNGURLs while preserving backwards compatibility.
+func (c Credentials) EffectiveSearXNGURLs() []string {
+	seen := make(map[string]bool, 1+len(c.SearXNGURLs))
+	var out []string
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		key := strings.TrimRight(strings.ToLower(s), "/")
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, s)
+	}
+	add(c.SearXNGURL)
+	for _, u := range c.SearXNGURLs {
+		add(u)
+	}
+	return out
 }
 
 // Config holds the full validated runtime configuration for webtile-search.
@@ -185,6 +210,7 @@ const (
 	credentialMarginaliaKey = "MARGINALIA_API_KEY"
 	credentialStackAppsKey  = "STACKAPPS_KEY"
 	credentialSearXNGURL    = "SEARXNG_URL"
+	credentialSearXNGURLs   = "SEARXNG_URLS"
 	credentialKagiKey       = "KAGI_API_KEY"
 	credentialExaKey        = "EXA_API_KEY"
 	credentialTavilyKey     = "TAVILY_API_KEY"
@@ -199,7 +225,7 @@ const (
 // to pass these on.
 func CredentialEnvVars() []string {
 	suffixes := []string{
-		credentialGitHubToken, credentialOpenAlexKey, credentialMarginaliaKey, credentialStackAppsKey, credentialSearXNGURL,
+		credentialGitHubToken, credentialOpenAlexKey, credentialMarginaliaKey, credentialStackAppsKey, credentialSearXNGURL, credentialSearXNGURLs,
 		credentialKagiKey, credentialExaKey, credentialTavilyKey, credentialBraveKey, credentialSerperKey,
 		credentialParallelKey, credentialMojeekKey,
 	}
@@ -224,6 +250,10 @@ func LoadFromEnv() (Config, error) {
 			}
 		}
 	}
+	cfgSearXURL := cfg.Credentials.SearXNGURL
+	cfgSearXURLs := cfg.Credentials.SearXNGURLs
+	cfgSearXSrc := cfg.Credentials.SourceOf("searxng")
+
 	if p := strings.TrimSpace(os.Getenv(brand.EnvVar("CREDENTIALS_FILE"))); p != "" {
 		cfg.CredentialsPath = p
 	}
@@ -234,6 +264,16 @@ func LoadFromEnv() (Config, error) {
 			}
 		} else {
 			cfg.Credentials = creds
+			if cfg.Credentials.SearXNGURL == "" && len(cfg.Credentials.SearXNGURLs) == 0 && (cfgSearXURL != "" || len(cfgSearXURLs) > 0) {
+				cfg.Credentials.SearXNGURL = cfgSearXURL
+				cfg.Credentials.SearXNGURLs = cfgSearXURLs
+				if cfg.Credentials.Sources == nil {
+					cfg.Credentials.Sources = make(map[string]string)
+				}
+				if cfgSearXSrc != "" && cfgSearXSrc != "none" {
+					cfg.Credentials.Sources["searxng"] = cfgSearXSrc
+				}
+			}
 		}
 	}
 
@@ -397,7 +437,29 @@ func applyEnv(cfg *Config) error {
 	overrideStr(credentialOpenAlexKey, "openalex", &cfg.Credentials.OpenAlexAPIKey)
 	overrideStr(credentialMarginaliaKey, "marginalia", &cfg.Credentials.MarginaliaAPIKey)
 	overrideStr(credentialStackAppsKey, "stackexchange", &cfg.Credentials.StackAppsKey)
-	overrideStr(credentialSearXNGURL, "searxng", &cfg.Credentials.SearXNGURL)
+	searxURL, hasSearxURL := strEnv(credentialSearXNGURL)
+	searxURLsRaw, hasSearxURLs := strEnv(credentialSearXNGURLs)
+	var searxURLs []string
+	if hasSearxURLs {
+		searxURLs = splitCommaList(searxURLsRaw)
+	}
+	if hasSearxURL && searxURL != "" {
+		cfg.Credentials.SearXNGURL = searxURL
+		if len(searxURLs) == 0 {
+			cfg.Credentials.SearXNGURLs = nil
+		}
+		cfg.Credentials.Sources["searxng"] = "env"
+	}
+	if len(searxURLs) > 0 {
+		cfg.Credentials.SearXNGURLs = searxURLs
+		if !hasSearxURL || searxURL == "" {
+			cfg.Credentials.SearXNGURL = ""
+		}
+		cfg.Credentials.Sources["searxng"] = "env"
+	}
+	if cfg.Credentials.SearXNGURL == "" && len(cfg.Credentials.SearXNGURLs) > 0 {
+		cfg.Credentials.SearXNGURL = cfg.Credentials.SearXNGURLs[0]
+	}
 	overrideStr(credentialKagiKey, "kagi", &cfg.Credentials.KagiAPIKey)
 	overrideStr(credentialExaKey, "exa", &cfg.Credentials.ExaAPIKey)
 	overrideStr(credentialTavilyKey, "tavily", &cfg.Credentials.TavilyAPIKey)
@@ -449,6 +511,17 @@ func LoadCredentialsFile(path string) (Credentials, error) {
 			return creds, serr.New(serr.CodeInvalidRequest, fmt.Sprintf("credentials file line %d: expected key = value", lineNo))
 		}
 		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "searxng_urls" {
+			urls, err := parseTOMLStringList(v)
+			if err != nil {
+				return creds, serr.New(serr.CodeInvalidRequest, fmt.Sprintf("credentials file line %d: %v", lineNo, err))
+			}
+			creds.SearXNGURLs = urls
+			if len(urls) > 0 {
+				creds.Sources["searxng"] = "credentials.toml"
+			}
+			continue
+		}
 		val, err := parseTOMLValue(v)
 		if err != nil {
 			return creds, serr.New(serr.CodeInvalidRequest, fmt.Sprintf("credentials file line %d: %v", lineNo, err))
@@ -522,6 +595,20 @@ func LoadConfigFile(cfg *Config, path string) error {
 				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
 			}
 			cfg.AllowedHosts = hosts
+			continue
+		}
+		if key == "searxng_urls" {
+			urls, err := parseTOMLStringList(v)
+			if err != nil {
+				return serr.New(serr.CodeInvalidRequest, fmt.Sprintf("config file line %d: %v", lineNo, err))
+			}
+			cfg.Credentials.SearXNGURLs = urls
+			if len(urls) > 0 {
+				if cfg.Credentials.Sources == nil {
+					cfg.Credentials.Sources = make(map[string]string)
+				}
+				cfg.Credentials.Sources["searxng"] = "config.toml"
+			}
 			continue
 		}
 		val, err := parseTOMLValue(v)
@@ -599,6 +686,14 @@ func LoadConfigFile(cfg *Config, path string) error {
 			cfg.MarginaliaPublic = b
 		case "github_token_source":
 			cfg.GitHubTokenSrc = GitHubTokenSource(strings.ToLower(val))
+		case "searxng_url":
+			cfg.Credentials.SearXNGURL = val
+			if val != "" {
+				if cfg.Credentials.Sources == nil {
+					cfg.Credentials.Sources = make(map[string]string)
+				}
+				cfg.Credentials.Sources["searxng"] = "config.toml"
+			}
 		case "update_check":
 			lv := strings.ToLower(strings.TrimSpace(val))
 			switch lv {
@@ -1049,7 +1144,9 @@ func (c Credentials) ConfiguredCredentialNames() []string {
 	add("openalex", c.OpenAlexAPIKey)
 	add("marginalia", c.MarginaliaAPIKey)
 	add("stackexchange", c.StackAppsKey)
-	add("searxng", c.SearXNGURL)
+	if len(c.EffectiveSearXNGURLs()) > 0 {
+		out = append(out, "searxng")
+	}
 	add("kagi", c.KagiAPIKey)
 	add("exa", c.ExaAPIKey)
 	add("tavily", c.TavilyAPIKey)
@@ -1078,12 +1175,19 @@ func (c Config) SecurityFingerprint() string {
 	}
 	sort.Strings(hosts)
 
-	var searxHost string
-	if raw := strings.TrimSpace(c.Credentials.SearXNGURL); raw != "" {
+	var searxHosts []string
+	seenSearx := make(map[string]bool)
+	for _, raw := range c.Credentials.EffectiveSearXNGURLs() {
 		if u, err := url.Parse(raw); err == nil && u.Host != "" {
-			searxHost = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+			h := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+			if !seenSearx[h] {
+				seenSearx[h] = true
+				searxHosts = append(searxHosts, h)
+			}
 		}
 	}
+	sort.Strings(searxHosts)
+	searxHost := strings.Join(searxHosts, ",")
 
 	mac := hmac.New(sha256.New, []byte("webtile-search-daemon-fp-v2"))
 	_, _ = fmt.Fprintf(
