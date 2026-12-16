@@ -1330,3 +1330,157 @@ func TestPipelineStormHitsBlockedDDGOnceAndRescues(t *testing.T) {
 		t.Fatalf("expected actionable SearXNG hint in Engines(), got %+v", engRes.Hints)
 	}
 }
+
+func TestPipelineBackedUpSoloTierBReservesRescueBudget(t *testing.T) {
+	t.Parallel()
+
+	t.Run("solo backed-up mwmbl with ddg in cooldown caps primary dispatch and rescues cleanly", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		realSched := scheduler.New(12, 16, 2,
+			scheduler.WithNow(func() time.Time { return now }),
+			scheduler.WithJitter(func(base time.Duration) time.Duration { return base }),
+		)
+		realSched.RecordOutcome("ddg", engine.StatusBlocked, 0)
+
+		ddg := &fakeEngine{id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true}
+		mwmbl := &fakeEngine{
+			id: "mwmbl", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+			searchFn: func(ctx context.Context, _ engine.Query) engine.Response {
+				select {
+				case <-ctx.Done():
+					return engine.Response{Status: engine.StatusTimeout, Reason: ctx.Err().Error()}
+				case <-time.After(2 * time.Second):
+					return engine.Response{Status: engine.StatusEmpty}
+				}
+			},
+		}
+		hn := &fakeEngine{
+			id: "hn", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalDiscussions}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, q engine.Query) engine.Response {
+				return engine.Response{
+					Status: engine.StatusOK,
+					Hits:   []engine.RawHit{{URL: "https://news.ycombinator.com/item?id=123", Title: "HN " + q.Query}},
+				}
+			},
+		}
+		gh := &fakeEngine{
+			id: "github", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalCode}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, q engine.Query) engine.Response {
+				return engine.Response{
+					Status: engine.StatusOK,
+					Hits:   []engine.RawHit{{URL: "https://github.com/example/" + url.PathEscape(q.Query), Title: "Repo " + q.Query}},
+				}
+			},
+		}
+
+		p := New(config.Default(), []engine.Engine{ddg, mwmbl, hn, gh}, fakeNorm{}, nil, realSched, &fakeMetrics{}, nil)
+		realSched.RegisterPolicy("mwmbl", engine.RateLimitPolicy{MaxConcurrency: 1, RequestsPerSecond: 1, Burst: 1})
+		p.tailCfg.rescueCap = 200 * time.Millisecond
+		p.tailCfg.degradedTierBC = 60 * time.Millisecond
+
+		start := time.Now()
+		res, err := p.Search(context.Background(), engine.Query{
+			Query:     "pi-mcp-adapter",
+			Vertical:  engine.VerticalAuto,
+			TimeoutMs: 1000,
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Search error: %v", err)
+		}
+		if res.Status != engine.VerdictPartial || len(res.Results) < 2 {
+			t.Fatalf("expected partial rescued results, got status=%q results=%d engines=%+v", res.Status, len(res.Results), res.Engines)
+		}
+		if !strings.Contains(res.Routing.Reason, "degraded Tier-A rescue") {
+			t.Fatalf("Routing.Reason = %q, want degraded Tier-A rescue", res.Routing.Reason)
+		}
+		if elapsed > 600*time.Millisecond {
+			t.Fatalf("Search took %v, expected prompt degraded Tier-B cap + rescue", elapsed)
+		}
+		if ci := realSched.Circuit("mwmbl"); ci.State != "closed" {
+			t.Fatalf("mwmbl circuit after soft tail cutoff = %+v, want closed", ci)
+		}
+	})
+
+	t.Run("10-query concurrent storm behind serialized mwmbl never starves Tier-A rescue", func(t *testing.T) {
+		realSched := scheduler.New(12, 16, 2,
+			scheduler.WithJitter(func(base time.Duration) time.Duration { return base }),
+		)
+
+		var ddgHits atomic.Int32
+		ddg := &fakeEngine{
+			id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+				ddgHits.Add(1)
+				time.Sleep(15 * time.Millisecond)
+				return engine.Response{Status: engine.StatusBlocked, Reason: "HTTP 202 anomaly/block from DuckDuckGo"}
+			},
+		}
+		mwmbl := &fakeEngine{
+			id: "mwmbl", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+			searchFn: func(ctx context.Context, _ engine.Query) engine.Response {
+				select {
+				case <-ctx.Done():
+					return engine.Response{Status: engine.StatusTimeout, Reason: ctx.Err().Error()}
+				case <-time.After(40 * time.Millisecond):
+					return engine.Response{Status: engine.StatusEmpty}
+				}
+			},
+		}
+		hn := &fakeEngine{
+			id: "hn", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalDiscussions}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, q engine.Query) engine.Response {
+				return engine.Response{
+					Status: engine.StatusOK,
+					Hits:   []engine.RawHit{{URL: "https://news.ycombinator.com/item?id=" + url.QueryEscape(q.Query), Title: q.Query}},
+				}
+			},
+		}
+		gh := &fakeEngine{
+			id: "github", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalCode}, searchOK: true, enabled: true,
+			searchFn: func(_ context.Context, q engine.Query) engine.Response {
+				return engine.Response{
+					Status: engine.StatusOK,
+					Hits:   []engine.RawHit{{URL: "https://github.com/example/" + url.PathEscape(q.Query), Title: q.Query}},
+				}
+			},
+		}
+
+		p := New(config.Default(), []engine.Engine{ddg, mwmbl, hn, gh}, fakeNorm{}, nil, realSched, &fakeMetrics{}, nil)
+		realSched.RegisterPolicy("ddg", engine.RateLimitPolicy{MaxConcurrency: 1, RequestsPerSecond: 0.5, Burst: 1})
+		// Serialized mwmbl queue (10 queries * 40ms = 400ms > 80ms degraded cap) forces later queries into queue starvation without rescue budget reservation.
+		realSched.RegisterPolicy("mwmbl", engine.RateLimitPolicy{MaxConcurrency: 1, RequestsPerSecond: 100, Burst: 10})
+		realSched.RegisterPolicy("hn", engine.RateLimitPolicy{MaxConcurrency: 3, RequestsPerSecond: 50, Burst: 5})
+		p.tailCfg.rescueCap = 300 * time.Millisecond
+		p.tailCfg.degradedTierBC = 80 * time.Millisecond
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 10)
+		for i := range 10 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				res, err := p.Search(context.Background(), engine.Query{
+					Query:     fmt.Sprintf("pi-mcp-adapter-%d", idx),
+					Vertical:  engine.VerticalAuto,
+					TimeoutMs: 1000,
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if res.Status != engine.VerdictPartial || len(res.Results) == 0 {
+					errs <- fmt.Errorf("query %d starved rescue: status=%q results=%d engines=%+v", idx, res.Status, len(res.Results), res.Engines)
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("serialized mwmbl storm failed: %v", err)
+		}
+		if got := ddgHits.Load(); got != 1 {
+			t.Fatalf("ddg upstream calls = %d, want 1", got)
+		}
+	})
+}

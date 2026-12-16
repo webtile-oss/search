@@ -61,13 +61,15 @@ const (
 	defaultRescueTimeout    = 1500 * time.Millisecond
 	defaultSoftTailAfterHit = 1500 * time.Millisecond
 	defaultSoftTailMaxStart = 2500 * time.Millisecond
+	defaultDegradedTierBCap = 3500 * time.Millisecond
 	ddgCooldownHint         = `DuckDuckGo is in cooldown; run "webtile-search searxng init" and set WEBTILE_SEARCH_SEARXNG_URL for reliable self-hosted web search.`
 )
 
 type tailConfig struct {
-	rescueCap    time.Duration
-	softAfterHit time.Duration
-	softMaxStart time.Duration
+	rescueCap      time.Duration
+	softAfterHit   time.Duration
+	softMaxStart   time.Duration
+	degradedTierBC time.Duration
 }
 
 // Pipeline orchestrates search, batch search, lookup, engine inspection, and readiness checks.
@@ -110,9 +112,10 @@ func New(
 		lookPath:    exec.LookPath,
 		now:         time.Now,
 		tailCfg: tailConfig{
-			rescueCap:    defaultRescueTimeout,
-			softAfterHit: defaultSoftTailAfterHit,
-			softMaxStart: defaultSoftTailMaxStart,
+			rescueCap:      defaultRescueTimeout,
+			softAfterHit:   defaultSoftTailAfterHit,
+			softMaxStart:   defaultSoftTailMaxStart,
+			degradedTierBC: defaultDegradedTierBCap,
 		},
 	}
 	for _, opt := range opts {
@@ -228,11 +231,29 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 		}
 	}
 
-	telemetry, hitSets := p.dispatchEngines(tctx, engineQuery, rr.Selected, webIncludeDomains, true, batchMode)
+	// Reserve rescue headroom on interactive auto/web queries so a backed-up or slow
+	// Tier B queue can never burn 100% of tctx and starve degraded Tier-A rescue.
+	canRescue := !batchMode && len(q.IncludeEngines) == 0 && (q.Vertical == "" || q.Vertical == engine.VerticalAuto || q.Vertical == engine.VerticalWeb)
+	primaryCtx := tctx
+	if canRescue {
+		rescueCap := p.tailCfg.rescueCap
+		if rescueCap <= 0 {
+			rescueCap = defaultRescueTimeout
+		}
+		if dl, ok := tctx.Deadline(); ok {
+			if rem := time.Until(dl); rem > rescueCap+500*time.Millisecond {
+				var primaryCancel context.CancelFunc
+				primaryCtx, primaryCancel = context.WithTimeout(tctx, rem-rescueCap)
+				defer primaryCancel()
+			}
+		}
+	}
+
+	telemetry, hitSets := p.dispatchEngines(primaryCtx, engineQuery, rr.Selected, webIncludeDomains, true, batchMode, canRescue)
 
 	// Runtime web fallback when exact DOI/arXiv or ecosystem-prefix short-circuit returns zero hits (P2-1).
 	if rr.ShortCircuit && len(q.IncludeEngines) == 0 && len(hitSets) == 0 && len(rr.WebFallback) > 0 {
-		fbTel, fbHits := p.dispatchEngines(tctx, engineQuery, rr.WebFallback, webIncludeDomains, true, batchMode)
+		fbTel, fbHits := p.dispatchEngines(primaryCtx, engineQuery, rr.WebFallback, webIncludeDomains, true, batchMode, canRescue)
 		telemetry = append(telemetry, fbTel...)
 		hitSets = append(hitSets, fbHits...)
 		for _, fb := range rr.WebFallback {
@@ -269,7 +290,7 @@ fusePass:
 				rescueTimeout = defaultRescueTimeout
 			}
 			rescueCtx, rescueCancel := context.WithTimeout(tctx, rescueTimeout)
-			rescueTel, rescueHits := p.dispatchEngines(rescueCtx, engineQuery, rescueEngines, nil, false, false)
+			rescueTel, rescueHits := p.dispatchEngines(rescueCtx, engineQuery, rescueEngines, nil, false, false, false)
 			rescueCancel()
 
 			if len(rescueTel) > 0 {
@@ -325,7 +346,7 @@ type engineOutcome struct {
 	hs  *fusion.EngineHitSet
 }
 
-func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected []engine.Engine, webIncludeDomains []string, allowSubstitute, batchMode bool) ([]engine.Telemetry, []fusion.EngineHitSet) {
+func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected []engine.Engine, webIncludeDomains []string, allowSubstitute, batchMode, canRescue bool) ([]engine.Telemetry, []fusion.EngineHitSet) {
 	if len(selected) == 0 {
 		return nil, nil
 	}
@@ -379,16 +400,27 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 	ch := make(chan indexedOutcome, len(active))
 
 	var softCancels []context.CancelFunc
+	var tierBCancels []context.CancelFunc
+	var allCancels []context.CancelFunc
 	var softTailFired atomic.Bool
 	canSoftTail := len(active) > 1 && p.tailCfg.softAfterHit > 0 && p.tailCfg.softMaxStart > 0
+	degradedCapEligible := canRescue && !batchMode && p.tailCfg.degradedTierBC > 0 && !hasTierCEngine(active)
 
 	for i, eng := range active {
 		runCtx := ctx
-		bestEffort := canSoftTail && isSoftTailEngine(eng)
+		inSoft := canSoftTail && isSoftTailEngine(eng)
+		inDegradedTierB := degradedCapEligible && eng.Tier() == engine.TierB
+		bestEffort := inSoft || inDegradedTierB
 		if bestEffort {
 			var cancelFn context.CancelFunc
 			runCtx, cancelFn = context.WithCancel(ctx)
-			softCancels = append(softCancels, cancelFn)
+			allCancels = append(allCancels, cancelFn)
+			if inSoft {
+				softCancels = append(softCancels, cancelFn)
+			}
+			if inDegradedTierB {
+				tierBCancels = append(tierBCancels, cancelFn)
+			}
 		}
 		go func(idx int, e engine.Engine, engCtx context.Context, isBestEffort bool) {
 			eq := q
@@ -405,11 +437,24 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 	var softTimer *time.Timer
 	var softTimerCh <-chan time.Time
 	softArmed := false
+
+	var degradedTimer *time.Timer
+	var degradedTimerCh <-chan time.Time
+	degradedCapArmed := false
+	if degradedCapEligible && len(tierBCancels) > 0 && hasDegradedTierB(skippedTelemetry) {
+		degradedCapArmed = true
+		degradedTimer = time.NewTimer(p.tailCfg.degradedTierBC)
+		degradedTimerCh = degradedTimer.C
+	}
+
 	defer func() {
 		if softTimer != nil {
 			softTimer.Stop()
 		}
-		for _, cancelFn := range softCancels {
+		if degradedTimer != nil {
+			degradedTimer.Stop()
+		}
+		for _, cancelFn := range allCancels {
 			cancelFn()
 		}
 	}()
@@ -433,10 +478,31 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 					softTimerCh = softTimer.C
 				}
 			}
+			if remaining > 0 && degradedCapEligible && !degradedCapArmed && len(tierBCancels) > 0 &&
+				item.out.tel.Tier == engine.TierB && isDegradedStatus(item.out.tel.Status) {
+				degradedCapArmed = true
+				elapsed := p.now().Sub(dispatchStart)
+				remCap := p.tailCfg.degradedTierBC - elapsed
+				if remCap <= 0 {
+					softTailFired.Store(true)
+					for _, cancelFn := range tierBCancels {
+						cancelFn()
+					}
+				} else {
+					degradedTimer = time.NewTimer(remCap)
+					degradedTimerCh = degradedTimer.C
+				}
+			}
 		case <-softTimerCh:
 			softTimerCh = nil
 			softTailFired.Store(true)
 			for _, cancelFn := range softCancels {
+				cancelFn()
+			}
+		case <-degradedTimerCh:
+			degradedTimerCh = nil
+			softTailFired.Store(true)
+			for _, cancelFn := range tierBCancels {
 				cancelFn()
 			}
 		}
@@ -452,6 +518,25 @@ func (p *Pipeline) dispatchEngines(ctx context.Context, q engine.Query, selected
 		}
 	}
 	return telemetry, hitSets
+}
+
+func hasTierCEngine(engines []engine.Engine) bool {
+	for _, e := range engines {
+		if e != nil && e.Tier() == engine.TierC {
+			return true
+		}
+	}
+	return false
+}
+
+func isDegradedStatus(st engine.Status) bool {
+	switch st {
+	case engine.StatusBlocked, engine.StatusRateLimited, engine.StatusCooldownSkipped,
+		engine.StatusTimeout, engine.StatusError, engine.StatusParseDrift:
+		return true
+	default:
+		return false
+	}
 }
 
 func isSoftTailEngine(e engine.Engine) bool {
@@ -480,12 +565,7 @@ func shouldRunDegradedTierARescue(q engine.Query, telemetry []engine.Telemetry, 
 
 func hasDegradedTierB(telemetry []engine.Telemetry) bool {
 	for _, t := range telemetry {
-		if t.Tier != engine.TierB {
-			continue
-		}
-		switch t.Status {
-		case engine.StatusBlocked, engine.StatusRateLimited, engine.StatusCooldownSkipped,
-			engine.StatusTimeout, engine.StatusError, engine.StatusParseDrift:
+		if t.Tier == engine.TierB && isDegradedStatus(t.Status) {
 			return true
 		}
 	}
