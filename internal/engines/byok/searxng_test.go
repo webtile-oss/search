@@ -223,8 +223,8 @@ func TestSearXNGMultiInstancePoolFailoverAndCooldownRecovery(t *testing.T) {
 	if sx.InstanceCount() != 3 {
 		t.Fatalf("InstanceCount = %d, want 3", sx.InstanceCount())
 	}
-	if sx.RatePolicy().MaxConcurrency != 24 {
-		t.Fatalf("pool MaxConcurrency = %d, want 24", sx.RatePolicy().MaxConcurrency)
+	if sx.RatePolicy().MaxConcurrency != 15 {
+		t.Fatalf("pool MaxConcurrency = %d, want 15", sx.RatePolicy().MaxConcurrency)
 	}
 
 	// Call 1: starts at 127.0.0.1 (fails), immediately fails over to 10.0.0.5 (succeeds).

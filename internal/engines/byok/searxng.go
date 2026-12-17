@@ -140,18 +140,18 @@ func (s *SearXNG) InstanceCount() int { return len(s.instances) }
 func (s *SearXNG) RateLimitDesc() string {
 	scale := s.poolRateScale()
 	if scale == 1 {
-		return "8 concurrent, 10 req/s"
+		return "5 concurrent, 7 req/s"
 	}
-	return fmt.Sprintf("%d concurrent, %d req/s (%d instances)", 8*scale, 10*scale, len(s.instances))
+	return fmt.Sprintf("%d concurrent, %d req/s (%d instances)", 5*scale, 7*scale, len(s.instances))
 }
 
 // RatePolicy returns the per-engine concurrency and token-bucket policy.
 func (s *SearXNG) RatePolicy() engine.RateLimitPolicy {
 	scale := s.poolRateScale()
 	return engine.RateLimitPolicy{
-		MaxConcurrency:    8 * scale,
-		RequestsPerSecond: 10.0 * float64(scale),
-		Burst:             16 * scale,
+		MaxConcurrency:    5 * scale,
+		RequestsPerSecond: 7.0 * float64(scale),
+		Burst:             10 * scale,
 	}
 }
 
