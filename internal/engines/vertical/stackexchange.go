@@ -37,9 +37,9 @@ func (s *StackExchange) ID() string { return "stackexchange" }
 // Tier returns TierA.
 func (s *StackExchange) Tier() engine.Tier { return engine.TierA }
 
-// Verticals returns discussions.
+// Verticals returns discussions and code.
 func (s *StackExchange) Verticals() []engine.Vertical {
-	return []engine.Vertical{engine.VerticalDiscussions}
+	return []engine.Vertical{engine.VerticalDiscussions, engine.VerticalCode}
 }
 
 // SupportsSearch returns true.

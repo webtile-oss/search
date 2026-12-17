@@ -89,17 +89,19 @@ func RoutePlan(q engine.Query, all []engine.Engine) RouteResult {
 
 	// 2. Explicit non-auto vertical.
 	if q.Vertical != "" && q.Vertical != engine.VerticalAuto {
-		selected := routeExplicitVertical(q.Vertical, searchable, byID, excluded)
+		selected, webFB, shortCircuit, reason := routeExplicitVerticalPlan(q.Vertical, q.Query, searchable, byID, excluded)
 		return RouteResult{
-			Info:            buildRoutingInfo(q.Vertical, q.Vertical, selected, "explicit vertical "+string(q.Vertical)),
+			Info:            buildRoutingInfo(q.Vertical, q.Vertical, selected, reason),
 			Selected:        selected,
+			WebFallback:     webFB,
 			NormalizedQuery: strippedQuery,
+			ShortCircuit:    shortCircuit,
 		}
 	}
 
 	// 3. Auto vertical: exact identifier short-circuits first.
 	if doiPattern.MatchString(q.Query) || arxivPattern.MatchString(q.Query) {
-		selected := selectVerticalTierA(engine.VerticalPapers, searchable, 3)
+		selected := selectPaperIDEngines(q.Query, searchable, byID, excluded)
 		webFB := selectWebEngines(searchable)
 		reason := "exact DOI/arXiv paper identifier"
 		shortCircuit := true
@@ -167,12 +169,23 @@ func RoutePlan(q engine.Query, all []engine.Engine) RouteResult {
 	}
 }
 
-func routeExplicitVertical(v engine.Vertical, searchable []engine.Engine, byID map[string]engine.Engine, excluded map[string]bool) []engine.Engine {
+func selectPaperIDEngines(query string, searchable []engine.Engine, byID map[string]engine.Engine, excluded map[string]bool) []engine.Engine {
+	if doiPattern.MatchString(query) {
+		return pickOrderedEnabled([]string{"crossref", "openalex"}, searchable, byID, excluded, engine.VerticalPapers, 2)
+	}
+	if arxivPattern.MatchString(query) {
+		return pickOrderedEnabled([]string{"arxiv", "openalex"}, searchable, byID, excluded, engine.VerticalPapers, 2)
+	}
+	return selectVerticalTierA(engine.VerticalPapers, searchable, 3)
+}
+
+func routeExplicitVerticalPlan(v engine.Vertical, query string, searchable []engine.Engine, byID map[string]engine.Engine, excluded map[string]bool) (selected, webFB []engine.Engine, shortCircuit bool, reason string) {
+	reason = "explicit vertical " + string(v)
 	switch v {
 	case engine.VerticalWeb:
-		return selectWebEngines(searchable)
+		return selectWebEngines(searchable), nil, false, reason
 	case engine.VerticalDocs:
-		selected := selectWebEngines(searchable)
+		selected = selectWebEngines(searchable)
 		for _, e := range searchable {
 			if e.Enabled() && hasVertical(e, engine.VerticalDocs) {
 				selected = appendUniqueEngines(selected, e)
@@ -181,24 +194,40 @@ func routeExplicitVertical(v engine.Vertical, searchable []engine.Engine, byID m
 		if gh, ok := byID["github"]; ok && !excluded["github"] && gh.Enabled() {
 			selected = appendUniqueEngines(selected, gh)
 		}
-		return selected
+		return selected, nil, false, reason
 	case engine.VerticalNews:
-		var selected []engine.Engine
 		for _, e := range searchable {
-			if (e.Enabled() || strings.EqualFold(e.ID(), "gdelt")) && hasVertical(e, engine.VerticalNews) {
+			if e.Enabled() && hasVertical(e, engine.VerticalNews) {
 				selected = appendUniqueEngines(selected, e)
 			}
 		}
 		selected = appendUniqueEngines(selected, selectWebEngines(searchable)...)
-		return selected
-	default:
-		var selected []engine.Engine
+		return selected, nil, false, reason
+	case engine.VerticalPapers:
+		if doiPattern.MatchString(query) || arxivPattern.MatchString(query) {
+			selected = selectPaperIDEngines(query, searchable, byID, excluded)
+			return selected, selectWebEngines(searchable), true, "explicit papers exact DOI/arXiv identifier"
+		}
+		for _, e := range searchable {
+			if e.Enabled() && hasVertical(e, engine.VerticalPapers) {
+				selected = appendUniqueEngines(selected, e)
+			}
+		}
+		return selected, selectWebEngines(searchable), true, reason
+	case engine.VerticalCode, engine.VerticalDiscussions:
 		for _, e := range searchable {
 			if e.Enabled() && hasVertical(e, v) {
 				selected = appendUniqueEngines(selected, e)
 			}
 		}
-		return selected
+		return selected, selectWebEngines(searchable), true, reason
+	default:
+		for _, e := range searchable {
+			if e.Enabled() && hasVertical(e, v) {
+				selected = appendUniqueEngines(selected, e)
+			}
+		}
+		return selected, nil, false, reason
 	}
 }
 

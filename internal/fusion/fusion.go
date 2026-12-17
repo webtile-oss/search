@@ -39,6 +39,8 @@ type candidateEntry struct {
 // Options configures per-invocation fusion behavior without altering query-wide filters.
 type Options struct {
 	WebIncludeDomains []string
+	// BoostDomains softly promotes matching domains (e.g. heuristic docs domain) without hard-dropping other hits.
+	BoostDomains []string
 	// ReferenceYear optionally overrides the current UTC year used for stale-date checks (defaults to current UTC year).
 	ReferenceYear int
 	// ReferenceTime optionally overrides the current UTC clock used for recency scoring (defaults to current UTC time).
@@ -56,6 +58,7 @@ func FuseWithOptions(ctx context.Context, q engine.Query, responses []EngineHitS
 	includeDomains := normalizeDomainFilters(q.IncludeDomains)
 	excludeDomains := normalizeDomainFilters(q.ExcludeDomains)
 	webIncludeDomains := normalizeDomainFilters(opts.WebIncludeDomains)
+	boostDomains := normalizeDomainFilters(opts.BoostDomains)
 	explicitVertical := q.Vertical != "" && q.Vertical != engine.VerticalAuto && q.Vertical != engine.VerticalWeb
 
 	byCanonical := make(map[string]*candidateEntry)
@@ -135,7 +138,7 @@ func FuseWithOptions(ctx context.Context, q engine.Query, responses []EngineHitS
 	if refYear <= 0 {
 		refYear = refTime.Year()
 	}
-	scoreItems(items, q, explicitVertical, refYear, refTime)
+	scoreItems(items, q, explicitVertical, refYear, refTime, boostDomains)
 
 	if reranker != nil && len(items) > 0 {
 		if scores, err := reranker.Rerank(ctx, q.Query, items); err == nil && len(scores) == len(items) {

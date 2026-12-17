@@ -157,14 +157,14 @@ func TestRoute(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit news vertical includes default-disabled gdelt unless excluded", func(t *testing.T) {
+	t.Run("explicit news vertical omits default-disabled gdelt unless explicitly enabled or included", func(t *testing.T) {
 		info, _ := Route(engine.Query{Query: "semiconductor news", Vertical: engine.VerticalNews}, all)
-		if !slices.Contains(info.SelectedEngines, "gdelt") {
-			t.Fatalf("expected gdelt on explicit vertical=news, got %v", info.SelectedEngines)
+		if slices.Contains(info.SelectedEngines, "gdelt") {
+			t.Fatalf("expected disabled gdelt omitted on explicit vertical=news, got %v", info.SelectedEngines)
 		}
-		infoExcl, _ := Route(engine.Query{Query: "semiconductor news", Vertical: engine.VerticalNews, ExcludeEngines: []string{"gdelt"}}, all)
-		if slices.Contains(infoExcl.SelectedEngines, "gdelt") {
-			t.Fatalf("expected excluded gdelt omitted on vertical=news, got %v", infoExcl.SelectedEngines)
+		infoIncl, _ := Route(engine.Query{Query: "semiconductor news", Vertical: engine.VerticalNews, IncludeEngines: []string{"gdelt"}}, all)
+		if !slices.Contains(infoIncl.SelectedEngines, "gdelt") {
+			t.Fatalf("expected explicitly included gdelt on vertical=news, got %v", infoIncl.SelectedEngines)
 		}
 	})
 

@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/webtile-oss/search/internal/serr"
@@ -25,6 +27,7 @@ type Resolver interface {
 const (
 	defaultAttemptTimeout     = 5 * time.Second
 	defaultHappyEyeballsDelay = 250 * time.Millisecond
+	ipv6BackoffDuration       = 60 * time.Second
 )
 
 // PinnedDialer resolves a host once per DialContext call, validates every address against
@@ -36,6 +39,8 @@ type PinnedDialer struct {
 	AllowPrivate       bool
 	AttemptTimeout     time.Duration
 	HappyEyeballsDelay time.Duration
+
+	ipv6UnreachableUntil atomic.Int64
 }
 
 // NewPinnedDialer returns a PinnedDialer with default attempt timeout and RFC 8305 250 ms stagger.
@@ -88,7 +93,9 @@ func (d *PinnedDialer) DialContext(ctx context.Context, network, addr string) (n
 		}
 	}
 
-	candidates := interleaveHappyEyeballs(familyFilter(ips, network))
+	filtered := familyFilter(ips, network)
+	preferV4 := time.Now().UnixNano() < d.ipv6UnreachableUntil.Load()
+	candidates := interleaveHappyEyeballsOrder(filtered, preferV4)
 	if len(candidates) == 0 {
 		return nil, serr.New(serr.CodeFetchFailed, "no addresses for network "+network)
 	}
@@ -97,7 +104,11 @@ func (d *PinnedDialer) DialContext(ctx context.Context, network, addr string) (n
 	if base == nil {
 		base = &net.Dialer{KeepAlive: 30 * time.Second}
 	}
-	return raceCandidates(ctx, base, network, port, candidates, d.AttemptTimeout, d.HappyEyeballsDelay)
+	return raceCandidates(ctx, base, network, port, candidates, d.AttemptTimeout, d.HappyEyeballsDelay, func(ip netip.Addr, err error) {
+		if ip.Is6() && isNetworkUnreachableErr(err) {
+			d.ipv6UnreachableUntil.Store(time.Now().Add(ipv6BackoffDuration).UnixNano())
+		}
+	})
 }
 
 // HostPinnedDialer pins one configured hostname to its startup-resolved IP(s), allowing
@@ -177,7 +188,7 @@ func (d *HostPinnedDialer) DialContext(ctx context.Context, network, addr string
 	if len(candidates) == 0 {
 		return nil, serr.New(serr.CodeFetchFailed, "no pinned addresses for network "+network)
 	}
-	return raceCandidates(ctx, d.base, network, port, candidates, d.attemptTimeout, d.happyEyeballsDelay)
+	return raceCandidates(ctx, d.base, network, port, candidates, d.attemptTimeout, d.happyEyeballsDelay, nil)
 }
 
 func validateTCPNetwork(network string) error {
@@ -229,6 +240,10 @@ func familyFilter(ips []netip.Addr, network string) []netip.Addr {
 // interleaveHappyEyeballs orders candidates according to RFC 8305 §4, alternating IPv6 and IPv4
 // while preserving relative resolver order within each address family.
 func interleaveHappyEyeballs(ips []netip.Addr) []netip.Addr {
+	return interleaveHappyEyeballsOrder(ips, false)
+}
+
+func interleaveHappyEyeballsOrder(ips []netip.Addr, preferV4 bool) []netip.Addr {
 	var v6, v4 []netip.Addr
 	for _, ip := range ips {
 		if ip.Is6() {
@@ -240,19 +255,33 @@ func interleaveHappyEyeballs(ips []netip.Addr) []netip.Addr {
 	if len(v6) == 0 || len(v4) == 0 {
 		return ips
 	}
+	first, second := v6, v4
+	if preferV4 {
+		first, second = v4, v6
+	}
 	out := make([]netip.Addr, 0, len(ips))
 	i, j := 0, 0
-	for i < len(v6) || j < len(v4) {
-		if i < len(v6) {
-			out = append(out, v6[i])
+	for i < len(first) || j < len(second) {
+		if i < len(first) {
+			out = append(out, first[i])
 			i++
 		}
-		if j < len(v4) {
-			out = append(out, v4[j])
+		if j < len(second) {
+			out = append(out, second[j])
 			j++
 		}
 	}
 	return out
+}
+
+func isNetworkUnreachableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "network is unreachable") ||
+		strings.Contains(msg, "no route to host") ||
+		strings.Contains(msg, "host is unreachable")
 }
 
 type dialResult struct {
@@ -270,6 +299,7 @@ func raceCandidates(
 	candidates []netip.Addr,
 	attemptTimeout time.Duration,
 	staggerDelay time.Duration,
+	onErr func(netip.Addr, error),
 ) (net.Conn, error) {
 	if attemptTimeout <= 0 {
 		attemptTimeout = defaultAttemptTimeout
@@ -286,6 +316,9 @@ func raceCandidates(
 		defer cancel()
 		conn, err := base.DialContext(attemptCtx, network, net.JoinHostPort(candidates[0].String(), port))
 		if err != nil {
+			if onErr != nil {
+				onErr(candidates[0], err)
+			}
 			return nil, failure(ctx, "all dial attempts failed", err)
 		}
 		return conn, nil
@@ -306,6 +339,10 @@ func raceCandidates(
 			attemptCtx, cancel := context.WithTimeout(raceCtx, attemptTimeout)
 			conn, err := base.DialContext(attemptCtx, network, target)
 			cancel()
+
+			if err != nil && onErr != nil {
+				onErr(ip, err)
+			}
 
 			mu.Lock()
 			if finished {

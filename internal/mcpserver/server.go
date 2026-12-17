@@ -33,10 +33,15 @@ const (
 	ToolLookup      = "lookup"
 	ToolEngines     = "engines"
 
-	toolDeadlineGrace  = 10 * time.Second
-	defaultEnginesTime = 15 * time.Second
-	maxEchoNameBytes   = 64
-	internalMessage    = "internal error"
+	toolDeadlineGrace       = 10 * time.Second
+	defaultEnginesTime      = 15 * time.Second
+	maxEchoNameBytes        = 64
+	internalMessage         = "internal error"
+	mcpDefaultMaxResults    = 5
+	mcpDefaultSnippetChars  = 200
+	mcpDefaultBatchMaxChars = 16000
+	detailCompact           = "compact"
+	detailFull              = "full"
 )
 
 var fieldNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
@@ -156,7 +161,7 @@ func searchBatchTool() *mcp.Tool {
 	return &mcp.Tool{
 		Name:        ToolSearchBatch,
 		Title:       title,
-		Description: "Execute 1 to 10 search queries concurrently with automatic spill-to-files above 80,000 characters.",
+		Description: "Execute 1 to 10 search queries concurrently with automatic spill-to-files above 16,000 characters.",
 		InputSchema: json.RawMessage(searchBatchInputSchema),
 		Annotations: toolAnnotations(title, true),
 	}
@@ -238,14 +243,162 @@ func wrapTool(name string, logger *slog.Logger, sn *sessionNotice, fn toolRunner
 	}
 }
 
+type mcpSearchArgs struct {
+	engine.Query
+	Detail string `json:"detail,omitempty"`
+}
+
+type mcpBatchArgs struct {
+	engine.BatchRequest
+	Detail string `json:"detail,omitempty"`
+}
+
+type compactResultItem struct {
+	Rank        int    `json:"rank"`
+	URL         string `json:"url"`
+	Title       string `json:"title"`
+	Snippet     string `json:"snippet"`
+	Domain      string `json:"domain"`
+	PublishedAt string `json:"publishedAt,omitempty"`
+}
+
+type compactSearchResult struct {
+	Status            engine.Verdict      `json:"status"`
+	Query             string              `json:"query"`
+	Results           []compactResultItem `json:"results"`
+	Engines           []engine.Telemetry  `json:"engines,omitempty"`
+	TotalCandidates   int                 `json:"totalCandidates"`
+	Truncated         bool                `json:"truncated,omitempty"`
+	SingleEngineEmpty bool                `json:"singleEngineEmpty,omitempty"`
+	CacheHit          bool                `json:"cacheHit,omitempty"`
+	AgeMs             int64               `json:"ageMs,omitempty"`
+	DurationMs        int64               `json:"durationMs"`
+}
+
+type compactBatchItemResult struct {
+	Index          int                 `json:"index"`
+	Query          string              `json:"query"`
+	Status         engine.Verdict      `json:"status"`
+	Results        []compactResultItem `json:"results,omitempty"`
+	FullOutputPath string              `json:"fullOutputPath,omitempty"`
+	Engines        []engine.Telemetry  `json:"engines,omitempty"`
+	TotalResults   int                 `json:"totalResults"`
+	CacheHit       bool                `json:"cacheHit,omitempty"`
+	Error          string              `json:"error,omitempty"`
+	ErrorCode      string              `json:"errorCode,omitempty"`
+}
+
+type compactBatchResult struct {
+	Items          []compactBatchItemResult `json:"items"`
+	Succeeded      int                      `json:"succeeded"`
+	Partial        int                      `json:"partial"`
+	Failed         int                      `json:"failed"`
+	SpilledToFiles bool                     `json:"spilledToFiles,omitempty"`
+	DurationMs     int64                    `json:"durationMs"`
+}
+
+func parseDetailMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return detailCompact, nil
+	}
+	if mode != detailCompact && mode != detailFull {
+		return "", serr.New(serr.CodeInvalidRequest, "detail must be compact or full")
+	}
+	return mode, nil
+}
+
+func compactItems(in []engine.ResultItem) []compactResultItem {
+	out := make([]compactResultItem, len(in))
+	for i, r := range in {
+		out[i] = compactResultItem{
+			Rank:        r.Rank,
+			URL:         r.URL,
+			Title:       r.Title,
+			Snippet:     r.Snippet,
+			Domain:      r.Domain,
+			PublishedAt: r.PublishedAt,
+		}
+	}
+	return out
+}
+
+func compactDegradedEngines(verdict engine.Verdict, resultCount int, telemetry []engine.Telemetry) []engine.Telemetry {
+	if verdict == engine.VerdictOK && resultCount > 0 {
+		return nil
+	}
+	var out []engine.Telemetry
+	for _, t := range telemetry {
+		if t.Status != engine.StatusOK {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 && len(telemetry) > 0 && resultCount == 0 {
+		return telemetry
+	}
+	return out
+}
+
+func toCompactSearchResult(res engine.SearchResult) compactSearchResult {
+	return compactSearchResult{
+		Status:            res.Status,
+		Query:             res.Query,
+		Results:           compactItems(res.Results),
+		Engines:           compactDegradedEngines(res.Status, len(res.Results), res.Engines),
+		TotalCandidates:   res.TotalCandidates,
+		Truncated:         res.Truncated,
+		SingleEngineEmpty: res.SingleEngineEmpty,
+		CacheHit:          res.CacheHit,
+		AgeMs:             res.AgeMs,
+		DurationMs:        res.DurationMs,
+	}
+}
+
+func toCompactBatchResult(res engine.BatchResult) compactBatchResult {
+	items := make([]compactBatchItemResult, len(res.Items))
+	for i, it := range res.Items {
+		items[i] = compactBatchItemResult{
+			Index:          it.Index,
+			Query:          it.Query,
+			Status:         it.Status,
+			Results:        compactItems(it.Results),
+			FullOutputPath: it.FullOutputPath,
+			Engines:        compactDegradedEngines(it.Status, it.TotalResults, it.Engines),
+			TotalResults:   it.TotalResults,
+			CacheHit:       it.CacheHit,
+			Error:          it.Error,
+			ErrorCode:      it.ErrorCode,
+		}
+	}
+	return compactBatchResult{
+		Items:          items,
+		Succeeded:      res.Succeeded,
+		Partial:        res.Partial,
+		Failed:         res.Failed,
+		SpilledToFiles: res.SpilledToFiles,
+		DurationMs:     res.DurationMs,
+	}
+}
+
 func searchHandler(svc engine.Service) toolRunner {
 	return func(ctx context.Context, raw json.RawMessage) (toolOutcome, error) {
 		if svc == nil {
 			return toolOutcome{}, serr.New(serr.CodeInternal, internalMessage)
 		}
-		var q engine.Query
-		if err := decodeStrictArgs(raw, &q, true); err != nil {
+		var args mcpSearchArgs
+		if err := decodeStrictArgs(raw, &args, true); err != nil {
 			return toolOutcome{}, err
+		}
+		detailMode, err := parseDetailMode(args.Detail)
+		if err != nil {
+			return toolOutcome{}, err
+		}
+		q := args.Query
+		if q.MaxResults == 0 {
+			q.MaxResults = mcpDefaultMaxResults
+		}
+		if q.MaxSnippetChars == 0 && detailMode == detailCompact {
+			q.MaxSnippetChars = mcpDefaultSnippetChars
 		}
 		if err := q.ApplyDefaults(); err != nil {
 			return toolOutcome{}, err
@@ -257,8 +410,12 @@ func searchHandler(svc engine.Service) toolRunner {
 		if err != nil {
 			return toolOutcome{}, err
 		}
+		var payload any = res
+		if detailMode == detailCompact {
+			payload = toCompactSearchResult(res)
+		}
 		return toolOutcome{
-			payload: res,
+			payload: payload,
 			isError: res.Status == engine.VerdictUnavailable,
 		}, nil
 	}
@@ -269,9 +426,17 @@ func searchBatchHandler(svc engine.Service) toolRunner {
 		if svc == nil {
 			return toolOutcome{}, serr.New(serr.CodeInternal, internalMessage)
 		}
-		var req engine.BatchRequest
-		if err := decodeStrictArgs(raw, &req, true); err != nil {
+		var args mcpBatchArgs
+		if err := decodeStrictArgs(raw, &args, true); err != nil {
 			return toolOutcome{}, err
+		}
+		detailMode, err := parseDetailMode(args.Detail)
+		if err != nil {
+			return toolOutcome{}, err
+		}
+		req := args.BatchRequest
+		if req.MaxTotalChars == 0 {
+			req.MaxTotalChars = mcpDefaultBatchMaxChars
 		}
 		// M4: spillToFiles defaults to true for MCP.
 		if err := req.ApplyDefaults(true); err != nil {
@@ -284,8 +449,12 @@ func searchBatchHandler(svc engine.Service) toolRunner {
 		if err != nil {
 			return toolOutcome{}, err
 		}
+		var payload any = res
+		if detailMode == detailCompact {
+			payload = toCompactBatchResult(res)
+		}
 		return toolOutcome{
-			payload: res,
+			payload: payload,
 			isError: res.Succeeded == 0 && res.Partial == 0 && res.Failed > 0,
 		}, nil
 	}

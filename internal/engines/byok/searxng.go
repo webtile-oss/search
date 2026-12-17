@@ -106,7 +106,13 @@ func (s *SearXNG) Tier() engine.Tier { return engine.TierC }
 
 // Verticals returns the supported verticals for SearXNG.
 func (s *SearXNG) Verticals() []engine.Vertical {
-	return []engine.Vertical{engine.VerticalWeb, engine.VerticalNews, engine.VerticalDocs}
+	return []engine.Vertical{
+		engine.VerticalWeb,
+		engine.VerticalNews,
+		engine.VerticalDocs,
+		engine.VerticalCode,
+		engine.VerticalPapers,
+	}
 }
 
 // SupportsSearch reports whether SearXNG supports search queries.
@@ -134,18 +140,18 @@ func (s *SearXNG) InstanceCount() int { return len(s.instances) }
 func (s *SearXNG) RateLimitDesc() string {
 	scale := s.poolRateScale()
 	if scale == 1 {
-		return "4 concurrent, 5 req/s"
+		return "8 concurrent, 10 req/s"
 	}
-	return fmt.Sprintf("%d concurrent, %d req/s (%d instances)", 4*scale, 5*scale, len(s.instances))
+	return fmt.Sprintf("%d concurrent, %d req/s (%d instances)", 8*scale, 10*scale, len(s.instances))
 }
 
 // RatePolicy returns the per-engine concurrency and token-bucket policy.
 func (s *SearXNG) RatePolicy() engine.RateLimitPolicy {
 	scale := s.poolRateScale()
 	return engine.RateLimitPolicy{
-		MaxConcurrency:    4 * scale,
-		RequestsPerSecond: 5.0 * float64(scale),
-		Burst:             8 * scale,
+		MaxConcurrency:    8 * scale,
+		RequestsPerSecond: 10.0 * float64(scale),
+		Burst:             16 * scale,
 	}
 }
 

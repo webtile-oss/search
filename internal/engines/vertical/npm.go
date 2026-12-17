@@ -180,8 +180,14 @@ func (n *NPM) Lookup(ctx context.Context, req engine.LookupRequest) (engine.Look
 	ctx, cancel := withRequestTimeout(ctx, req.TimeoutMs)
 	defer cancel()
 
-	reqURL := fmt.Sprintf("https://%s/%s", npmRegistryHost, escaped)
-	resp, status, reason, _ := doGet(ctx, n.base.doer, reqURL, []string{npmRegistryHost}, n.base.defaultHeaders("application/json"), 0, false)
+	// Try the compact /{pkg}/latest manifest first (~3 KB instead of multi-MB full packuments),
+	// falling back to /{pkg} when a package lacks a latest dist-tag or in minimal mock tests.
+	latestURL := fmt.Sprintf("https://%s/%s/latest", npmRegistryHost, escaped)
+	resp, status, reason, _ := doGet(ctx, n.base.doer, latestURL, []string{npmRegistryHost}, n.base.defaultHeaders("application/json"), 0, false)
+	if status != engine.StatusOK || resp.StatusCode != http.StatusOK {
+		reqURL := fmt.Sprintf("https://%s/%s", npmRegistryHost, escaped)
+		resp, status, reason, _ = doGet(ctx, n.base.doer, reqURL, []string{npmRegistryHost}, n.base.defaultHeaders("application/json"), 0, false)
+	}
 	if status != engine.StatusOK {
 		return lookupUnavailable(engine.LookupKindPackage, pkg, n.ID(), reason, start), nil
 	}
@@ -194,6 +200,7 @@ func (n *NPM) Lookup(ctx context.Context, req engine.LookupRequest) (engine.Look
 
 	var doc struct {
 		Name        string            `json:"name"`
+		Version     string            `json:"version"`
 		Description string            `json:"description"`
 		DistTags    map[string]string `json:"dist-tags"`
 		License     any               `json:"license"`
@@ -214,7 +221,10 @@ func (n *NPM) Lookup(ctx context.Context, req engine.LookupRequest) (engine.Look
 	if name == "" {
 		name = pkg
 	}
-	latest := doc.DistTags["latest"]
+	latest := doc.Version
+	if latest == "" {
+		latest = doc.DistTags["latest"]
+	}
 	desc := doc.Description
 	lic := parseNPMLicense(doc.License)
 	homepage := doc.Homepage

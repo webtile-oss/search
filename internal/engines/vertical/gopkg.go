@@ -69,7 +69,7 @@ func (g *GoPkg) LookupKinds() []engine.LookupKind {
 	return []engine.LookupKind{engine.LookupKindPackage}
 }
 
-// Search queries https://pkg.go.dev/v1beta/search.
+// Search queries https://pkg.go.dev/v1/search.
 func (g *GoPkg) Search(ctx context.Context, q engine.Query) engine.Response {
 	ctx, cancel := withRequestTimeout(ctx, q.TimeoutMs)
 	defer cancel()
@@ -82,7 +82,7 @@ func (g *GoPkg) Search(ctx context.Context, q engine.Query) engine.Response {
 	params := url.Values{}
 	params.Set("q", queryStr)
 	params.Set("limit", strconv.Itoa(maxRes))
-	reqURL := "https://" + pkgGoDevHost + "/v1beta/search?" + params.Encode()
+	reqURL := "https://" + pkgGoDevHost + "/v1/search?" + params.Encode()
 
 	resp, status, reason, dur := doGet(ctx, g.base.doer, reqURL, []string{pkgGoDevHost}, g.base.defaultHeaders("application/json"), 0, false)
 	if status != engine.StatusOK {
@@ -93,17 +93,22 @@ func (g *GoPkg) Search(ctx context.Context, q engine.Query) engine.Response {
 	}
 
 	var payload struct {
+		Items   []goPkgSearchItem `json:"items"`
 		Results []goPkgSearchItem `json:"results"`
 	}
 	if err := decodeJSONObject(resp.Body, &payload); err != nil {
 		return engine.Response{Status: engine.StatusParseDrift, Reason: "invalid pkg.go.dev search JSON: " + err.Error(), Duration: dur}
 	}
-	if len(payload.Results) == 0 {
+	items := payload.Items
+	if len(items) == 0 {
+		items = payload.Results
+	}
+	if len(items) == 0 {
 		return engine.Response{Status: engine.StatusEmpty, Duration: dur}
 	}
 
-	hits := make([]engine.RawHit, 0, min(len(payload.Results), maxRes))
-	for _, item := range payload.Results {
+	hits := make([]engine.RawHit, 0, min(len(items), maxRes))
+	for _, item := range items {
 		if len(hits) >= maxRes {
 			break
 		}
@@ -123,10 +128,7 @@ func (g *GoPkg) Search(ctx context.Context, q engine.Query) engine.Response {
 			desc += item.Version
 		}
 		lic := item.bestLicense()
-		pub := item.PublishedAt
-		if pub == "" {
-			pub = item.CommitTime
-		}
+		pub := item.bestPublishedAt()
 		hits = append(hits, engine.RawHit{
 			URL:         hitURL,
 			Title:       path,
@@ -138,7 +140,7 @@ func (g *GoPkg) Search(ctx context.Context, q engine.Query) engine.Response {
 			Structured: map[string]any{
 				"ecosystem":  "go",
 				"version":    item.Version,
-				"modulePath": item.ModulePath,
+				"modulePath": item.bestModulePath(),
 			},
 		})
 	}
@@ -148,7 +150,7 @@ func (g *GoPkg) Search(ctx context.Context, q engine.Query) engine.Response {
 	return engine.Response{Status: engine.StatusOK, Hits: hits, Duration: dur}
 }
 
-// Lookup resolves a Go module via pkg.go.dev/v1beta/package/{modulePath}, falling back to proxy.golang.org/@latest.
+// Lookup resolves a Go module via pkg.go.dev/v1/package/{modulePath}, falling back to proxy.golang.org/@latest.
 func (g *GoPkg) Lookup(ctx context.Context, req engine.LookupRequest) (engine.LookupResult, error) {
 	start := time.Now()
 	if req.Kind != engine.LookupKindPackage {
@@ -165,8 +167,8 @@ func (g *GoPkg) Lookup(ctx context.Context, req engine.LookupRequest) (engine.Lo
 	ctx, cancel := withRequestTimeout(ctx, req.TimeoutMs)
 	defer cancel()
 
-	// Step 1: Try pkg.go.dev/v1beta/package/{modulePath}.
-	pkgURL := fmt.Sprintf("https://%s/v1beta/package/%s", pkgGoDevHost, modPath)
+	// Step 1: Try pkg.go.dev/v1/package/{modulePath}.
+	pkgURL := fmt.Sprintf("https://%s/v1/package/%s", pkgGoDevHost, modPath)
 	resp, status, _, _ := doGet(ctx, g.base.doer, pkgURL, []string{pkgGoDevHost}, g.base.defaultHeaders("application/json"), 0, false)
 	if status == engine.StatusOK && resp.StatusCode == http.StatusOK {
 		var item goPkgSearchItem
@@ -191,7 +193,7 @@ func (g *GoPkg) Lookup(ctx context.Context, req engine.LookupRequest) (engine.Lo
 					"ecosystem":   "go",
 					"version":     item.Version,
 					"license":     lic,
-					"publishedAt": item.PublishedAt,
+					"publishedAt": item.bestPublishedAt(),
 				},
 				SourceEngine: g.ID(),
 				DurationMs:   time.Since(start).Milliseconds(),
@@ -244,28 +246,51 @@ func (g *GoPkg) Lookup(ctx context.Context, req engine.LookupRequest) (engine.Lo
 }
 
 type goPkgSearchItem struct {
-	PackagePath string   `json:"package_path"`
-	ModulePath  string   `json:"module_path"`
-	Path        string   `json:"path"`
-	Synopsis    string   `json:"synopsis"`
-	Description string   `json:"description"`
-	Version     string   `json:"version"`
-	License     string   `json:"license"`
-	Licenses    []string `json:"licenses"`
-	PublishedAt string   `json:"published_at"`
-	CommitTime  string   `json:"commit_time"`
-	URL         string   `json:"url"`
-	Repository  string   `json:"repository"`
+	PackagePathCamel string   `json:"packagePath"`
+	ModulePathCamel  string   `json:"modulePath"`
+	PackagePath      string   `json:"package_path"`
+	ModulePath       string   `json:"module_path"`
+	Path             string   `json:"path"`
+	Synopsis         string   `json:"synopsis"`
+	Description      string   `json:"description"`
+	Version          string   `json:"version"`
+	License          string   `json:"license"`
+	Licenses         []string `json:"licenses"`
+	PublishedAtCamel string   `json:"publishedAt"`
+	CommitTimeCamel  string   `json:"commitTime"`
+	PublishedAt      string   `json:"published_at"`
+	CommitTime       string   `json:"commit_time"`
+	URL              string   `json:"url"`
+	Repository       string   `json:"repository"`
 }
 
 func (i goPkgSearchItem) bestPath() string {
+	if i.PackagePathCamel != "" {
+		return i.PackagePathCamel
+	}
 	if i.PackagePath != "" {
 		return i.PackagePath
 	}
 	if i.Path != "" {
 		return i.Path
 	}
+	return i.bestModulePath()
+}
+
+func (i goPkgSearchItem) bestModulePath() string {
+	if i.ModulePathCamel != "" {
+		return i.ModulePathCamel
+	}
 	return i.ModulePath
+}
+
+func (i goPkgSearchItem) bestPublishedAt() string {
+	for _, s := range []string{i.PublishedAtCamel, i.PublishedAt, i.CommitTimeCamel, i.CommitTime} {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func (i goPkgSearchItem) bestSynopsis() string {

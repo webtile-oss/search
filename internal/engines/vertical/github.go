@@ -106,6 +106,12 @@ func (g *GitHub) Search(ctx context.Context, q engine.Query) engine.Response {
 		return engine.Response{Status: engine.StatusError, Reason: "empty query"}
 	}
 
+	// Fast-path explicit github.com/owner/repo queries to /repos/{owner}/{repo}
+	// (uses the 60 req/hr core quota instead of the 10 req/min Search API quota).
+	if owner, repo, ok := parseDirectGitHubURLQuery(queryStr); ok {
+		return g.searchDirectRepo(ctx, owner, repo, q.MaxSnippetChars)
+	}
+
 	maxRes := normalizeMaxResults(q.MaxResults)
 	isIssue := looksLikeGitHubIssueQuery(queryStr)
 	endpoint := "https://" + githubHost + "/search/repositories"
@@ -391,6 +397,98 @@ func parseGitHubRepoTarget(raw string) (string, string, error) {
 	return parts[0], parts[1], nil
 }
 
+func parseDirectGitHubURLQuery(raw string) (string, string, bool) {
+	s := strings.TrimSpace(raw)
+	if strings.ContainsAny(s, " \t\n\r?#") {
+		return "", "", false
+	}
+	lower := strings.ToLower(s)
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "https://github.com/"):
+		rest = s[len("https://github.com/"):]
+	case strings.HasPrefix(lower, "http://github.com/"):
+		rest = s[len("http://github.com/"):]
+	case strings.HasPrefix(lower, "github.com/"):
+		rest = s[len("github.com/"):]
+	default:
+		return "", "", false
+	}
+	owner, repo, err := parseGitHubRepoTarget(rest)
+	if err != nil {
+		return "", "", false
+	}
+	return owner, repo, true
+}
+
+func (g *GitHub) searchDirectRepo(ctx context.Context, owner, repo string, maxSnippet int) engine.Response {
+	reqURL := fmt.Sprintf("https://%s/repos/%s/%s", githubHost, url.PathEscape(owner), url.PathEscape(repo))
+	resp, status, reason, dur := doGet(ctx, g.base.doer, reqURL, []string{githubHost}, g.headers(), 0, g.noRedirects())
+	if status != engine.StatusOK {
+		return engine.Response{Status: status, Reason: reason, Duration: dur}
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return engine.Response{Status: engine.StatusEmpty, Duration: dur}
+	}
+	if st, retryAfter, r := classifyHTTPStatus(resp); st != engine.StatusOK {
+		return engine.Response{Status: st, RetryAfter: retryAfter, Reason: r, Duration: dur}
+	}
+	var item githubRepoItem
+	if err := decodeJSONObject(resp.Body, &item); err != nil {
+		return engine.Response{Status: engine.StatusParseDrift, Reason: "invalid github repository JSON: " + err.Error(), Duration: dur}
+	}
+	if item.HTMLURL == "" {
+		item.HTMLURL = fmt.Sprintf("https://github.com/%s/%s", owner, repo)
+	}
+	if item.FullName == "" {
+		item.FullName = owner + "/" + repo
+	}
+	desc := collapseWhitespace(item.Description)
+	var meta []string
+	meta = append(meta, fmt.Sprintf("%d stars", item.StargazersCount))
+	if item.Language != "" {
+		meta = append(meta, item.Language)
+	}
+	lic := ""
+	if item.License != nil && item.License.SPDXID != "" && item.License.SPDXID != "NOASSERTION" {
+		lic = item.License.SPDXID
+		meta = append(meta, lic)
+	}
+	snippet := desc
+	if len(meta) > 0 {
+		if snippet != "" {
+			snippet += " — "
+		}
+		snippet += strings.Join(meta, " · ")
+	}
+	pub := item.PushedAt
+	if pub == "" {
+		pub = item.UpdatedAt
+	}
+	return engine.Response{
+		Status:   engine.StatusOK,
+		Duration: dur,
+		Hits: []engine.RawHit{{
+			URL:         item.HTMLURL,
+			Title:       item.FullName,
+			Snippet:     truncateText(snippet, maxSnippet),
+			PublishedAt: pub,
+			Vertical:    engine.VerticalCode,
+			License:     lic,
+			Attribution: "GitHub",
+			Structured: map[string]any{
+				"stars":         item.StargazersCount,
+				"forks":         item.ForksCount,
+				"language":      item.Language,
+				"openIssues":    item.OpenIssuesCount,
+				"defaultBranch": item.DefaultBranch,
+				"topics":        item.Topics,
+				"archived":      item.Archived,
+			},
+		}},
+	}
+}
+
 func looksLikeGitHubIssueQuery(q string) bool {
 	lower := strings.ToLower(q)
 	qualifiers := []string{"is:issue", "is:pr", "is:open", "is:closed", "is:merged", "type:issue", "type:pr", "label:"}
@@ -403,6 +501,8 @@ func looksLikeGitHubIssueQuery(q string) bool {
 		"error", "exception", "panic", "traceback", "stack trace", "stacktrace",
 		"segfault", "crash", "bug", "issue", "pull request", "nil pointer",
 		"typeerror", "syntaxerror", "referenceerror", "exit code", "cannot find",
+		"deadline exceeded", "data race", "race detector", "borrow checker",
+		"lifetime", "cancellation", "exceptiongroup", "concurrent write",
 	}
 	for _, kw := range keywords {
 		if containsWordOrPhrase(lower, kw) {

@@ -84,6 +84,10 @@ type Store struct {
 	mu         sync.RWMutex
 	diskLoaded bool
 	entries    map[string]CachedFeed
+	gen        uint64
+	idxGen     uint64
+	idxKey     string
+	idx        *Index
 }
 
 // NewStore creates a Store. It performs zero network and zero disk I/O at construction time.
@@ -107,12 +111,35 @@ func NewStore(doer engine.HTTPDoer, userAgent, cachePath string, opts ...StoreOp
 	return s
 }
 
+// Search refreshes any stale feeds, reuses or builds the cached in-memory BM25 inverted index
+// for the current feed snapshot, and returns ranked items alongside total indexed item count.
+func (s *Store) Search(ctx context.Context, sources []FeedSource, query string, opts SearchOptions) ([]ScoredItem, int, RefreshStats) {
+	stats := s.refreshIfNeeded(ctx, sources)
+	if len(sources) == 0 {
+		return nil, 0, stats
+	}
+	idx := s.indexForSources(sources)
+	if idx == nil || idx.Len() == 0 {
+		return nil, 0, stats
+	}
+	return idx.Rank(query, opts), idx.Len(), stats
+}
+
 // RefreshAndCollect lazily loads the optional disk cache on first call, refreshes any stale feeds
 // concurrently with conditional ETag/If-Modified-Since headers, and returns deduplicated items.
 func (s *Store) RefreshAndCollect(ctx context.Context, sources []FeedSource) ([]Item, RefreshStats) {
-	stats := RefreshStats{TotalFeeds: len(sources)}
+	stats := s.refreshIfNeeded(ctx, sources)
 	if len(sources) == 0 {
 		return nil, stats
+	}
+	items := s.collectItems(sources)
+	return items, stats
+}
+
+func (s *Store) refreshIfNeeded(ctx context.Context, sources []FeedSource) RefreshStats {
+	stats := RefreshStats{TotalFeeds: len(sources)}
+	if len(sources) == 0 {
+		return stats
 	}
 
 	s.ensureDiskLoaded()
@@ -145,9 +172,48 @@ func (s *Store) RefreshAndCollect(ctx context.Context, sources []FeedSource) ([]
 		stats.FirstStatus = engine.StatusError
 		stats.FirstReason = "http doer is nil"
 	}
+	return stats
+}
+
+func sourcesIndexKey(sources []FeedSource) string {
+	var b strings.Builder
+	for _, src := range sources {
+		b.WriteString(src.URL)
+		b.WriteByte('|')
+		b.WriteString(src.Name)
+		b.WriteByte('|')
+		b.WriteString(src.Vertical)
+		b.WriteByte('|')
+		b.WriteString(src.License)
+		for _, t := range src.Tags {
+			b.WriteByte(',')
+			b.WriteString(t)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func (s *Store) indexForSources(sources []FeedSource) *Index {
+	key := sourcesIndexKey(sources)
+	s.mu.RLock()
+	if s.idx != nil && s.idxGen == s.gen && s.idxKey == key {
+		idx := s.idx
+		s.mu.RUnlock()
+		return idx
+	}
+	s.mu.RUnlock()
 
 	items := s.collectItems(sources)
-	return items, stats
+	built := BuildIndex(items)
+
+	s.mu.Lock()
+	// Cache the built index if the store generation did not advance during collection.
+	s.idx = built
+	s.idxGen = s.gen
+	s.idxKey = key
+	s.mu.Unlock()
+	return built
 }
 
 func (s *Store) findStaleSources(sources []FeedSource, now time.Time) []FeedSource {
@@ -234,6 +300,10 @@ func (s *Store) refreshBatch(ctx context.Context, stale []FeedSource, now time.T
 		}
 	}
 	s.evictOverflowLocked()
+	if changed {
+		s.gen++
+		s.idx = nil
+	}
 	var snapshot []CachedFeed
 	if changed && s.cachePath != "" {
 		snapshot = s.snapshotLocked()

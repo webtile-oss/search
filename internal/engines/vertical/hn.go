@@ -114,24 +114,31 @@ func (h *HN) Search(ctx context.Context, q engine.Query) engine.Response {
 		return engine.Response{Status: st, RetryAfter: retryAfter, Reason: r, Duration: dur}
 	}
 
-	var payload struct {
-		Hits []struct {
-			ObjectID    string `json:"objectID"`
-			Title       string `json:"title"`
-			StoryTitle  string `json:"story_title"`
-			URL         string `json:"url"`
-			StoryURL    string `json:"story_url"`
-			StoryText   string `json:"story_text"`
-			CommentText string `json:"comment_text"`
-			Author      string `json:"author"`
-			Points      int    `json:"points"`
-			NumComments int    `json:"num_comments"`
-			CreatedAt   string `json:"created_at"`
-			CreatedAtI  int64  `json:"created_at_i"`
-		} `json:"hits"`
-	}
+	var payload hnAlgoliaResponse
 	if err := decodeJSONObject(resp.Body, &payload); err != nil {
 		return engine.Response{Status: engine.StatusParseDrift, Reason: "invalid hn algolia JSON: " + err.Error(), Duration: dur}
+	}
+	if len(payload.Hits) == 0 {
+		if relaxed, ok := relaxHNQuery(queryStr); ok && hasBudgetForRetry(ctx, 800*time.Millisecond) {
+			rParams := url.Values{}
+			rParams.Set("query", relaxed)
+			rParams.Set("hitsPerPage", strconv.Itoa(fetchLimit))
+			if isNews {
+				rParams.Set("tags", "story")
+			}
+			if cutoff, ok := timeRangeCutoff(q.TimeRange, now); ok {
+				rParams.Set("numericFilters", "created_at_i>"+strconv.FormatInt(cutoff.Unix(), 10))
+			}
+			rURL := "https://" + hnHost + endpoint + "?" + rParams.Encode()
+			rResp, rStatus, _, rDur := doGet(ctx, h.base.doer, rURL, []string{hnHost}, h.base.defaultHeaders("application/json"), 0, false)
+			dur += rDur
+			if rStatus == engine.StatusOK && rResp.StatusCode == 200 {
+				var rPayload hnAlgoliaResponse
+				if decodeJSONObject(rResp.Body, &rPayload) == nil && len(rPayload.Hits) > 0 {
+					payload = rPayload
+				}
+			}
+		}
 	}
 	if len(payload.Hits) == 0 {
 		return engine.Response{Status: engine.StatusEmpty, Duration: dur}
@@ -226,6 +233,67 @@ func (h *HN) Search(ctx context.Context, q engine.Query) engine.Response {
 		hits = append(hits, candidates[i].hit)
 	}
 	return engine.Response{Status: engine.StatusOK, Hits: hits, Duration: dur}
+}
+
+type hnAlgoliaResponse struct {
+	Hits []struct {
+		ObjectID    string `json:"objectID"`
+		Title       string `json:"title"`
+		StoryTitle  string `json:"story_title"`
+		URL         string `json:"url"`
+		StoryURL    string `json:"story_url"`
+		StoryText   string `json:"story_text"`
+		CommentText string `json:"comment_text"`
+		Author      string `json:"author"`
+		Points      int    `json:"points"`
+		NumComments int    `json:"num_comments"`
+		CreatedAt   string `json:"created_at"`
+		CreatedAtI  int64  `json:"created_at_i"`
+	} `json:"hits"`
+}
+
+var hnRelaxStopWords = map[string]bool{
+	"a": true, "an": true, "and": true, "or": true, "the": true, "of": true,
+	"in": true, "on": true, "for": true, "to": true, "with": true, "how": true,
+	"vs": true, "versus": true, "best": true, "guide": true, "overview": true,
+	"comparison": true, "commercial": true, "search": true, "api": true, "apis": true,
+	"page": true, "memory": true, "accounting": true,
+}
+
+func relaxHNQuery(raw string) (string, bool) {
+	tokens := hnQueryTokens(raw)
+	if len(tokens) < 4 {
+		return "", false
+	}
+	kept := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if hnRelaxStopWords[tok] {
+			continue
+		}
+		kept = append(kept, tok)
+	}
+	if len(kept) < 2 {
+		return "", false
+	}
+	if len(kept) > 2 {
+		kept = kept[:2]
+	}
+	relaxed := strings.Join(kept, " ")
+	if strings.EqualFold(relaxed, strings.TrimSpace(raw)) {
+		return "", false
+	}
+	return relaxed, true
+}
+
+func hasBudgetForRetry(ctx context.Context, minRemaining time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(dl) >= minRemaining
 }
 
 func normalizeHNPublishedAt(createdAt string, createdAtI int64) (string, time.Time) {

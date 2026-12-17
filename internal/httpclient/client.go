@@ -2,6 +2,7 @@ package httpclient
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -29,7 +30,7 @@ const (
 	defaultMaxBodyBytes = 4 * 1024 * 1024
 	defaultMaxRedirects = 3
 	dnsCacheTTL         = 30 * time.Second
-	idleConnTimeout     = 30 * time.Second
+	idleConnTimeout     = 90 * time.Second
 )
 
 // Option configures optional Client dependencies.
@@ -460,11 +461,17 @@ func headerValuesFold(h http.Header, target string) []string {
 
 func newStdSender(dialer netutil.ContextDialer) sender {
 	transport := &http.Transport{
-		DialContext:        dialer.DialContext,
-		ForceAttemptHTTP2:  true,
-		DisableCompression: true,
-		Proxy:              nil,
-		IdleConnTimeout:    idleConnTimeout,
+		DialContext:         dialer.DialContext,
+		ForceAttemptHTTP2:   true,
+		DisableCompression:  true,
+		Proxy:               nil,
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     idleConnTimeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			ClientSessionCache: tls.NewLRUClientSessionCache(128),
+		},
 	}
 	client := &http.Client{
 		Transport: transport,

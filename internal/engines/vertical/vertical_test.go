@@ -475,13 +475,13 @@ func TestCratesSearchAndSparseLookup(t *testing.T) {
 func TestGoPkgSearchLookupAndProxyFallback(t *testing.T) {
 	t.Parallel()
 	routes := map[string]stubResponse{
-		"https://pkg.go.dev/v1beta/search": {
+		"https://pkg.go.dev/v1/search": {
 			resp: engine.HTTPResponse{
 				StatusCode: http.StatusOK,
 				Body: []byte(`{
-					"results": [{
-						"package_path": "golang.org/x/sync/errgroup",
-						"module_path": "golang.org/x/sync",
+					"items": [{
+						"packagePath": "golang.org/x/sync/errgroup",
+						"modulePath": "golang.org/x/sync",
 						"synopsis": "Package errgroup provides synchronization for groups of goroutines.",
 						"version": "v0.10.0",
 						"license": "BSD-3-Clause"
@@ -489,11 +489,12 @@ func TestGoPkgSearchLookupAndProxyFallback(t *testing.T) {
 				}`),
 			},
 		},
-		"https://pkg.go.dev/v1beta/package/golang.org/x/sync": {
+		"https://pkg.go.dev/v1/package/golang.org/x/sync": {
 			resp: engine.HTTPResponse{
 				StatusCode: http.StatusOK,
 				Body: []byte(`{
-					"package_path": "golang.org/x/sync",
+					"modulePath": "golang.org/x/sync",
+					"path": "golang.org/x/sync",
 					"synopsis": "Go concurrency primitives",
 					"version": "v0.10.0",
 					"license": "BSD-3-Clause"

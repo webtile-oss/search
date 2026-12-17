@@ -1525,3 +1525,92 @@ func TestPipelineBackedUpSoloTierBReservesRescueBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestPipelineTierCPrimaryDeferTierBAndFailover(t *testing.T) {
+	t.Parallel()
+
+	var tierBCalls atomic.Int32
+	var tierCEmpty atomic.Bool
+	searx := &fakeEngine{
+		id: "searxng", tier: engine.TierC, verticals: []engine.Vertical{engine.VerticalWeb, engine.VerticalNews, engine.VerticalDocs, engine.VerticalCode, engine.VerticalPapers},
+		searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			if tierCEmpty.Load() {
+				return engine.Response{Status: engine.StatusEmpty}
+			}
+			return engine.Response{
+				Status: engine.StatusOK,
+				Hits: []engine.RawHit{
+					{URL: "https://example.org/searx-hit", Title: "SearXNG Hit", Snippet: "Served by Tier C"},
+				},
+			}
+		},
+	}
+	ddg := &fakeEngine{
+		id: "ddg", tier: engine.TierB, verticals: []engine.Vertical{engine.VerticalWeb}, searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			tierBCalls.Add(1)
+			return engine.Response{
+				Status: engine.StatusOK,
+				Hits:   []engine.RawHit{{URL: "https://example.org/ddg-fallback", Title: "DDG Failover"}},
+			}
+		},
+	}
+
+	p := New(config.Default(), []engine.Engine{searx, ddg}, fakeNorm{}, nil, scheduler.New(12, 16, 4), &fakeMetrics{}, nil)
+
+	// Healthy Tier C primary returns VerdictOK without calling Tier B.
+	res, err := p.Search(context.Background(), engine.Query{Query: "blacksmith cicd", Vertical: engine.VerticalAuto})
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if res.Status != engine.VerdictOK || len(res.Results) != 1 || tierBCalls.Load() != 0 {
+		t.Fatalf("expected healthy Tier C primary to skip Tier B: status=%q results=%d tierBCalls=%d", res.Status, len(res.Results), tierBCalls.Load())
+	}
+
+	// When Tier C returns empty, Tier B failover runs automatically.
+	tierCEmpty.Store(true)
+	resFB, err := p.Search(context.Background(), engine.Query{Query: "blacksmith cicd", Vertical: engine.VerticalAuto})
+	if err != nil {
+		t.Fatalf("Search failover failed: %v", err)
+	}
+	if len(resFB.Results) != 1 || resFB.Results[0].URL != "https://example.org/ddg-fallback" || tierBCalls.Load() != 1 {
+		t.Fatalf("expected Tier B failover on empty Tier C: results=%+v tierBCalls=%d", resFB.Results, tierBCalls.Load())
+	}
+}
+
+func TestPipelineUnprefixedDocsSoftBoostPreservesWebHits(t *testing.T) {
+	t.Parallel()
+
+	npmLookup := &fakeLookupEngine{
+		fakeEngine: fakeEngine{id: "npm", tier: engine.TierA, verticals: []engine.Vertical{engine.VerticalPackages}, searchOK: true, enabled: true},
+		kinds:      []engine.LookupKind{engine.LookupKindPackage},
+		lookupFn: func(_ context.Context, _ engine.LookupRequest) (engine.LookupResult, error) {
+			return engine.LookupResult{
+				Status: engine.LookupStatusOK, Kind: engine.LookupKindPackage, Target: "sqlite",
+				Links: []engine.LookupLink{{Label: "Homepage", URL: "https://wrapper.example.com"}},
+			}, nil
+		},
+	}
+	searx := &fakeEngine{
+		id: "searxng", tier: engine.TierC, verticals: []engine.Vertical{engine.VerticalWeb, engine.VerticalDocs},
+		searchOK: true, enabled: true,
+		searchFn: func(_ context.Context, _ engine.Query) engine.Response {
+			return engine.Response{
+				Status: engine.StatusOK,
+				Hits: []engine.RawHit{
+					{URL: "https://www.sqlite.org/fts5.html", Title: "SQLite FTS5 Extension", Snippet: "BM25 ranking"},
+				},
+			}
+		},
+	}
+
+	p := New(config.Default(), []engine.Engine{npmLookup, searx}, fakeNorm{}, nil, scheduler.New(12, 16, 4), &fakeMetrics{}, nil)
+	res, err := p.Search(context.Background(), engine.Query{Query: "SQLite FTS5 bm25 ranking syntax", Vertical: engine.VerticalDocs})
+	if err != nil {
+		t.Fatalf("Search unprefixed docs failed: %v", err)
+	}
+	if len(res.Results) == 0 || res.Results[0].URL != "https://www.sqlite.org/fts5.html" {
+		t.Fatalf("unprefixed docs must not hard-drop sqlite.org hits, got %+v", res.Results)
+	}
+}

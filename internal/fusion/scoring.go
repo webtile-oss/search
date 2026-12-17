@@ -13,6 +13,7 @@ const (
 	fieldedOverlapWeight  = 0.040
 	docsSubdomainBonus    = 0.022
 	docsPathBonus         = 0.020
+	docsHintDomainBonus   = 0.025
 	brandDomainBonus      = 0.012
 	tutorialSurfacePen    = -0.008
 	changelogSurfacePen   = -0.005
@@ -208,7 +209,7 @@ func defaultReferenceTime() time.Time {
 	return time.Now().UTC()
 }
 
-func scoreItems(items []engine.ResultItem, q engine.Query, explicitVertical bool, refYear int, refTime time.Time) {
+func scoreItems(items []engine.ResultItem, q engine.Query, explicitVertical bool, refYear int, refTime time.Time, boostDomains []string) {
 	if len(items) == 0 {
 		return
 	}
@@ -255,7 +256,11 @@ func scoreItems(items []engine.ResultItem, q engine.Query, explicitVertical bool
 	}
 
 	for i := range items {
-		items[i].Score = computeItemScore(items[i], &feats[i], qc, tokenWeights, tokenRarity, totalWeight, n)
+		score := computeItemScore(items[i], &feats[i], qc, tokenWeights, tokenRarity, totalWeight, n)
+		if len(boostDomains) > 0 && matchesDomainFilters(items[i].Domain, boostDomains, nil) {
+			score += docsHintDomainBonus
+		}
+		items[i].Score = score
 	}
 }
 

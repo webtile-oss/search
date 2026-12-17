@@ -446,3 +446,88 @@ func TestStreamableHTTPHandlerRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected ServerInfo.Name: %q", cs.InitializeResult().ServerInfo.Name)
 	}
 }
+
+func TestCompactDefaultAndFullDetailModes(t *testing.T) {
+	t.Parallel()
+
+	var gotMaxResults, gotMaxSnippet, gotBatchMaxChars int
+	svc := &fakeService{
+		searchFn: func(_ context.Context, q engine.Query) (engine.SearchResult, error) {
+			gotMaxResults = q.MaxResults
+			gotMaxSnippet = q.MaxSnippetChars
+			return engine.SearchResult{
+				Status: engine.VerdictOK,
+				Query:  q.Query,
+				Routing: engine.RoutingInfo{
+					RequestedVertical: engine.VerticalAuto,
+					ResolvedVertical:  engine.VerticalWeb,
+					SelectedEngines:   []string{"searxng"},
+					Reason:            "auto web metasearch",
+				},
+				Results: []engine.ResultItem{{
+					Rank:        1,
+					URL:         "https://example.org/doc",
+					Title:       "Doc",
+					Snippet:     "Summary",
+					Domain:      "example.org",
+					Vertical:    engine.VerticalWeb,
+					Score:       0.42,
+					Sources:     []engine.SourceAttribution{{Engine: "searxng", Tier: engine.TierC, Rank: 1}},
+					Structured:  map[string]any{"upstreamEngine": "bing"},
+					Attribution: "Bing",
+				}},
+				Engines: []engine.Telemetry{{Engine: "searxng", Tier: engine.TierC, Status: engine.StatusOK, ResultCount: 1}},
+			}, nil
+		},
+		batchFn: func(_ context.Context, req engine.BatchRequest) (engine.BatchResult, error) {
+			gotBatchMaxChars = req.MaxTotalChars
+			return engine.BatchResult{
+				Items:     []engine.BatchItemResult{{Index: 0, Query: req.Queries[0].Query, Status: engine.VerdictOK, TotalResults: 1}},
+				Succeeded: 1,
+			}, nil
+		},
+	}
+
+	cs := connectInMemory(t, New(svc, nil))
+
+	// Default MCP search is compact with 5 maxResults, 200 maxSnippetChars, and strips verbose metadata.
+	resCompact, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      ToolSearch,
+		Arguments: json.RawMessage(`{"query":"compact test"}`),
+	})
+	if err != nil || resCompact.IsError {
+		t.Fatalf("compact search failed: err=%v res=%+v", err, resCompact)
+	}
+	if gotMaxResults != mcpDefaultMaxResults || gotMaxSnippet != mcpDefaultSnippetChars {
+		t.Fatalf("MCP compact defaults = (%d, %d), want (%d, %d)", gotMaxResults, gotMaxSnippet, mcpDefaultMaxResults, mcpDefaultSnippetChars)
+	}
+	compactText := resCompact.Content[0].(*mcp.TextContent).Text
+	if bytes.Contains([]byte(compactText), []byte(`"routing"`)) || bytes.Contains([]byte(compactText), []byte(`"structured"`)) || bytes.Contains([]byte(compactText), []byte(`"sources"`)) {
+		t.Fatalf("compact response should omit routing/structured/sources, got %s", compactText)
+	}
+
+	// Explicit detail:"full" returns complete SearchResult fields.
+	resFull, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      ToolSearch,
+		Arguments: json.RawMessage(`{"query":"full test","detail":"full"}`),
+	})
+	if err != nil || resFull.IsError {
+		t.Fatalf("full search failed: err=%v res=%+v", err, resFull)
+	}
+	fullText := resFull.Content[0].(*mcp.TextContent).Text
+	if !bytes.Contains([]byte(fullText), []byte(`"routing"`)) || !bytes.Contains([]byte(fullText), []byte(`"sources"`)) {
+		t.Fatalf("full response must retain routing/sources, got %s", fullText)
+	}
+
+	// Default MCP search_batch maxTotalChars spills at 16,000 chars.
+	_, err = cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      ToolSearchBatch,
+		Arguments: json.RawMessage(`{"queries":[{"query":"rust"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("batch search failed: %v", err)
+	}
+	if gotBatchMaxChars != mcpDefaultBatchMaxChars {
+		t.Fatalf("MCP batch default maxTotalChars = %d, want %d", gotBatchMaxChars, mcpDefaultBatchMaxChars)
+	}
+}

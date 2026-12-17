@@ -181,6 +181,13 @@ func (s *fifoSem) setCapacity(capacity int) {
 	}
 }
 
+func (s *fifoSem) stats() (active, capacity, queued int) {
+	s.mu.Lock()
+	active, capacity, queued = s.active, s.capacity, s.waiters.size
+	s.mu.Unlock()
+	return active, capacity, queued
+}
+
 func (s *fifoSem) acquire(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return serr.Wrap(serr.CodeQueueTimeout, "scheduler queue timeout", err)
@@ -356,6 +363,25 @@ func (s *Scheduler) Acquire(ctx context.Context, engineID string, tier engine.Ti
 	}
 
 	es := s.engineState(engineID)
+	// Fast-fail hopeless FIFO queue pileups on strict-rate engines (e.g. unauth github 10 req/min
+	// or arxiv 1 req/3s) so fallback/rescue starts immediately instead of sleeping until timeout.
+	if dl, ok := ctx.Deadline(); ok {
+		s.mu.Lock()
+		lim := es.limiter
+		s.mu.Unlock()
+		if lim != nil {
+			rps := float64(lim.Limit())
+			if rps > 0 && rps < 2.0 {
+				active, capSem, queued := es.sem.stats()
+				if active >= capSem && queued > 0 {
+					estWait := time.Duration(float64(queued) / rps * float64(time.Second))
+					if rem := time.Until(dl); rem <= 0 || estWait >= rem-400*time.Millisecond {
+						return nil, serr.Wrap(serr.CodeQueueTimeout, "scheduler queue wait exceeds request deadline for "+engineID, context.DeadlineExceeded)
+					}
+				}
+			}
+		}
+	}
 	if err := es.sem.acquire(ctx); err != nil {
 		return nil, err
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/webtile-oss/search/internal/config"
@@ -23,6 +24,13 @@ type Feeds struct {
 	feedsPack   string
 	store       *feeds.Store
 	now         func() time.Time
+
+	srcMu         sync.RWMutex
+	srcCached     bool
+	srcExists     bool
+	srcModTime    time.Time
+	srcSize       int64
+	cachedSources []feeds.FeedSource
 }
 
 // NewFeeds constructs a Feeds engine from cfg.
@@ -90,12 +98,13 @@ func (f *Feeds) DefaultLicense() string { return "Source link attribution" }
 
 // RateLimitDesc describes the local feed cache policy.
 func (f *Feeds) RateLimitDesc() string {
-	return "local BM25 cache (15m lazy conditional refresh, 4 concurrent)"
+	return "local BM25 cache (15m lazy conditional refresh, unthrottled local reads)"
 }
 
 // RatePolicy returns the local feed engine rate limit policy.
+// Local in-memory BM25 search is unthrottled (upstream HTTP refreshes are already concurrency-bounded in Store).
 func (f *Feeds) RatePolicy() engine.RateLimitPolicy {
-	return engine.RateLimitPolicy{MaxConcurrency: 4, RequestsPerSecond: 10.0, Burst: 10}
+	return engine.RateLimitPolicy{MaxConcurrency: 16}
 }
 
 // Search lazily loads configured feeds, refreshes stale entries via conditional HTTP GET,
@@ -122,9 +131,20 @@ func (f *Feeds) Search(ctx context.Context, q engine.Query) engine.Response {
 		}
 	}
 
-	items, stats := f.store.RefreshAndCollect(ctx, sources)
+	now := time.Now()
+	if f.now != nil {
+		now = f.now()
+	}
+	cutoff, _ := timeRangeCutoff(q.TimeRange, now)
+	maxRes := normalizeMaxResults(q.MaxResults)
+
+	scored, itemCount, stats := f.store.Search(ctx, sources, queryStr, feeds.SearchOptions{
+		MaxResults: maxRes,
+		Cutoff:     cutoff,
+		Now:        now,
+	})
 	dur := time.Since(start)
-	if len(items) == 0 {
+	if itemCount == 0 {
 		if stats.FailedFeeds > 0 {
 			st := stats.FirstStatus
 			if st == "" {
@@ -138,19 +158,6 @@ func (f *Feeds) Search(ctx context.Context, q engine.Query) engine.Response {
 		}
 		return engine.Response{Status: engine.StatusEmpty, Duration: dur}
 	}
-
-	now := time.Now()
-	if f.now != nil {
-		now = f.now()
-	}
-	cutoff, _ := timeRangeCutoff(q.TimeRange, now)
-	maxRes := normalizeMaxResults(q.MaxResults)
-
-	scored := feeds.RankItems(queryStr, items, feeds.SearchOptions{
-		MaxResults: maxRes,
-		Cutoff:     cutoff,
-		Now:        now,
-	})
 	if len(scored) == 0 {
 		return engine.Response{Status: engine.StatusEmpty, Duration: dur}
 	}
@@ -217,13 +224,35 @@ func (f *Feeds) Search(ctx context.Context, q engine.Query) engine.Response {
 }
 
 func (f *Feeds) resolveSources() ([]feeds.FeedSource, error) {
-	var fileCfg feeds.FeedConfig
+	var exists bool
+	var modTime time.Time
+	var size int64
 	if f.feedsPath != "" {
+		if info, err := os.Stat(f.feedsPath); err == nil {
+			exists = true
+			modTime = info.ModTime()
+			size = info.Size()
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+
+	f.srcMu.RLock()
+	if f.srcCached && f.srcExists == exists && f.srcModTime.Equal(modTime) && f.srcSize == size {
+		cached := f.cachedSources
+		f.srcMu.RUnlock()
+		return cached, nil
+	}
+	f.srcMu.RUnlock()
+
+	var fileCfg feeds.FeedConfig
+	if f.feedsPath != "" && exists {
 		parsed, err := feeds.LoadFeedsFile(f.feedsPath)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				return nil, err
 			}
+			exists = false
 		} else {
 			fileCfg = parsed
 		}
@@ -245,5 +274,14 @@ func (f *Feeds) resolveSources() ([]feeds.FeedSource, error) {
 	combined := make([]feeds.FeedSource, 0, len(fileCfg.Feeds)+len(packSources))
 	combined = append(combined, fileCfg.Feeds...)
 	combined = append(combined, packSources...)
-	return feeds.DedupeSources(combined), nil
+	deduped := feeds.DedupeSources(combined)
+
+	f.srcMu.Lock()
+	f.srcCached = true
+	f.srcExists = exists
+	f.srcModTime = modTime
+	f.srcSize = size
+	f.cachedSources = deduped
+	f.srcMu.Unlock()
+	return deduped, nil
 }

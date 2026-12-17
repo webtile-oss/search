@@ -206,57 +206,136 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 		webIncludeDomains = append([]string(nil), rr.WebFallbackDomains...)
 	}
 
+	// Explicit eco:pkg docs queries (e.g. "npm:zod" with vertical:"docs") scope web engines
+	// strictly to the verified package docs domain. Unprefixed docs queries (e.g. "SQLite FTS5 ...")
+	// run docs resolution concurrently and apply any guessed domain only as a soft ranking boost
+	// so valid web results are never wiped out by an unrelated package wrapper.
+	type docsResolveOutcome struct {
+		domain   string
+		llmsHits []engine.RawHit
+		llmsTel  *engine.Telemetry
+	}
+	var docsCh chan docsResolveOutcome
 	var extraHitSets []fusion.EngineHitSet
 	var extraTelemetry []engine.Telemetry
 	if routing.ResolvedVertical == engine.VerticalDocs && len(q.IncludeDomains) == 0 && len(q.IncludeEngines) == 0 {
-		docDomain, llmsHits, llmsTel := p.resolveDocsDomain(tctx, q.Query)
-		if docDomain != "" {
-			webIncludeDomains = []string{docDomain}
-		}
-		if llmsTel != nil {
-			extraTelemetry = append(extraTelemetry, *llmsTel)
-			if p.metrics != nil {
-				p.metrics.RecordEngine("llms_txt", engine.TierA, llmsTel.Status, time.Duration(llmsTel.DurationMs)*time.Millisecond)
+		explicitEcoDocs := rr.NormalizedQuery != "" && !strings.EqualFold(strings.TrimSpace(rr.NormalizedQuery), strings.TrimSpace(q.Query))
+		if explicitEcoDocs {
+			docDomain, llmsHits, llmsTel := p.resolveDocsDomain(tctx, q.Query)
+			if docDomain != "" {
+				webIncludeDomains = []string{docDomain}
 			}
-		}
-		if len(llmsHits) > 0 {
-			extraHitSets = append(extraHitSets, fusion.EngineHitSet{
-				EngineID: "llms_txt",
-				Tier:     engine.TierA,
-				Hits:     llmsHits,
-			})
+			if llmsTel != nil {
+				extraTelemetry = append(extraTelemetry, *llmsTel)
+				if p.metrics != nil {
+					p.metrics.RecordEngine("llms_txt", engine.TierA, llmsTel.Status, time.Duration(llmsTel.DurationMs)*time.Millisecond)
+				}
+			}
+			if len(llmsHits) > 0 {
+				extraHitSets = append(extraHitSets, fusion.EngineHitSet{
+					EngineID: "llms_txt",
+					Tier:     engine.TierA,
+					Hits:     llmsHits,
+				})
+			}
+		} else {
+			docsCh = make(chan docsResolveOutcome, 1)
+			go func() {
+				d, lh, lt := p.resolveDocsDomain(tctx, q.Query)
+				docsCh <- docsResolveOutcome{domain: d, llmsHits: lh, llmsTel: lt}
+			}()
 		}
 	}
 
-	// Reserve rescue headroom on interactive auto/web queries so a backed-up or slow
-	// Tier B queue can never burn 100% of tctx and starve degraded Tier-A rescue.
+	// When a healthy Tier C engine (e.g. local SearXNG) is selected and the caller did not
+	// explicitly pin engines, defer Tier B engines (ddg/mwmbl) as automatic failover rather
+	// than burning latency and verdicts on slow/blocked Tier B scrapers every query.
+	primarySelected := rr.Selected
+	var tierBFailover []engine.Engine
+	if len(q.IncludeEngines) == 0 {
+		primarySelected, tierBFailover = p.splitHealthyTierCPrimary(rr.Selected)
+		if len(tierBFailover) > 0 {
+			ids := make([]string, 0, len(primarySelected))
+			for _, e := range primarySelected {
+				ids = append(ids, e.ID())
+			}
+			routing.SelectedEngines = ids
+		}
+	}
+
+	// Reserve rescue headroom on interactive auto/web queries (or short-circuit queries with web fallback)
+	// so a backed-up or slow upstream can never burn 100% of tctx and starve fallback/rescue.
 	canRescue := !batchMode && len(q.IncludeEngines) == 0 && (q.Vertical == "" || q.Vertical == engine.VerticalAuto || q.Vertical == engine.VerticalWeb)
+	hasFallback := !batchMode && len(q.IncludeEngines) == 0 && ((rr.ShortCircuit && len(rr.WebFallback) > 0) || len(tierBFailover) > 0)
 	primaryCtx := tctx
-	if canRescue {
+	if canRescue || hasFallback {
 		rescueCap := p.tailCfg.rescueCap
 		if rescueCap <= 0 {
 			rescueCap = defaultRescueTimeout
 		}
 		if dl, ok := tctx.Deadline(); ok {
 			if rem := time.Until(dl); rem > rescueCap+500*time.Millisecond {
+				budget := rem - rescueCap
+				if rr.ShortCircuit && len(rr.WebFallback) > 0 && budget > 3500*time.Millisecond {
+					budget = 3500 * time.Millisecond
+				}
 				var primaryCancel context.CancelFunc
-				primaryCtx, primaryCancel = context.WithTimeout(tctx, rem-rescueCap)
+				primaryCtx, primaryCancel = context.WithTimeout(tctx, budget)
 				defer primaryCancel()
 			}
 		}
 	}
 
-	telemetry, hitSets := p.dispatchEngines(tctx, primaryCtx, engineQuery, rr.Selected, webIncludeDomains, true, batchMode)
+	telemetry, hitSets := p.dispatchEngines(tctx, primaryCtx, engineQuery, primarySelected, webIncludeDomains, true, batchMode)
 
-	// Runtime web fallback when exact DOI/arXiv or ecosystem-prefix short-circuit returns zero hits (P2-1).
-	if rr.ShortCircuit && len(q.IncludeEngines) == 0 && len(hitSets) == 0 && len(rr.WebFallback) > 0 {
-		fbTel, fbHits := p.dispatchEngines(tctx, primaryCtx, engineQuery, rr.WebFallback, webIncludeDomains, true, batchMode)
+	// Automatic Tier B failover if healthy Tier C primary returned zero hits.
+	if len(tierBFailover) > 0 && len(hitSets) == 0 && tctx.Err() == nil {
+		fbTel, fbHits := p.dispatchEngines(tctx, tctx, engineQuery, tierBFailover, webIncludeDomains, true, batchMode)
 		telemetry = append(telemetry, fbTel...)
 		hitSets = append(hitSets, fbHits...)
-		for _, fb := range rr.WebFallback {
+		for _, fb := range tierBFailover {
+			routing.SelectedEngines = appendUniqueID(routing.SelectedEngines, fb.ID())
+		}
+		routing.Reason += " -> Tier-B failover"
+	}
+
+	// Runtime web fallback when exact DOI/arXiv, ecosystem-prefix, or explicit vertical short-circuit returns zero hits.
+	if rr.ShortCircuit && len(q.IncludeEngines) == 0 && len(hitSets) == 0 && len(rr.WebFallback) > 0 && tctx.Err() == nil {
+		fbEngines, _ := p.splitHealthyTierCPrimary(rr.WebFallback)
+		fbTel, fbHits := p.dispatchEngines(tctx, tctx, engineQuery, fbEngines, webIncludeDomains, true, batchMode)
+		telemetry = append(telemetry, fbTel...)
+		hitSets = append(hitSets, fbHits...)
+		for _, fb := range fbEngines {
 			routing.SelectedEngines = appendUniqueID(routing.SelectedEngines, fb.ID())
 		}
 		routing.Reason += " -> web fallback"
+	}
+
+	var boostDomains []string
+	if docsCh != nil {
+		// Wait briefly for concurrent docs resolution if it has not already finished.
+		var docRes docsResolveOutcome
+		select {
+		case docRes = <-docsCh:
+		case <-time.After(150 * time.Millisecond):
+		case <-tctx.Done():
+		}
+		if docRes.domain != "" {
+			boostDomains = []string{docRes.domain}
+		}
+		if docRes.llmsTel != nil {
+			extraTelemetry = append(extraTelemetry, *docRes.llmsTel)
+			if p.metrics != nil {
+				p.metrics.RecordEngine("llms_txt", engine.TierA, docRes.llmsTel.Status, time.Duration(docRes.llmsTel.DurationMs)*time.Millisecond)
+			}
+		}
+		if len(docRes.llmsHits) > 0 {
+			extraHitSets = append(extraHitSets, fusion.EngineHitSet{
+				EngineID: "llms_txt",
+				Tier:     engine.TierA,
+				Hits:     docRes.llmsHits,
+			})
+		}
 	}
 
 	if len(extraTelemetry) > 0 {
@@ -270,6 +349,7 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 fusePass:
 	fused, err := fusion.FuseWithOptions(tctx, q, hitSets, p.norm, p.reranker, fusion.Options{
 		WebIncludeDomains: webIncludeDomains,
+		BoostDomains:      boostDomains,
 		ReferenceYear:     p.now().UTC().Year(),
 		ReferenceTime:     p.now().UTC(),
 	})
@@ -361,8 +441,13 @@ func (p *Pipeline) dispatchEngines(queryCtx, ctx context.Context, q engine.Query
 	active := make([]engine.Engine, 0, len(selected))
 	var skippedTelemetry []engine.Telemetry
 
+	isExactDOI := paperDOIRegex.MatchString(strings.TrimSpace(q.Query))
 	for _, e := range selected {
-		if p.sched != nil {
+		// OpenAlex singleton DOI lookups (/works/https://doi.org/...) are unmetered and
+		// do not share the keyless daily /works?search= quota; keep them available even
+		// if search quota opened the openalex circuit.
+		bypassCooldown := isExactDOI && strings.EqualFold(e.ID(), "openalex")
+		if p.sched != nil && !bypassCooldown {
 			if ok, retryAfter := p.sched.Allow(e.ID()); !ok {
 				skippedTelemetry = append(skippedTelemetry, engine.Telemetry{
 					Engine:      e.ID(),
@@ -440,7 +525,14 @@ func (p *Pipeline) dispatchEngines(queryCtx, ctx context.Context, q engine.Query
 			if remaining > 0 && !softArmed && len(softCancels) > 0 && item.out.hs != nil && len(item.out.hs.Hits) > 0 {
 				softArmed = true
 				elapsed := p.now().Sub(dispatchStart)
-				wait := max(p.tailCfg.softMaxStart-elapsed, p.tailCfg.softAfterHit)
+				afterHit := p.tailCfg.softAfterHit
+				// When a fast engine already returned a full result set or Tier C answered,
+				// use a compact grace window rather than idling for 1.5 s behind slow tail engines.
+				if item.out.hs.Tier == engine.TierC || len(item.out.hs.Hits) >= max(q.MaxResults, 5) {
+					afterHit = min(afterHit, 350*time.Millisecond)
+				}
+				remToMax := p.tailCfg.softMaxStart - elapsed
+				wait := min(remToMax, afterHit)
 				if wait <= 0 {
 					softTailFired.Store(true)
 					for _, cancelFn := range softCancels {
@@ -482,11 +574,58 @@ func isDegradedStatus(st engine.Status) bool {
 	}
 }
 
+func (p *Pipeline) splitHealthyTierCPrimary(selected []engine.Engine) (primary, tierBFailover []engine.Engine) {
+	hasHealthyTierC := false
+	hasTierB := false
+	for _, e := range selected {
+		if e == nil {
+			continue
+		}
+		if e.Tier() == engine.TierB {
+			hasTierB = true
+		}
+		if e.Tier() == engine.TierC && e.Enabled() {
+			if p.sched == nil {
+				hasHealthyTierC = true
+			} else {
+				ci := p.sched.Circuit(e.ID())
+				if !strings.EqualFold(ci.State, "open") && ci.CooldownRemaining <= 0 {
+					hasHealthyTierC = true
+				}
+			}
+		}
+	}
+	if !hasHealthyTierC || !hasTierB {
+		return selected, nil
+	}
+	primary = make([]engine.Engine, 0, len(selected))
+	tierBFailover = make([]engine.Engine, 0, 2)
+	for _, e := range selected {
+		if e != nil && e.Tier() == engine.TierB {
+			tierBFailover = append(tierBFailover, e)
+		} else {
+			primary = append(primary, e)
+		}
+	}
+	return primary, tierBFailover
+}
+
 func isSoftTailEngine(e engine.Engine) bool {
 	if e == nil {
 		return false
 	}
-	return e.Tier() == engine.TierB || strings.EqualFold(e.ID(), "gdelt")
+	if e.Tier() == engine.TierB {
+		return true
+	}
+	id := strings.ToLower(e.ID())
+	if id == "gdelt" || id == "arxiv" {
+		return true
+	}
+	// Unauthenticated GitHub enforces 10 req/min and queues heavily under concurrency.
+	if id == "github" && !e.KeyConfigured() {
+		return true
+	}
+	return false
 }
 
 func shouldRunDegradedTierARescue(q engine.Query, telemetry []engine.Telemetry, fused fusion.FusedResult) bool {
@@ -598,7 +737,8 @@ func (p *Pipeline) runSingleEngineWithTail(queryCtx, parentCtx, engCtx context.C
 		acquireCtx = parentCtx
 	}
 
-	if p.sched != nil {
+	bypassCooldown := paperDOIRegex.MatchString(strings.TrimSpace(q.Query)) && strings.EqualFold(e.ID(), "openalex")
+	if p.sched != nil && !bypassCooldown {
 		release, err := p.sched.Acquire(acquireCtx, e.ID(), e.Tier())
 		if err != nil {
 			releaseProbe(p.sched, e.ID())
@@ -674,8 +814,8 @@ func (p *Pipeline) runSingleEngineWithTail(queryCtx, parentCtx, engCtx context.C
 
 	// RecordOutcome runs BEFORE deferred release() so queued storm callers immediately observe
 	// newly opened circuits (for example DDG HTTP 202) and skip without hammering upstream.
-	if p.sched != nil {
-		if (softCut && e.Tier() == engine.TierB) || (subBudgetCut && !strings.EqualFold(e.ID(), "gdelt")) {
+	if p.sched != nil && !bypassCooldown {
+		if (softCut && !strings.EqualFold(e.ID(), "gdelt")) || (subBudgetCut && !strings.EqualFold(e.ID(), "gdelt")) {
 			// Do not let soft tail cutoffs or internal sub-budgets unfairly trip healthy breakers.
 			releaseProbe(p.sched, e.ID())
 		} else {
