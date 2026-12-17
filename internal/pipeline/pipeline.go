@@ -276,7 +276,9 @@ func (p *Pipeline) executeSearch(ctx context.Context, q engine.Query, cacheKey s
 		if dl, ok := tctx.Deadline(); ok {
 			if rem := time.Until(dl); rem > rescueCap+500*time.Millisecond {
 				budget := rem - rescueCap
-				if rr.ShortCircuit && len(rr.WebFallback) > 0 && budget > 3500*time.Millisecond {
+				// Only cap short-circuit primary budget tightly for package prefixes (npm:/go:/cargo:),
+				// keeping full 6.5 s budget for multi-engine papers/code/discussions verticals.
+				if rr.ShortCircuit && rr.ShortCircuitEco != "" && len(rr.WebFallback) > 0 && budget > 3500*time.Millisecond {
 					budget = 3500 * time.Millisecond
 				}
 				var primaryCancel context.CancelFunc

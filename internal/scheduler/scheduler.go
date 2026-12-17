@@ -371,7 +371,9 @@ func (s *Scheduler) Acquire(ctx context.Context, engineID string, tier engine.Ti
 		s.mu.Unlock()
 		if lim != nil {
 			rps := float64(lim.Limit())
-			if rps > 0 && rps < 2.0 {
+			// Restrict fast-fail queue shedding to ultra-slow engines (< 0.5 req/s, e.g. unauth
+			// github 10/min and arxiv 1/3s) so 1 req/s engines like crossref and mwmbl still pace cleanly.
+			if rps > 0 && rps < 0.5 {
 				active, capSem, queued := es.sem.stats()
 				if active >= capSem && queued > 0 {
 					estWait := time.Duration(float64(queued) / rps * float64(time.Second))

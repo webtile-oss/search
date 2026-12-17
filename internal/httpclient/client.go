@@ -30,7 +30,7 @@ const (
 	defaultMaxBodyBytes = 4 * 1024 * 1024
 	defaultMaxRedirects = 3
 	dnsCacheTTL         = 30 * time.Second
-	idleConnTimeout     = 90 * time.Second
+	idleConnTimeout     = 45 * time.Second
 )
 
 // Option configures optional Client dependencies.
