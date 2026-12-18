@@ -107,15 +107,19 @@ func NewWithLogger(svc engine.Service, notice engine.UpdateNoticeProvider, logge
 // RunStdio serves srv over newline-delimited JSON-RPC read from in and written to out. It returns when the client closes
 // in or the session fails. out receives only JSON-RPC frames. Closing in and out is left to the caller.
 //
+// A line that is not JSON gets a -32700 Parse error, and a JSON value that the SDK would reject gets a -32600 Invalid
+// Request; each is answered on out and the session goes on (see frameReader).
+//
 // When in ends, RunStdio waits up to stdinDrainTimeout for the requests that it read to be answered and written, so a
 // client that pipes its requests and closes stdin at once still receives every response, and a tool call that is still
 // running is not cancelled by the end of input. A request that the client cancels is not waited for: the SDK still
 // answers it, with an isError result, and the tool logs the cancellation at debug level.
 func RunStdio(ctx context.Context, srv *mcp.Server, in io.Reader, out io.Writer) error {
 	pending := newPendingRequests()
+	frames := &responseWriter{out: out, pending: pending}
 	transport := &mcp.IOTransport{
-		Reader: io.NopCloser(&requestReader{ctx: ctx, in: in, pending: pending}),
-		Writer: nopWriteCloser{Writer: &responseWriter{out: out, pending: pending}},
+		Reader: io.NopCloser(&frameReader{ctx: ctx, in: in, pending: pending, frames: frames}),
+		Writer: nopWriteCloser{Writer: frames},
 	}
 	if err := srv.Run(ctx, transport); err != nil {
 		return fmt.Errorf("serve mcp over stdio: %w", err)

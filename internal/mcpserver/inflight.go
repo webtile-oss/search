@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"sync"
 	"time"
 )
@@ -132,51 +131,4 @@ func idKey(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	return string(canonical), true
-}
-
-// requestReader passes the input through and records the requests it carries in pending. When the input ends, it waits for
-// the pending requests to be answered, up to stdinDrainTimeout, before it reports the end.
-type requestReader struct {
-	ctx     context.Context
-	in      io.Reader
-	pending *pendingRequests
-	partial []byte // the start of a line that has not ended yet
-}
-
-// Read reads from the input and records every complete line. A partial line is recorded at the end of the input.
-func (r *requestReader) Read(p []byte) (int, error) {
-	n, err := r.in.Read(p)
-	r.partial = append(r.partial, p[:n]...)
-	for {
-		end := bytes.IndexByte(r.partial, '\n')
-		if end < 0 {
-			break
-		}
-		r.pending.observeRead(r.partial[:end])
-		r.partial = r.partial[end+1:]
-	}
-	if err != nil {
-		if len(r.partial) > 0 {
-			r.pending.observeRead(r.partial)
-			r.partial = nil
-		}
-		r.pending.wait(r.ctx, stdinDrainTimeout)
-	}
-	return n, err
-}
-
-// responseWriter passes the output through and removes from pending the requests that each written frame answers.
-type responseWriter struct {
-	out     io.Writer
-	pending *pendingRequests
-}
-
-// Write writes p and then removes the requests that the frames in p answer. A response is recorded only after it is
-// written, so that the end of input never overtakes a response that is still being written.
-func (w *responseWriter) Write(p []byte) (int, error) {
-	n, err := w.out.Write(p)
-	for _, frame := range bytes.Split(p, []byte{'\n'}) {
-		w.pending.observeWrite(frame)
-	}
-	return n, err
 }

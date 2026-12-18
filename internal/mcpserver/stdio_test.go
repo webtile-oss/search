@@ -204,3 +204,176 @@ func TestRunStdioCancelledCallLogsAtDebugOnly(t *testing.T) {
 		t.Fatalf("RunStdio: %v", err)
 	}
 }
+
+// stdioFrame is the part of a JSON-RPC response that the malformed-line tests check.
+type stdioFrame struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// parseStdioFrames decodes every line that the server wrote, and fails the test on a line that is not a JSON-RPC 2.0 frame.
+func parseStdioFrames(t *testing.T, out string) []stdioFrame {
+	t.Helper()
+	var frames []stdioFrame
+	for line := range strings.SplitSeq(strings.TrimSuffix(out, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		var f stdioFrame
+		if err := json.Unmarshal([]byte(line), &f); err != nil || f.JSONRPC != "2.0" {
+			t.Fatalf("stdout line is not a JSON-RPC 2.0 frame: %q", line)
+		}
+		frames = append(frames, f)
+	}
+	return frames
+}
+
+// TestRunStdioSurvivesMalformedLines feeds the input of the D-MCP design: a line with an invalid escape, and a line that is
+// not JSON, between valid requests. The server must answer ids 1, 3 and 4, write one Parse error with a null id per bad line,
+// and return nil at the end of input.
+func TestRunStdioSurvivesMalformedLines(t *testing.T) {
+	t.Parallel()
+
+	input := stdioInitialize + stdioInitialized +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"p":"C:\Users"}}` + "\n" +
+		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n" +
+		"not json at all\n" +
+		`{"jsonrpc":"2.0","id":4,"method":"tools/list"}` + "\n"
+	var out syncBuffer
+	if err := RunStdio(t.Context(), New(&fakeService{}, nil), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("RunStdio at end of input = %v, want nil", err)
+	}
+
+	answered := make(map[string]bool)
+	parseErrors := 0
+	for _, f := range parseStdioFrames(t, out.String()) {
+		switch {
+		case f.Error != nil && f.Error.Code == -32700 && string(f.ID) == "null" && f.Error.Message == "Parse error":
+			parseErrors++
+		case f.Error == nil && len(f.Result) > 0:
+			answered[string(f.ID)] = true
+		default:
+			t.Errorf("unexpected frame: id %s, error %+v", f.ID, f.Error)
+		}
+	}
+	if parseErrors != 2 {
+		t.Errorf("Parse errors = %d, want 2 (one for each malformed line)", parseErrors)
+	}
+	for _, id := range []string{"1", "3", "4"} {
+		if !answered[id] {
+			t.Errorf("no result for id %s; answered ids = %v", id, answered)
+		}
+	}
+	if len(answered) != 3 {
+		t.Errorf("answered ids = %v, want exactly 1, 3 and 4", answered)
+	}
+}
+
+// TestRunStdioAnswersSessionEndingLinesWithInvalidRequest sends a JSON value that the SDK would reject for the session, then
+// a valid request. The value must get one -32600 Invalid Request, with its own id when it has a valid one and a null id
+// otherwise, and the valid request must still be answered.
+func TestRunStdioAnswersSessionEndingLinesWithInvalidRequest(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		line   string
+		wantID string
+	}{
+		{name: "number", line: `123`, wantID: "null"},
+		{name: "string", line: `"x"`, wantID: "null"},
+		{name: "empty object", line: `{}`, wantID: "null"},
+		{name: "no method and no id", line: `{"jsonrpc":"2.0"}`, wantID: "null"},
+		{name: "empty batch", line: `[]`, wantID: "null"},
+		{name: "batch of a number", line: `[1]`, wantID: "null"},
+		{name: "wrong version keeps its id", line: `{"jsonrpc":"1.0","id":5,"method":"tools/list"}`, wantID: "5"},
+		{name: "object id", line: `{"jsonrpc":"2.0","id":{"a":1},"method":"tools/list"}`, wantID: "null"},
+		{name: "null", line: `null`, wantID: "null"},
+		{name: "method that is not a string keeps its id", line: `{"jsonrpc":"2.0","id":6,"method":5}`, wantID: "6"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			input := stdioInitialize + stdioInitialized + tt.line + "\n" +
+				`{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
+			var out syncBuffer
+			if err := RunStdio(t.Context(), New(&fakeService{}, nil), strings.NewReader(input), &out); err != nil {
+				t.Fatalf("RunStdio at end of input = %v, want nil", err)
+			}
+			rejected, answered := 0, false
+			for _, f := range parseStdioFrames(t, out.String()) {
+				switch {
+				case f.Error != nil && f.Error.Code == -32600 && string(f.ID) == tt.wantID:
+					rejected++
+				case f.Error == nil && string(f.ID) == "3" && len(f.Result) > 0:
+					answered = true
+				}
+			}
+			if rejected != 1 {
+				t.Errorf("-32600 frames with id %s = %d, want 1; stdout:\n%s", tt.wantID, rejected, out.String())
+			}
+			if !answered {
+				t.Errorf("the valid request after %s was not answered; stdout:\n%s", tt.line, out.String())
+			}
+		})
+	}
+}
+
+// TestRunStdioTrimsLineEnds accepts a request that ends in spaces and CRLF, and skips empty lines.
+func TestRunStdioTrimsLineEnds(t *testing.T) {
+	t.Parallel()
+
+	input := stdioInitialize + stdioInitialized + "\r\n" +
+		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}   ` + "\r\n" +
+		"   \n"
+	var out syncBuffer
+	if err := RunStdio(t.Context(), New(&fakeService{}, nil), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("RunStdio at end of input = %v, want nil", err)
+	}
+	for _, f := range parseStdioFrames(t, out.String()) {
+		if f.Error != nil {
+			t.Errorf("unexpected error frame for id %s: %+v", f.ID, f.Error)
+		}
+	}
+	if !strings.Contains(out.String(), `"id":3,"result"`) {
+		t.Errorf("the request with trailing spaces and CRLF was not answered:\n%s", out.String())
+	}
+}
+
+// TestRunStdioAnswersTwoMiBLine checks that a valid line of 2 MiB reaches the SDK in full and is answered.
+func TestRunStdioAnswersTwoMiBLine(t *testing.T) {
+	t.Parallel()
+
+	pad := strings.Repeat("a", 2<<20)
+	input := stdioInitialize + stdioInitialized +
+		`{"jsonrpc":"2.0","id":5,"method":"ping","params":{"_meta":{"pad":"` + pad + `"}}}` + "\n"
+	var out syncBuffer
+	if err := RunStdio(t.Context(), New(&fakeService{}, nil), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("RunStdio at end of input = %v, want nil", err)
+	}
+	if !strings.Contains(out.String(), `"id":5,"result"`) {
+		t.Errorf("the 2 MiB request was not answered with a result; stdout starts %q", out.String()[:min(len(out.String()), 200)])
+	}
+}
+
+// TestRunStdioLineBeyondFrameLimitIsNotChecked sends a line past the SDK's frame limit that is not JSON. Such a line is not
+// checked, so it must not get a Parse error: the SDK ends the session with its own error, as it did before the checks.
+func TestRunStdioLineBeyondFrameLimitIsNotChecked(t *testing.T) {
+	t.Parallel()
+
+	long := `{"jsonrpc":"2.0","id":7,"method":"ping","params":{"p":"` + strings.Repeat("a", mcp.DefaultMaxLineLength) + `"}}x` + "\n"
+	var out syncBuffer
+	err := RunStdio(t.Context(), New(&fakeService{}, nil), strings.NewReader(stdioInitialize+stdioInitialized+long), &out)
+	if err == nil {
+		t.Fatal("RunStdio at end of input = nil, want the SDK's frame-size error")
+	}
+	if strings.Contains(out.String(), "-32700") {
+		t.Errorf("a line beyond the frame limit got a Parse error; stdout:\n%s", out.String()[:min(len(out.String()), 300)])
+	}
+}
