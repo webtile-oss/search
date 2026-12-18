@@ -226,33 +226,107 @@ func initializeResultVersion(frame []byte) string {
 	return resp.Result.ProtocolVersion
 }
 
-// wireFrame is one JSON-RPC object as the SDK decodes it. The fields that the SDK decodes into a typed value have the same
-// types here, so that a value the SDK rejects is rejected by objectFatal too.
+// sdkMaxDepth is the deepest nesting of objects and arrays that the SDK decodes. It ends the session on a message that
+// nests deeper, although encoding/json accepts up to 10000 levels.
+const sdkMaxDepth = 1000
+
+// wireFrame is the part of one JSON-RPC object that decides whether the SDK can read it. The fields that the SDK decodes
+// into a typed value are checked with the same types.
 type wireFrame struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Method  json.RawMessage `json:"method"`
-	Params  json.RawMessage `json:"params"`
-	Result  json.RawMessage `json:"result"`
-	Error   *wireError      `json:"error"`
+	JSONRPC string
+	ID      json.RawMessage
+	Method  json.RawMessage
 }
 
-// wireError is the error object of wireFrame, with the types of the SDK's WireError.
-type wireError struct {
-	Code    int64           `json:"code"`
-	Message string          `json:"message"`
-	Data    json.RawMessage `json:"data"`
+// decodeWireFrame decodes data, one JSON-RPC object, as the SDK does. The SDK matches field names case-sensitively, while
+// encoding/json does not, so the fields are taken from the object by their exact names: an object with "JSONRPC" has no
+// "jsonrpc" for the SDK. It fails where the SDK fails: on a value that is not an object, and on a jsonrpc or error field of
+// the wrong type.
+func decodeWireFrame(data []byte) (wireFrame, error) {
+	var frame wireFrame
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return frame, err
+	}
+	if raw, ok := fields["jsonrpc"]; ok {
+		if err := json.Unmarshal(raw, &frame.JSONRPC); err != nil {
+			return frame, err
+		}
+	}
+	if raw, ok := fields["error"]; ok {
+		if err := checkWireError(raw); err != nil {
+			return frame, err
+		}
+	}
+	frame.ID = fields["id"]
+	frame.Method = fields["method"]
+	return frame, nil
+}
+
+// checkWireError fails when the SDK cannot decode raw as the error object of a response: null, or an object whose code is
+// an integer and whose message is a string, by their exact names.
+func checkWireError(raw json.RawMessage) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if code, ok := fields["code"]; ok {
+		var v int64
+		if err := json.Unmarshal(code, &v); err != nil {
+			return err
+		}
+	}
+	if message, ok := fields["message"]; ok {
+		var v string
+		if err := json.Unmarshal(message, &v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// nestedDeeperThan reports whether data, a valid JSON value, nests objects and arrays deeper than limit. It counts the
+// brackets outside strings, as the SDK does.
+func nestedDeeperThan(data []byte, limit int) bool {
+	depth, inString, escaped := 0, false, false
+	for _, b := range data {
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case b == '\\':
+				escaped = true
+			case b == '"':
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > limit {
+				return true
+			}
+		case '}', ']':
+			depth--
+		}
+	}
+	return false
 }
 
 // sessionFatal reports whether the SDK would end the session on line, a trimmed valid JSON value, and returns the id to
-// answer it with. A batch is fatal when it is empty, holds an object that the SDK rejects, or holds two requests with the
-// same id, and the batch is then answered with a null id. The SDK's other batch rules are left to the SDK.
+// answer it with. A value that nests deeper than sdkMaxDepth is fatal. A batch is fatal when it is empty, holds an object
+// that the SDK rejects, or holds two requests with the same id, and the batch is then answered with a null id. The SDK's other batch rules are left to the SDK.
 func sessionFatal(line []byte) (json.RawMessage, bool) {
+	tooDeep := nestedDeeperThan(line, sdkMaxDepth)
 	if line[0] != '[' {
-		return objectFatal(line)
+		id, fatal := objectFatal(line)
+		return id, fatal || tooDeep
 	}
 	var batch []json.RawMessage
-	if err := json.Unmarshal(line, &batch); err != nil || len(batch) == 0 {
+	if err := json.Unmarshal(line, &batch); err != nil || len(batch) == 0 || tooDeep {
 		return nil, true
 	}
 	seen := make(map[string]bool, len(batch))
@@ -260,9 +334,8 @@ func sessionFatal(line []byte) (json.RawMessage, bool) {
 		if _, fatal := objectFatal(item); fatal {
 			return nil, true
 		}
-		var frame wireFrame
-		_ = json.Unmarshal(item, &frame) // objectFatal has decoded the same item.
-		if len(frame.Method) == 0 {
+		frame, err := decodeWireFrame(item)
+		if err != nil || len(frame.Method) == 0 {
 			continue
 		}
 		if key, ok := sdkIDKey(frame.ID); ok {
@@ -303,8 +376,8 @@ func sdkIDKey(raw json.RawMessage) (string, bool) {
 // objectFatal reports whether the SDK would end the session on data, one JSON-RPC object, and returns the id to answer it
 // with: the message's id when the SDK reads it as a valid id, and nil otherwise.
 func objectFatal(data []byte) (json.RawMessage, bool) {
-	var frame wireFrame
-	if err := json.Unmarshal(data, &frame); err != nil {
+	frame, err := decodeWireFrame(data)
+	if err != nil {
 		return nil, true
 	}
 	valid, set := requestID(frame.ID)

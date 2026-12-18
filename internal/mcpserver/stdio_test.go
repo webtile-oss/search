@@ -296,6 +296,9 @@ func TestRunStdioAnswersSessionEndingLinesWithInvalidRequest(t *testing.T) {
 		{name: "object id", line: `{"jsonrpc":"2.0","id":{"a":1},"method":"tools/list"}`, wantID: "null"},
 		{name: "null", line: `null`, wantID: "null"},
 		{name: "method that is not a string keeps its id", line: `{"jsonrpc":"2.0","id":6,"method":5}`, wantID: "6"},
+		{name: "version key in other case keeps its id", line: `{"JSONRPC":"2.0","id":8,"method":"tools/list"}`, wantID: "8"},
+		{name: "nesting deeper than the SDK reads keeps its id", line: `{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"p":` +
+			strings.Repeat("[", 1000) + strings.Repeat("]", 1000) + `}}`, wantID: "9"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -323,6 +326,27 @@ func TestRunStdioAnswersSessionEndingLinesWithInvalidRequest(t *testing.T) {
 				t.Errorf("the valid request after %s was not answered; stdout:\n%s", tt.line, out.String())
 			}
 		})
+	}
+}
+
+// TestRunStdioPassesFieldsInOtherCaseToTheSDK sends a response whose error object has a "CODE" of the wrong type. The SDK
+// matches field names case-sensitively, so it ignores "CODE" and keeps the session; the line must reach it and must not be
+// answered with -32600.
+func TestRunStdioPassesFieldsInOtherCaseToTheSDK(t *testing.T) {
+	t.Parallel()
+
+	input := stdioInitialize + stdioInitialized +
+		`{"jsonrpc":"2.0","id":77,"error":{"CODE":"x","message":"m"}}` + "\n" +
+		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
+	var out syncBuffer
+	if err := RunStdio(t.Context(), New(&fakeService{}, nil), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("RunStdio at end of input = %v, want nil", err)
+	}
+	if strings.Contains(out.String(), "-32600") {
+		t.Errorf("a response the SDK reads was answered with -32600; stdout:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), `"id":3,"result"`) {
+		t.Errorf("the request after the response was not answered; stdout:\n%s", out.String())
 	}
 }
 
