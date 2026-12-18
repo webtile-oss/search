@@ -10,7 +10,7 @@ import (
 	"github.com/webtile-oss/search/internal/serr"
 )
 
-func readRegularFileBounded(path string, maxBytes int64, _ bool, label string) ([]byte, error) {
+func readRegularFileBounded(path string, maxBytes int64, requirePrivatePerm bool, label string) ([]byte, error) {
 	info, err := os.Lstat(path) //nolint:gosec // Caller-configured path validated below as non-symlink regular file.
 	if err != nil {
 		return nil, err
@@ -31,6 +31,11 @@ func readRegularFileBounded(path string, maxBytes int64, _ bool, label string) (
 	}
 	if !statInfo.Mode().IsRegular() {
 		return nil, serr.New(serr.CodeInvalidRequest, label+" must be a regular file (not a symlink or directory)")
+	}
+	if requirePrivatePerm {
+		if err := verifyPrivateFile(path, label); err != nil {
+			return nil, err
+		}
 	}
 	if statInfo.Size() > maxBytes {
 		return nil, serr.New(serr.CodeBodyTooLarge, fmt.Sprintf("%s exceeds %d KiB", label, maxBytes/1024))
