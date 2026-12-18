@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -710,6 +711,9 @@ func TestSetupSkillForCodexFollowsCodexHome(t *testing.T) {
 
 func TestSetupSkillFileIsReadableByOthers(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no permission bits: a chmod to 0644 leaves Stat reporting 0666, so the POSIX mode checks do not apply")
+	}
 	h := newFakeHost(t, "claude")
 	if code, _, stderr := runSetup(t, h, Options{Yes: true, Harness: "claude"}); code != ExitOK {
 		t.Fatalf("setup = %d: %s", code, stderr)

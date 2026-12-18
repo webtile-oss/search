@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/webtile-oss/search/internal/agentskill"
@@ -246,7 +247,7 @@ func (r setupRun) planSkill(t skillTarget, want []byte) setupPlan {
 		case r.undo:
 			p.state, p.verb = setupChange, "remove"
 			p.steps = []setupStep{skillRemoveStep(t)}
-		case bytes.Equal(file.data, want) && file.perm == skillFileMode:
+		case skillUpToDate(file, want, modesComparable(runtime.GOOS)):
 			p.state = setupUnchanged
 			p.detail = "up to date in " + t.path + ", not touched"
 		case bytes.Equal(file.data, want):
@@ -261,6 +262,19 @@ func (r setupRun) planSkill(t skillTarget, want []byte) setupPlan {
 		return failedPlan(p, fmt.Sprintf("unexpected skill state %d", file.state))
 	}
 	return p
+}
+
+// modesComparable reports whether the permission bits that a file reports on goos can differ from skillFileMode. Windows has
+// no permission bits: a writable file reports 0666 and a read-only one 0444, whatever setup asked for, so a comparison would
+// rewrite an identical skill on every run.
+func modesComparable(goos string) bool {
+	return goos != "windows"
+}
+
+// skillUpToDate reports whether file already holds the content that setup writes. It compares the mode as well only when
+// modeComparable is true.
+func skillUpToDate(file skillFile, want []byte, modeComparable bool) bool {
+	return bytes.Equal(file.data, want) && (!modeComparable || file.perm == skillFileMode)
 }
 
 func skillDirSegments(relDir string) ([]string, error) {
