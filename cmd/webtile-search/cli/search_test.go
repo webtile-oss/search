@@ -96,6 +96,8 @@ func TestReadBatchInputRefusesBytesThatAreNotText(t *testing.T) {
 	}{
 		{name: "UTF-16LE without a byte order mark", data: []byte("a\x00p\x00p\x00\n"), wantErr: "UTF-16 without a byte order mark; save it as UTF-8"},
 		{name: "UTF-16 with an odd byte", data: append(encodeUTF16("alpha", binary.LittleEndian), 0x41), wantErr: "odd number of bytes"},
+		{name: "UTF-16LE with a NUL character", data: encodeUTF16("al\x00pha\n", binary.LittleEndian), wantErr: "NUL characters"},
+		{name: "UTF-16BE with a NUL character", data: encodeUTF16("al\x00pha\n", binary.BigEndian), wantErr: "NUL characters"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

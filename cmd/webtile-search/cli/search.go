@@ -417,7 +417,8 @@ func decodeBatchText(raw []byte) ([]byte, error) {
 	return raw, nil
 }
 
-// decodeUTF16 converts the UTF-16 code units of raw, in the given byte order, to UTF-8.
+// decodeUTF16 converts the UTF-16 code units of raw, in the given byte order, to UTF-8. Text that holds a NUL character
+// is refused, as it is in a file without a byte order mark: the engines would receive it.
 func decodeUTF16(raw []byte, order binary.ByteOrder) ([]byte, error) {
 	if len(raw)%2 != 0 {
 		return nil, serr.New(serr.CodeInvalidRequest, "batch input is UTF-16 with an odd number of bytes")
@@ -426,7 +427,11 @@ func decodeUTF16(raw []byte, order binary.ByteOrder) ([]byte, error) {
 	for i := range units {
 		units[i] = order.Uint16(raw[2*i:])
 	}
-	return []byte(string(utf16.Decode(units))), nil
+	text := []byte(string(utf16.Decode(units)))
+	if bytes.IndexByte(text, 0) >= 0 {
+		return nil, serr.New(serr.CodeInvalidRequest, "batch input holds NUL characters after its UTF-16 byte order mark; save it as UTF-8")
+	}
+	return text, nil
 }
 
 func runLookup(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, rt Runtime) int {
