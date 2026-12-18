@@ -118,7 +118,8 @@ func defaultSocketPath(env socketEnv) string {
 		if path := brand.DirPath(dir, socketFileName); fits(path) {
 			return path
 		}
-		return hashedSocketPath(env, dir)
+		// The key names its source, so that it never equals the key of a cache directory with the same path.
+		return hashedSocketPath(env, "XDG_RUNTIME_DIR="+dir)
 	}
 	if env.goos == "linux" {
 		run := "/run/user/" + strconv.Itoa(env.uid)

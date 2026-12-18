@@ -170,6 +170,16 @@ func TestDefaultSocketPathStaysWithinTheSystemLimit(t *testing.T) {
 		}
 	})
 
+	t.Run("a too-long XDG_RUNTIME_DIR never shares the hashed path of a cache directory with the same path", func(t *testing.T) {
+		t.Parallel()
+		long := "/" + strings.Repeat("c", 100)
+		withRuntime := fakeSocketEnv("linux", map[string]string{"XDG_RUNTIME_DIR": long}, "/home/me/.cache")
+		withCache := fakeSocketEnv("linux", nil, long)
+		if a, b := defaultSocketPath(withRuntime), defaultSocketPath(withCache); a == "" || a == b {
+			t.Fatalf("runtime fallback %q and cache fallback %q must be two different non-empty paths", a, b)
+		}
+	})
+
 	t.Run("a too-long XDG_RUNTIME_DIR with a too-long temporary directory gives no socket path", func(t *testing.T) {
 		t.Parallel()
 		env := fakeSocketEnv("linux", map[string]string{"XDG_RUNTIME_DIR": "/" + strings.Repeat("x", 100)}, "/home/me/.cache")
