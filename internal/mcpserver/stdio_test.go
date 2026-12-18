@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
@@ -375,5 +376,174 @@ func TestRunStdioLineBeyondFrameLimitIsNotChecked(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "-32700") {
 		t.Errorf("a line beyond the frame limit got a Parse error; stdout:\n%s", out.String()[:min(len(out.String()), 300)])
+	}
+}
+
+// stdioBatch is a valid JSON-RPC batch of two requests.
+const stdioBatch = `[{"jsonrpc":"2.0","id":7,"method":"tools/list"},{"jsonrpc":"2.0","id":8,"method":"ping"}]` + "\n"
+
+// stdioInitializeAt returns an initialize request for the protocol version.
+func stdioInitializeAt(version string) string {
+	return `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"` + version +
+		`","capabilities":{},"clientInfo":{"name":"stdio-test","version":"v0.0.1"}}}` + "\n"
+}
+
+// TestRunStdioRefusesBatchesOnSessionsThatDoNotAllowThem sends a valid batch on sessions whose protocol version does not
+// allow batches. The SDK would end such a session, depending on timing, and lose the requests after it. The batch must get
+// one -32600 with a null id, its requests must not be answered, and the request after it must be answered. Each case runs
+// 50 times to show that the answer does not depend on timing.
+func TestRunStdioRefusesBatchesOnSessionsThatDoNotAllowThem(t *testing.T) {
+	t.Parallel()
+
+	for _, version := range []string{"2025-06-18", "2025-11-25"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+
+			input := stdioInitializeAt(version) + stdioInitialized + stdioBatch +
+				`{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
+			for run := range 50 {
+				var out syncBuffer
+				if err := RunStdio(t.Context(), New(&fakeService{}, nil), strings.NewReader(input), &out); err != nil {
+					t.Fatalf("run %d: RunStdio at end of input = %v, want nil", run, err)
+				}
+				refused, answered := 0, map[string]bool{}
+				for _, f := range parseStdioFrames(t, out.String()) {
+					switch {
+					case f.Error != nil && f.Error.Code == -32600 && string(f.ID) == "null" &&
+						f.Error.Message == "batch requests are not supported":
+						refused++
+					case f.Error == nil && len(f.Result) > 0:
+						answered[string(f.ID)] = true
+					}
+				}
+				if refused != 1 || !answered["1"] || !answered["3"] || answered["7"] || answered["8"] {
+					t.Fatalf("run %d: batch refusals = %d (want 1), answered ids = %v (want 1 and 3); stdout:\n%s",
+						run, refused, answered, out.String())
+				}
+			}
+		})
+	}
+}
+
+// TestRunStdioRefusesABatchBeforeTheInitializeResult sends a batch in the same input as an initialize request for
+// 2024-11-05, a version that allows batches. The batch is read before the server has written the initialize result, so
+// the negotiated version is not known yet and the batch must be refused.
+func TestRunStdioRefusesABatchBeforeTheInitializeResult(t *testing.T) {
+	t.Parallel()
+
+	input := stdioInitializeAt("2024-11-05") + stdioInitialized + stdioBatch
+	var out syncBuffer
+	if err := RunStdio(t.Context(), New(&fakeService{}, nil), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("RunStdio at end of input = %v, want nil", err)
+	}
+	if !strings.Contains(out.String(), `"message":"batch requests are not supported"`) {
+		t.Fatalf("the batch read before the initialize result was not refused; stdout:\n%s", out.String())
+	}
+}
+
+// pipedStdio is a RunStdio session over pipes whose initialize has been answered.
+type pipedStdio struct {
+	in     *io.PipeWriter
+	lines  chan string
+	served chan error
+}
+
+// startPipedStdio starts RunStdio over pipes, sends initialize for version and waits for its result, as a client does
+// before it sends anything else.
+func startPipedStdio(t *testing.T, version string) *pipedStdio {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	p := &pipedStdio{in: inW, lines: make(chan string, 16), served: make(chan error, 1)}
+	go func() {
+		p.served <- RunStdio(t.Context(), New(&fakeService{}, nil), inR, outW)
+		_ = outW.Close()
+	}()
+	go func() {
+		defer close(p.lines)
+		scanner := bufio.NewScanner(outR)
+		scanner.Buffer(nil, 1<<20)
+		for scanner.Scan() {
+			p.lines <- scanner.Text()
+		}
+	}()
+	t.Cleanup(func() { _ = inW.Close() })
+	p.send(t, stdioInitializeAt(version))
+	if first := <-p.lines; !strings.Contains(first, `"protocolVersion":"`+version+`"`) {
+		t.Fatalf("initialize result = %s, want protocolVersion %s", first, version)
+	}
+	return p
+}
+
+// send writes input to the session.
+func (p *pipedStdio) send(t *testing.T, input string) {
+	t.Helper()
+	if _, err := io.WriteString(p.in, input); err != nil {
+		t.Fatalf("write to the session: %v", err)
+	}
+}
+
+// close ends the input and returns what RunStdio returned.
+func (p *pipedStdio) close(t *testing.T) error {
+	t.Helper()
+	if err := p.in.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return <-p.served
+}
+
+// TestRunStdioPassesBatchesOnSessionsThatAllowThem negotiates a protocol version that allows batches, waits for the
+// initialize result as a client does, and then sends a batch. The SDK must answer it with one batch response that holds
+// both results.
+func TestRunStdioPassesBatchesOnSessionsThatAllowThem(t *testing.T) {
+	t.Parallel()
+
+	for _, version := range []string{"2024-11-05", "2025-03-26"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+
+			session := startPipedStdio(t, version)
+			session.send(t, stdioInitialized+stdioBatch)
+			batch := <-session.lines
+			if err := session.close(t); err != nil {
+				t.Fatalf("RunStdio at end of input = %v, want nil", err)
+			}
+			var responses []stdioFrame
+			if err := json.Unmarshal([]byte(batch), &responses); err != nil {
+				t.Fatalf("the answer to the batch is not a batch response: %s", batch)
+			}
+			ids := map[string]bool{}
+			for _, f := range responses {
+				if f.Error == nil && len(f.Result) > 0 {
+					ids[string(f.ID)] = true
+				}
+			}
+			if len(responses) != 2 || !ids["7"] || !ids["8"] {
+				t.Fatalf("batch response = %s, want results for ids 7 and 8", batch)
+			}
+		})
+	}
+}
+
+// TestRunStdioRefusesABatchWithARepeatedRequestID sends, on a session that allows batches, a batch whose two requests share
+// an id (7 and 7.0, which the SDK reads as the same id). The SDK would end the session on it. The batch must get one -32600
+// with a null id, and the request after it must be answered.
+func TestRunStdioRefusesABatchWithARepeatedRequestID(t *testing.T) {
+	t.Parallel()
+
+	session := startPipedStdio(t, "2024-11-05")
+	session.send(t, stdioInitialized+
+		`[{"jsonrpc":"2.0","id":7,"method":"ping"},{"jsonrpc":"2.0","id":7.0,"method":"ping"}]`+"\n"+
+		`{"jsonrpc":"2.0","id":3,"method":"ping"}`+"\n")
+	refusal := <-session.lines
+	answer := <-session.lines
+	if err := session.close(t); err != nil {
+		t.Fatalf("RunStdio at end of input = %v, want nil", err)
+	}
+	if refusal != `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}` {
+		t.Errorf("answer to the batch = %s, want a -32600 Invalid Request with a null id", refusal)
+	}
+	if !strings.Contains(answer, `"id":3,"result"`) {
+		t.Errorf("answer after the batch = %s, want the result for id 3", answer)
 	}
 }

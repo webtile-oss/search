@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -25,9 +27,10 @@ const jsonSpace = " \t\r\n"
 // frameReader reads newline-delimited JSON-RPC from the client and passes on only the lines that the SDK can read. The SDK
 // ends the session on the first frame it cannot decode, so frameReader answers such a line itself with a JSON-RPC error and
 // drops it: -32700 Parse error for text that is not JSON, and -32600 Invalid Request for JSON that the SDK would reject. The
-// session goes on. Surrounding whitespace and a trailing \r are removed, and empty lines are skipped. A line longer than
-// mcp.DefaultMaxLineLength is not checked: frameReader passes it and the rest of the input on unchanged, so the SDK reports
-// it as it always did.
+// session goes on. A JSON-RPC batch is answered with -32600 as well unless the server has written an initialize result for
+// a protocol version that allows batches (see batchesAllowed). Surrounding whitespace and a trailing \r are removed, and
+// empty lines are skipped. A line longer than mcp.DefaultMaxLineLength is not checked: frameReader passes it and the rest
+// of the input on unchanged, so the SDK reports it as it always did.
 type frameReader struct {
 	ctx     context.Context
 	in      io.Reader
@@ -113,6 +116,10 @@ func (r *frameReader) endLine() {
 		r.reject(nil, codeParseError, "Parse error")
 		return
 	}
+	if line[0] == '[' && !batchesAllowed(r.frames.protocolVersion()) {
+		r.reject(nil, codeInvalidRequest, "batch requests are not supported")
+		return
+	}
 	if id, fatal := sessionFatal(line); fatal {
 		r.reject(id, codeInvalidRequest, "Invalid Request")
 		return
@@ -150,18 +157,43 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+// batchesAllowed reports whether the SDK accepts a JSON-RPC batch on a session that negotiated version. The SDK refuses a
+// batch on 2025-06-18 and later by ending the session, and it learns the negotiated version from another goroutine when
+// initialize completes, so whether a batch ends the session depends on timing. frameReader therefore passes a batch on only
+// when the server has written an initialize result for a version that allows batches; an empty version means that no such
+// result has been written yet.
+func batchesAllowed(version string) bool {
+	return version == "2024-11-05" || version == "2025-03-26"
+}
+
 // responseWriter writes the frames of the session to out. The SDK's frames and the error frames of frameReader both go
 // through it, one write at a time, so that they never interleave. It removes from pending the requests that each SDK frame
-// answers.
+// answers, and it records the protocol version of the initialize result that the server writes.
 type responseWriter struct {
 	mu      sync.Mutex
 	out     io.Writer
 	pending *pendingRequests
+	// negotiated holds the protocolVersion of the last initialize result written, and is empty before the first one.
+	negotiated atomic.Value
 }
 
-// Write writes p and then removes the requests that the frames in p answer. A response is recorded only after it is
-// written, so that the end of input never overtakes a response that is still being written.
+// protocolVersion returns the protocol version of the initialize result that the server has written, or "" when it has
+// written none.
+func (w *responseWriter) protocolVersion() string {
+	v, _ := w.negotiated.Load().(string)
+	return v
+}
+
+// Write records the protocol version of an initialize result in p, writes p, and then removes the requests that the
+// frames in p answer. The version is recorded before the write, so that a client that has read the result and sends a
+// batch finds it known. A response is removed from pending only after it is written, so that the end of input never
+// overtakes a response that is still being written.
 func (w *responseWriter) Write(p []byte) (int, error) {
+	for _, frame := range bytes.Split(p, []byte{'\n'}) {
+		if v := initializeResultVersion(frame); v != "" {
+			w.negotiated.Store(v)
+		}
+	}
 	n, err := w.writeFrame(p)
 	for _, frame := range bytes.Split(p, []byte{'\n'}) {
 		w.pending.observeWrite(frame)
@@ -174,6 +206,24 @@ func (w *responseWriter) writeFrame(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.out.Write(p)
+}
+
+// initializeResultVersion returns result.protocolVersion of frame when frame is a response that carries one, as the result
+// of initialize does, and "" otherwise.
+func initializeResultVersion(frame []byte) string {
+	if !bytes.Contains(frame, []byte(`"protocolVersion"`)) {
+		return ""
+	}
+	var resp struct {
+		Method string `json:"method"`
+		Result *struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(frame, &resp); err != nil || resp.Method != "" || resp.Result == nil {
+		return ""
+	}
+	return resp.Result.ProtocolVersion
 }
 
 // wireFrame is one JSON-RPC object as the SDK decodes it. The fields that the SDK decodes into a typed value have the same
@@ -195,8 +245,8 @@ type wireError struct {
 }
 
 // sessionFatal reports whether the SDK would end the session on line, a trimmed valid JSON value, and returns the id to
-// answer it with. A batch is fatal when it is empty or holds an object that the SDK rejects, and the batch is then answered
-// with a null id. The SDK's other batch rules are left to the SDK.
+// answer it with. A batch is fatal when it is empty, holds an object that the SDK rejects, or holds two requests with the
+// same id, and the batch is then answered with a null id. The SDK's other batch rules are left to the SDK.
 func sessionFatal(line []byte) (json.RawMessage, bool) {
 	if line[0] != '[' {
 		return objectFatal(line)
@@ -205,12 +255,49 @@ func sessionFatal(line []byte) (json.RawMessage, bool) {
 	if err := json.Unmarshal(line, &batch); err != nil || len(batch) == 0 {
 		return nil, true
 	}
+	seen := make(map[string]bool, len(batch))
 	for _, item := range batch {
 		if _, fatal := objectFatal(item); fatal {
 			return nil, true
 		}
+		var frame wireFrame
+		_ = json.Unmarshal(item, &frame) // objectFatal has decoded the same item.
+		if len(frame.Method) == 0 {
+			continue
+		}
+		if key, ok := sdkIDKey(frame.ID); ok {
+			if seen[key] {
+				return nil, true
+			}
+			seen[key] = true
+		}
 	}
 	return nil, false
+}
+
+// sdkIDKey returns the key under which the SDK tracks the id raw of a request: a string id as itself, and a number as the
+// int64 that the SDK converts it to, so that 7 and 7.0 are the same request. It reports false for an absent or null id.
+// raw must be an id that requestID accepts.
+func sdkIDKey(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", false
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", false
+		}
+		return "s" + s, true
+	}
+	num := json.Number(string(raw))
+	if i, err := num.Int64(); err == nil {
+		return "n" + strconv.FormatInt(i, 10), true
+	}
+	f, err := num.Float64()
+	if err != nil {
+		return "", false
+	}
+	return "n" + strconv.FormatInt(int64(f), 10), true
 }
 
 // objectFatal reports whether the SDK would end the session on data, one JSON-RPC object, and returns the id to answer it
