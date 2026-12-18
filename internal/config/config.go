@@ -8,7 +8,9 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/webtile-oss/search/internal/brand"
@@ -242,16 +245,28 @@ func CredentialEnvVars() []string {
 	return names
 }
 
+// absentConfigFile reports whether err from loading a config or credentials file means that the file is not there. A
+// default path whose parent directory is a regular file (ENOTDIR, for example an XDG directory that points under a file in a
+// sandbox) counts as absent. An explicitly configured path keeps that error, so a mistake in WEBTILE_SEARCH_*_FILE is reported.
+func absentConfigFile(err error, explicit bool) bool {
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	return !explicit && errors.Is(err, syscall.ENOTDIR)
+}
+
 // LoadFromEnv loads config.toml (if present), credentials.toml (if present and 0600),
 // and applies WEBTILE_SEARCH_* overrides onto Default().
 func LoadFromEnv() (Config, error) {
 	cfg := Default()
+	explicitConfig := false
 	if p := strings.TrimSpace(os.Getenv(brand.EnvVar("CONFIG_FILE"))); p != "" {
 		cfg.ConfigPath = p
+		explicitConfig = true
 	}
 	if cfg.ConfigPath != "" {
 		if err := LoadConfigFile(&cfg, cfg.ConfigPath); err != nil {
-			if !os.IsNotExist(err) {
+			if !absentConfigFile(err, explicitConfig) {
 				return cfg, err
 			}
 		}
@@ -260,12 +275,14 @@ func LoadFromEnv() (Config, error) {
 	cfgSearXURLs := cfg.Credentials.SearXNGURLs
 	cfgSearXSrc := cfg.Credentials.SourceOf("searxng")
 
+	explicitCredentials := false
 	if p := strings.TrimSpace(os.Getenv(brand.EnvVar("CREDENTIALS_FILE"))); p != "" {
 		cfg.CredentialsPath = p
+		explicitCredentials = true
 	}
 	if cfg.CredentialsPath != "" {
 		if creds, err := LoadCredentialsFile(cfg.CredentialsPath); err != nil {
-			if !os.IsNotExist(err) {
+			if !absentConfigFile(err, explicitCredentials) {
 				return cfg, err
 			}
 		} else {
