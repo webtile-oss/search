@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/daemon"
@@ -306,7 +308,11 @@ func readBatchInput(path string, stdin io.Reader) (engine.BatchRequest, error) {
 	if len(raw) > maxBatchInputBytes {
 		return engine.BatchRequest{}, serr.New(serr.CodeBodyTooLarge, "batch input exceeds 1 MiB")
 	}
-	trimmed := bytes.TrimSpace(raw)
+	text, err := decodeBatchText(raw)
+	if err != nil {
+		return engine.BatchRequest{}, err
+	}
+	trimmed := bytes.TrimSpace(text)
 	if len(trimmed) == 0 {
 		return engine.BatchRequest{}, serr.New(serr.CodeInvalidRequest, "batch input is empty")
 	}
@@ -349,6 +355,44 @@ func readBatchInput(path string, stdin io.Reader) (engine.BatchRequest, error) {
 		return engine.BatchRequest{}, err
 	}
 	return engine.BatchRequest{Queries: items}, nil
+}
+
+// Byte order marks that a batch file may start with. Windows PowerShell 5.1 writes UTF-16LE with a BOM for ">" and for
+// Out-File, and Notepad writes UTF-8 with one.
+var (
+	utf8BOM    = []byte{0xEF, 0xBB, 0xBF}
+	utf16LEBOM = []byte{0xFF, 0xFE}
+	utf16BEBOM = []byte{0xFE, 0xFF}
+)
+
+// decodeBatchText returns the UTF-8 text of a batch file. It strips a UTF-8 byte order mark, and decodes UTF-16 that starts
+// with its byte order mark. Text that still holds NUL bytes is refused: it is UTF-16 without a byte order mark, and a query
+// with NUL characters would be sent to the engines.
+func decodeBatchText(raw []byte) ([]byte, error) {
+	switch {
+	case bytes.HasPrefix(raw, utf8BOM):
+		raw = raw[len(utf8BOM):]
+	case bytes.HasPrefix(raw, utf16LEBOM):
+		return decodeUTF16(raw[len(utf16LEBOM):], binary.LittleEndian)
+	case bytes.HasPrefix(raw, utf16BEBOM):
+		return decodeUTF16(raw[len(utf16BEBOM):], binary.BigEndian)
+	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return nil, serr.New(serr.CodeInvalidRequest, "batch input looks like UTF-16 without a byte order mark; save it as UTF-8")
+	}
+	return raw, nil
+}
+
+// decodeUTF16 converts the UTF-16 code units of raw, in the given byte order, to UTF-8.
+func decodeUTF16(raw []byte, order binary.ByteOrder) ([]byte, error) {
+	if len(raw)%2 != 0 {
+		return nil, serr.New(serr.CodeInvalidRequest, "batch input is UTF-16 with an odd number of bytes")
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = order.Uint16(raw[2*i:])
+	}
+	return []byte(string(utf16.Decode(units))), nil
 }
 
 func runLookup(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, rt Runtime) int {
