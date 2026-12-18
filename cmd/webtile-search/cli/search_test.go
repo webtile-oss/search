@@ -194,3 +194,21 @@ func TestSearchReadsADashDigitTargetAsAFlagWithAHint(t *testing.T) {
 		t.Fatalf("queries = %q, want [\"-1\"]", queries)
 	}
 }
+
+// TestReadBatchInputRefusesADirectory checks that a directory given as the batch file is refused as INVALID_REQUEST that
+// names the path. On Windows the read of a directory fails with "Incorrect function.", which names no cause.
+func TestReadBatchInputRefusesADirectory(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	_, err := readBatchInput(dir, nil)
+	if err == nil {
+		t.Fatal("readBatchInput(directory) returned no error")
+	}
+	if code, ok := serr.CodeOf(err); !ok || code != serr.CodeInvalidRequest {
+		t.Errorf("error code = %q, want INVALID_REQUEST: %v", code, err)
+	}
+	if want := dir + " is a directory"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %q, want it to contain %q", err.Error(), want)
+	}
+}

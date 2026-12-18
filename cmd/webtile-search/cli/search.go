@@ -325,6 +325,10 @@ func readBatchInput(path string, stdin io.Reader) (engine.BatchRequest, error) {
 	if path == "-" {
 		raw, err = io.ReadAll(io.LimitReader(stdin, maxBatchInputBytes+1))
 	} else {
+		// os.Open accepts a directory on Windows, and the read then fails with "Incorrect function.", so the check is first.
+		if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+			return engine.BatchRequest{}, serr.New(serr.CodeInvalidRequest, path+" is a directory")
+		}
 		f, openErr := os.Open(path) //nolint:gosec // Caller-specified --batch file path.
 		if openErr != nil {
 			return engine.BatchRequest{}, fmt.Errorf("read batch input: %w", openErr)
