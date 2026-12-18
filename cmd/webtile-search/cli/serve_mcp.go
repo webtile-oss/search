@@ -458,6 +458,10 @@ func runEgressWireGuard(args []string, stdout, stderr io.Writer) int {
 }
 
 type updateJSONResult struct {
+	// Success is false only for an update that was refused, such as a package-manager install without --force.
+	Success         *bool  `json:"success,omitempty"`
+	Code            string `json:"code,omitempty"`
+	Error           string `json:"error,omitempty"`
 	Current         string `json:"current"`
 	Latest          string `json:"latest,omitempty"`
 	UpdateAvailable bool   `json:"updateAvailable"`
@@ -543,7 +547,11 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 		}
 		if manager != "" && !*force {
 			if *asJSON {
+				refused := false
 				_ = writeJSON(stdout, updateJSONResult{
+					Success:     &refused,
+					Code:        string(serr.CodeInvalidRequest),
+					Error:       fmt.Sprintf("%s was installed by %s; run: %s (or pass --force)", brand.BinaryName, manager, hint),
 					Current:     current,
 					ManagedBy:   manager,
 					UpgradeHint: hint,
