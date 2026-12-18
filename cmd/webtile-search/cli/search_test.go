@@ -155,3 +155,42 @@ func TestSearchRejectsMaxResultsOutsideTheRange(t *testing.T) {
 		t.Fatalf("MaxResults sent to the engine = %v, want [1 50]", calls)
 	}
 }
+
+// TestSearchReadsADashDigitTargetAsAFlagWithAHint checks that a target such as -1 is still an undefined flag, with the hint
+// about "--" in the message, and that the same target after "--" is a query.
+func TestSearchReadsADashDigitTargetAsAFlagWithAHint(t *testing.T) {
+	t.Parallel()
+
+	var queries []string
+	rt := &fakeRuntime{getServiceFn: func(context.Context, config.Config, bool) (engine.Service, func(), error) {
+		return &fakeService{searchFn: func(_ context.Context, q engine.Query) (engine.SearchResult, error) {
+			queries = append(queries, q.Query)
+			return engine.SearchResult{Status: engine.VerdictOK}, nil
+		}}, func() {}, nil
+	}}
+
+	var out, errOut bytes.Buffer
+	if code := Run(context.Background(), []string{"search", "-1"}, nil, &out, &errOut, rt); code != ExitUsage {
+		t.Fatalf("search -1 = %d, want 2; stderr=%s", code, errOut.String())
+	}
+	if want := `flag provided but not defined: -1; put -- before a target that starts with "-"`; !strings.Contains(errOut.String(), want) {
+		t.Errorf("stderr = %q, want it to contain %q", errOut.String(), want)
+	}
+
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"search", "-bogus"}, nil, &out, &errOut, rt); code != ExitUsage {
+		t.Fatalf("search -bogus = %d, want 2", code)
+	}
+	if strings.Contains(errOut.String(), "put --") {
+		t.Errorf("an undefined letter flag got the -- hint: %q", errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run(context.Background(), []string{"search", "--", "-1"}, nil, &out, &errOut, rt); code != ExitOK {
+		t.Fatalf("search -- -1 = %d, want 0; stderr=%s", code, errOut.String())
+	}
+	if !slices.Equal(queries, []string{"-1"}) {
+		t.Fatalf("queries = %q, want [\"-1\"]", queries)
+	}
+}

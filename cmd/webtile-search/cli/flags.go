@@ -165,6 +165,9 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 		}
 		f := fs.Lookup(name)
 		if f == nil {
+			if dashDigitArg(arg) {
+				return nil, undefinedDashDigitFlag(fs, arg)
+			}
 			if err := fs.Parse(args[i : i+1]); err != nil {
 				return nil, err
 			}
@@ -185,6 +188,24 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 		i = end
 	}
 	return positional, nil
+}
+
+// dashDigitArg reports whether arg is a single dash followed by a digit, such as -1 or -1.5. A command reads such an argument
+// as a flag, so a negative target needs the -- separator.
+func dashDigitArg(arg string) bool {
+	return len(arg) >= 2 && arg[0] == '-' && arg[1] >= '0' && arg[1] <= '9'
+}
+
+// undefinedDashDigitFlag reports arg as an undefined flag, with the hint that a target starting with "-" needs "--" before
+// it. It prints the message and the command's usage, as the flag package does for other undefined flags, and returns an
+// error that the caller treats as a usage error.
+func undefinedDashDigitFlag(fs *flag.FlagSet, arg string) error {
+	err := fmt.Errorf("flag provided but not defined: %s; put -- before a target that starts with \"-\"", arg)
+	_, _ = fmt.Fprintln(fs.Output(), err)
+	if fs.Usage != nil {
+		fs.Usage()
+	}
+	return err
 }
 
 func writeJSON(w io.Writer, v any) error {
