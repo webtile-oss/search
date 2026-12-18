@@ -316,3 +316,35 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
+
+// TestForeignOriginIsRefusedWhenAllowedHostsOtherwiseAccept checks the Origin rule: a request whose Origin is not an
+// http or https origin of an allowed host gets 403 FORBIDDEN_HOST, and a request without an Origin is unaffected.
+func TestForeignOriginIsRefusedWhenAllowedHostsOtherwiseAccept(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandler(&fakeService{readiness: engine.ReadinessInfo{Ready: true}}, config.Default(), nil, nil, nil)
+	withOrigin := func(origin string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/health/liveness", nil)
+		req.Host = "localhost:4242"
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, origin := range []string{"http://evil.example", "https://evil.example", "null", "http://localhost/path", "http://user@localhost"} {
+		rec := withOrigin(origin)
+		if rec.Code != http.StatusForbidden || decodeErr(t, rec).Error.Code != serr.CodeForbiddenHost {
+			t.Errorf("Origin %q: status %d, want 403 FORBIDDEN_HOST; body %s", origin, rec.Code, rec.Body.String())
+		}
+	}
+	for _, origin := range []string{"http://localhost:4242", "http://127.0.0.1:4242", "https://[::1]:4242"} {
+		if rec := withOrigin(origin); rec.Code != http.StatusOK {
+			t.Errorf("allowed Origin %q: status %d, want 200", origin, rec.Code)
+		}
+	}
+	if rec := doReq(t, h, http.MethodGet, "/health/liveness", "localhost", "", "", ""); rec.Code != http.StatusOK {
+		t.Errorf("request without Origin: status %d, want 200", rec.Code)
+	}
+}

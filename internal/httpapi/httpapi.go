@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -156,6 +157,9 @@ func (h *handler) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// checkHost refuses a request whose Host or, when it carries one, Origin is not an allowed host of this listener. A browser
+// page on another site sends its own Origin, so refusing a foreign Origin stops it from using the local daemon. Requests
+// without an Origin, such as CLI clients and agents, are not affected.
 func (h *handler) checkHost(allowed map[string]bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, ok := extractHostName(r.Host)
@@ -163,8 +167,28 @@ func (h *handler) checkHost(allowed map[string]bool, next http.Handler) http.Han
 			h.refuseUnread(w, r, serr.CodeForbiddenHost, "host is not allowed on this listener")
 			return
 		}
+		if origin := r.Header.Get("Origin"); origin != "" && !originAllowed(origin, allowed) {
+			h.refuseUnread(w, r, serr.CodeForbiddenHost, "origin is not allowed on this listener")
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// originAllowed reports whether origin is an http or https origin of an allowed host: no userinfo, path, query or fragment.
+func originAllowed(origin string, allowed map[string]bool) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	name, ok := extractHostName(u.Host)
+	return ok && allowed[name]
 }
 
 func (h *handler) requireBearer(token string, next http.Handler) http.Handler {
