@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/webtile-oss/search/internal/brand"
@@ -191,6 +192,7 @@ func runVersion(_ context.Context, args []string, _ io.Reader, stdout, stderr io
 	}
 	if len(pos) > 0 {
 		_, _ = fmt.Fprintf(stderr, "%s: version takes no positional arguments\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "version takes no positional arguments")
 		return ExitUsage
 	}
 	info := version.Current()
@@ -218,6 +220,31 @@ func printUsage(w io.Writer) {
 func printSubcommandUsage(w io.Writer, synopsis string, fs *flag.FlagSet) {
 	_, _ = fmt.Fprintf(w, "Usage:\n  %s %s\n\nFlags:\n", brand.BinaryName, synopsis)
 	fs.PrintDefaults()
+}
+
+// jsonFailure is the one JSON object that a command with --json prints on stdout when it fails after its flags were parsed.
+type jsonFailure struct {
+	Success bool   `json:"success"`
+	Code    string `json:"code"`
+	Error   string `json:"error"`
+}
+
+// writeFailureJSON prints the failure object when asJSON is set: success false, the error code and the message without the
+// code prefix. The stderr line of the command is printed separately and is unchanged.
+func writeFailureJSON(w io.Writer, asJSON bool, code serr.Code, message string) {
+	if !asJSON {
+		return
+	}
+	_ = writeJSON(w, jsonFailure{Success: false, Code: string(code), Error: message})
+}
+
+// errorFailureJSON prints the failure object for err. Its code is the wire code of err, or fallback when err carries none.
+func errorFailureJSON(w io.Writer, asJSON bool, fallback serr.Code, err error) {
+	code, ok := serr.CodeOf(err)
+	if !ok {
+		code = fallback
+	}
+	writeFailureJSON(w, asJSON, code, strings.Replace(err.Error(), string(code)+": ", "", 1))
 }
 
 func exitForError(ctx context.Context, err error) int {

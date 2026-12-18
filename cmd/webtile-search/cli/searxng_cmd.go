@@ -9,6 +9,7 @@ import (
 
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/searxnginit"
+	"github.com/webtile-oss/search/internal/serr"
 )
 
 func runSearXNG(_ context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, _ Runtime) int {
@@ -58,6 +59,7 @@ func runSearXNGInit(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(pos) > 0 {
 		_, _ = fmt.Fprintf(stderr, "%s: searxng init takes no positional arguments\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "searxng init takes no positional arguments")
 		return ExitUsage
 	}
 
@@ -69,6 +71,7 @@ func runSearXNGInit(args []string, stdout, stderr io.Writer) int {
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: searxng init: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitFailure
 	}
 

@@ -13,6 +13,7 @@ import (
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/egress"
+	"github.com/webtile-oss/search/internal/serr"
 	"github.com/webtile-oss/search/internal/setup"
 	"github.com/webtile-oss/search/internal/update"
 	"github.com/webtile-oss/search/internal/updatecheck"
@@ -233,20 +234,24 @@ func runEgressStatus(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 	if len(pos) > 0 {
 		_, _ = fmt.Fprintf(stderr, "%s: egress status takes no positional arguments\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "egress status takes no positional arguments")
 		return ExitUsage
 	}
 	cfg, err := cfgFlags.resolve(fs, true)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitUsage
 	}
 	if rt == nil {
 		_, _ = fmt.Fprintf(stderr, "%s: runtime is not configured\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInternal, "runtime is not configured")
 		return ExitFailure
 	}
 	st, err := rt.EgressStatus(ctx, cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: egress status: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if *asJSON {
@@ -343,20 +348,24 @@ func runEgressTest(ctx context.Context, args []string, stdout, stderr io.Writer,
 	}
 	if len(pos) > 0 {
 		_, _ = fmt.Fprintf(stderr, "%s: egress test takes no positional arguments\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "egress test takes no positional arguments")
 		return ExitUsage
 	}
 	cfg, err := cfgFlags.resolve(fs, true)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitUsage
 	}
 	if rt == nil {
 		_, _ = fmt.Fprintf(stderr, "%s: runtime is not configured\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInternal, "runtime is not configured")
 		return ExitFailure
 	}
 	st, err := rt.EgressStatus(ctx, cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: egress test: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if *asJSON {
@@ -482,31 +491,37 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	}
 	if len(pos) > 0 {
 		_, _ = fmt.Fprintf(stderr, "%s: update takes no positional arguments\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "update takes no positional arguments")
 		return ExitUsage
 	}
 
 	explicit := visitedFlags(fs)
 	if explicit["version"] && (!strings.HasPrefix(*pinned, "v") || !update.IsReleaseVersion(*pinned)) {
 		_, _ = fmt.Fprintf(stderr, "%s: --version must have the form vX.Y.Z, got %q\n", brand.BinaryName, *pinned)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, fmt.Sprintf("--version must have the form vX.Y.Z, got %q", *pinned))
 		return ExitUsage
 	}
 	if explicit["version"] && *check {
 		_, _ = fmt.Fprintf(stderr, "%s: --check cannot be combined with --version\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "--check cannot be combined with --version")
 		return ExitUsage
 	}
 
 	cfg, err := cfgFlags.resolve(fs, true)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitUsage
 	}
 	if rt == nil {
 		_, _ = fmt.Fprintf(stderr, "%s: runtime is not configured\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInternal, "runtime is not configured")
 		return ExitFailure
 	}
 	doer, cleanup, err := rt.HTTPDoer(cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if cleanup != nil {
@@ -523,6 +538,7 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 		manager, hint, err := client.InstallOwner()
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+			errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 			return ExitFailure
 		}
 		if manager != "" && !*force {
@@ -546,6 +562,7 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 
@@ -584,6 +601,7 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 
 	if !explicit["version"] && !update.IsReleaseVersion(current) {
 		_, _ = fmt.Fprintf(stderr, "%s: build %s is not a release; pass --version vX.Y.Z to install a specific release\n", brand.BinaryName, current)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, fmt.Sprintf("build %s is not a release; pass --version vX.Y.Z to install a specific release", current))
 		return ExitUsage
 	}
 	if !newer {
@@ -597,6 +615,7 @@ func runUpdate(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 
 	if err := client.Apply(ctx, rel); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: update failed: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 

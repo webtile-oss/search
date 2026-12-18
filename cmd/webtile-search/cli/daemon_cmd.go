@@ -10,6 +10,7 @@ import (
 	"github.com/webtile-oss/search/internal/brand"
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/daemon"
+	"github.com/webtile-oss/search/internal/serr"
 )
 
 // DaemonController is implemented by runtimes that can inspect and stop the shared daemon. It is an
@@ -57,16 +58,19 @@ func runDaemon(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	}
 	if len(pos) > 0 {
 		_, _ = fmt.Fprintf(stderr, "%s: daemon %s takes no positional arguments\n", brand.BinaryName, sub)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "daemon "+sub+" takes no positional arguments")
 		return ExitUsage
 	}
 	cfg, err := cfgFlags.resolve(fs, false)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, err)
 		return ExitUsage
 	}
 	dc, ok := rt.(DaemonController)
 	if !ok {
 		_, _ = fmt.Fprintf(stderr, "%s: runtime cannot control the daemon\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInternal, "runtime cannot control the daemon")
 		return ExitFailure
 	}
 
@@ -74,6 +78,7 @@ func runDaemon(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 		st, err := dc.DaemonStatus(ctx, cfg)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: daemon status: %v\n", brand.BinaryName, err)
+			errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 			return exitForError(ctx, err)
 		}
 		if *asJSON {
@@ -98,6 +103,7 @@ func runDaemon(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	res, err := dc.DaemonStop(ctx, cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: daemon stop: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if *asJSON {

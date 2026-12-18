@@ -66,22 +66,26 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	cfg, err := cfgFlags.resolve(fs, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitUsage
 	}
 
 	if explicit["batch"] && strings.TrimSpace(*batchPath) == "" {
 		_, _ = fmt.Fprintf(stderr, "%s: --batch requires a file path or -\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "--batch requires a file path or -")
 		return ExitUsage
 	}
 
 	if strings.TrimSpace(*batchPath) != "" {
 		if len(pos) > 0 {
 			_, _ = fmt.Fprintf(stderr, "%s: --batch does not accept positional query arguments\n", brand.BinaryName)
+			writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "--batch does not accept positional query arguments")
 			return ExitUsage
 		}
 		batchReq, err := readBatchInput(*batchPath, stdin)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+			errorFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, err)
 			return ExitUsage
 		}
 		if explicit["vertical"] {
@@ -117,19 +121,23 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		}
 		if err := batchReq.ApplyDefaults(*spill); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+			errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 			return ExitUsage
 		}
 		if err := validateBatchEngineLists(batchReq); err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+			errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 			return ExitUsage
 		}
 		if rt == nil {
 			_, _ = fmt.Fprintf(stderr, "%s: runtime is not configured\n", brand.BinaryName)
+			writeFailureJSON(stdout, *asJSON, serr.CodeInternal, "runtime is not configured")
 			return ExitFailure
 		}
 		svc, cleanup, err := rt.GetService(ctx, cfg, *standalone)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+			errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 			return exitForError(ctx, err)
 		}
 		if cleanup != nil {
@@ -138,6 +146,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		res, err := svc.SearchBatch(ctx, batchReq)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+			errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 			return exitForError(ctx, err)
 		}
 		if *asJSON {
@@ -162,6 +171,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 
 	if len(pos) == 0 {
 		_, _ = fmt.Fprintf(stderr, "%s: search requires a query (or - for stdin, or --batch)\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "search requires a query (or - for stdin, or --batch)")
 		return ExitUsage
 	}
 	var queryText string
@@ -170,6 +180,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		queryText, err = readStdinQuery(ctx, stdin)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "%s: read stdin query: %v\n", brand.BinaryName, err)
+			errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 			return exitForError(ctx, err)
 		}
 	} else {
@@ -195,20 +206,24 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 	if err := q.ApplyDefaults(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitUsage
 	}
 	if err := validateEngineLists(q.IncludeEngines, q.ExcludeEngines); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitUsage
 	}
 
 	if rt == nil {
 		_, _ = fmt.Fprintf(stderr, "%s: runtime is not configured\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInternal, "runtime is not configured")
 		return ExitFailure
 	}
 	svc, cleanup, err := rt.GetService(ctx, cfg, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if cleanup != nil {
@@ -218,6 +233,7 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	res, err := svc.Search(ctx, q)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if *asJSON {
@@ -418,12 +434,14 @@ func runLookup(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	}
 	if len(pos) != 2 {
 		_, _ = fmt.Fprintf(stderr, "%s: lookup requires <kind> <target> (kinds: package, repo, paper, wiki, llms_txt)\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "lookup requires <kind> <target> (kinds: package, repo, paper, wiki, llms_txt)")
 		return ExitUsage
 	}
 
 	cfg, err := cfgFlags.resolve(fs, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitUsage
 	}
 
@@ -437,16 +455,19 @@ func runLookup(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	}
 	if err := req.ApplyDefaults(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitUsage
 	}
 
 	if rt == nil {
 		_, _ = fmt.Fprintf(stderr, "%s: runtime is not configured\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInternal, "runtime is not configured")
 		return ExitFailure
 	}
 	svc, cleanup, err := rt.GetService(ctx, cfg, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if cleanup != nil {
@@ -456,6 +477,7 @@ func runLookup(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	res, err := svc.Lookup(ctx, req)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if *asJSON {
@@ -491,22 +513,26 @@ func runEngines(ctx context.Context, args []string, _ io.Reader, stdout, stderr 
 	}
 	if len(pos) > 0 {
 		_, _ = fmt.Fprintf(stderr, "%s: engines takes no positional arguments\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "engines takes no positional arguments")
 		return ExitUsage
 	}
 
 	v := engine.Vertical(strings.ToLower(strings.TrimSpace(*vertical)))
 	if v != "" && !engine.ValidVertical(v) {
 		_, _ = fmt.Fprintf(stderr, "%s: invalid vertical %q\n", brand.BinaryName, *vertical)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, fmt.Sprintf("invalid vertical %q", *vertical))
 		return ExitUsage
 	}
 	cfg, err := cfgFlags.resolve(fs, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return ExitUsage
 	}
 
 	if rt == nil {
 		_, _ = fmt.Fprintf(stderr, "%s: runtime is not configured\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInternal, "runtime is not configured")
 		return ExitFailure
 	}
 	svc, cleanup, err := rt.GetService(ctx, cfg, *standalone)
@@ -519,6 +545,7 @@ func runEngines(ctx context.Context, args []string, _ io.Reader, stdout, stderr 
 	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if cleanup != nil {
@@ -528,6 +555,7 @@ func runEngines(ctx context.Context, args []string, _ io.Reader, stdout, stderr 
 	res, err := svc.Engines(ctx, v)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInternal, err)
 		return exitForError(ctx, err)
 	}
 	if *asJSON {

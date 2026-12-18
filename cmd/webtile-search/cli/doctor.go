@@ -22,6 +22,7 @@ import (
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/harnesscan"
 	"github.com/webtile-oss/search/internal/netutil"
+	"github.com/webtile-oss/search/internal/serr"
 	"github.com/webtile-oss/search/internal/setup"
 	"github.com/webtile-oss/search/internal/version"
 )
@@ -159,6 +160,7 @@ func executeDoctor(ctx context.Context, args []string, host doctorHost, stdout, 
 	}
 	if len(pos) > 0 {
 		_, _ = fmt.Fprintf(stderr, "%s: doctor takes no positional arguments\n", brand.BinaryName)
+		writeFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, "doctor takes no positional arguments")
 		return ExitUsage
 	}
 
