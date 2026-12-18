@@ -203,8 +203,14 @@ func runVersion(_ context.Context, args []string, _ io.Reader, stdout, stderr io
 		}
 		return ExitOK
 	}
-	_, _ = fmt.Fprintf(stdout, "%s %s (%s, %s, %s)\n", brand.BinaryName, info.Version, info.Commit, info.GoVersion, info.Platform)
+	_, _ = fmt.Fprintln(stdout, versionLine(info))
 	return ExitOK
+}
+
+// versionLine returns the version line that every Webtile product prints: the version, the commit, the build date, the Go
+// version and the platform.
+func versionLine(info version.Info) string {
+	return fmt.Sprintf("%s %s (commit %s, built %s, %s, %s)", brand.BinaryName, info.Version, info.Commit, info.Date, info.GoVersion, info.Platform)
 }
 
 func printUsage(w io.Writer) {

@@ -14,6 +14,7 @@ import (
 	"github.com/webtile-oss/search/internal/daemon"
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/setup"
+	"github.com/webtile-oss/search/internal/version"
 )
 
 // fakeDaemonRuntime adds DaemonController to fakeRuntime.
@@ -313,5 +314,19 @@ func TestEnginesDoesNotAnswerInProcessForOtherDaemonErrors(t *testing.T) {
 	}
 	if strings.Contains(errOut.String(), "answering in this process") {
 		t.Errorf("a daemon error printed the setup notice: %s", errOut.String())
+	}
+}
+
+// TestVersionLineFormat checks the version line of the shared format, with the build date that is set and with the
+// "unknown" value that an unstamped build keeps.
+func TestVersionLineFormat(t *testing.T) {
+	t.Parallel()
+	stamped := version.Info{Version: "v0.1.4", Commit: "abc1234", Date: "2026-12-18T12:00:00Z", GoVersion: "go1.27.5", Platform: "linux/amd64"}
+	if got, want := versionLine(stamped), "webtile-search v0.1.4 (commit abc1234, built 2026-12-18T12:00:00Z, go1.27.5, linux/amd64)"; got != want {
+		t.Errorf("versionLine() = %q, want %q", got, want)
+	}
+	unstamped := version.Info{Version: "dev", Commit: "unknown", Date: "unknown", GoVersion: "go1.27.5", Platform: "windows/amd64"}
+	if got, want := versionLine(unstamped), "webtile-search dev (commit unknown, built unknown, go1.27.5, windows/amd64)"; got != want {
+		t.Errorf("versionLine() = %q, want %q", got, want)
 	}
 }
