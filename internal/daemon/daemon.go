@@ -25,6 +25,7 @@ import (
 	"github.com/webtile-oss/search/internal/client"
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/httpapi"
 	"github.com/webtile-oss/search/internal/serr"
 	"github.com/webtile-oss/search/internal/version"
 )
@@ -299,7 +300,7 @@ loop:
 
 func (s *Server) newHTTPServer(handler http.Handler) *http.Server {
 	return &http.Server{
-		Handler:           s.act.wrap(handler),
+		Handler:           s.act.wrap(httpapi.DrainRefusedBody(handler)),
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       serverIdleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
