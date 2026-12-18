@@ -121,11 +121,6 @@ func TestDefaultSocketPathStaysWithinTheSystemLimit(t *testing.T) {
 			want: "/home/me/.cache/webtile/search/run/daemon.sock",
 		},
 		{
-			name: "Linux falls back to /run/user/<uid> when XDG_RUNTIME_DIR is too long",
-			env:  fakeSocketEnv("linux", map[string]string{"XDG_RUNTIME_DIR": "/" + strings.Repeat("x", 100)}, "/home/me/.cache", "/run/user/501"),
-			want: "/run/user/501/webtile/search/daemon.sock",
-		},
-		{
 			name: "Darwin never probes /run/user",
 			env:  fakeSocketEnv("darwin", nil, okCache, "/run/user/501"),
 			want: okCache + "/webtile/search/run/daemon.sock",
@@ -148,6 +143,41 @@ func TestDefaultSocketPathStaysWithinTheSystemLimit(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a too-long XDG_RUNTIME_DIR never falls back to /run/user or the cache directory", func(t *testing.T) {
+		t.Parallel()
+		longRuntime := "/" + strings.Repeat("x", 100)
+		env := fakeSocketEnv("linux", map[string]string{"XDG_RUNTIME_DIR": longRuntime}, "/home/me/.cache", "/run/user/501")
+		got := defaultSocketPath(env)
+		wantPrefix := "/var/folders/ab/cdefgh1234/T/wts-"
+		if !strings.HasPrefix(got, wantPrefix) || !strings.HasSuffix(got, "/daemon.sock") {
+			t.Fatalf("defaultSocketPath() = %q, want a path under %s<hash>/daemon.sock", got, wantPrefix)
+		}
+		if len(got) > MaxSocketPath("linux") {
+			t.Fatalf("defaultSocketPath() = %d bytes, over the Linux limit", len(got))
+		}
+	})
+
+	t.Run("the hashed path of a too-long XDG_RUNTIME_DIR depends on its value", func(t *testing.T) {
+		t.Parallel()
+		first := fakeSocketEnv("linux", map[string]string{"XDG_RUNTIME_DIR": "/" + strings.Repeat("x", 100)}, "/home/me/.cache")
+		second := fakeSocketEnv("linux", map[string]string{"XDG_RUNTIME_DIR": "/" + strings.Repeat("y", 100)}, "/home/me/.cache")
+		if defaultSocketPath(first) == defaultSocketPath(second) {
+			t.Fatal("two different too-long XDG_RUNTIME_DIR values share one socket path")
+		}
+		if again := defaultSocketPath(first); again != defaultSocketPath(first) {
+			t.Fatalf("the fallback path is not stable: %q then %q", again, defaultSocketPath(first))
+		}
+	})
+
+	t.Run("a too-long XDG_RUNTIME_DIR with a too-long temporary directory gives no socket path", func(t *testing.T) {
+		t.Parallel()
+		env := fakeSocketEnv("linux", map[string]string{"XDG_RUNTIME_DIR": "/" + strings.Repeat("x", 100)}, "/home/me/.cache")
+		env.tempDir = func() string { return "/" + strings.Repeat("t", 100) }
+		if got := defaultSocketPath(env); got != "" {
+			t.Fatalf("defaultSocketPath() = %q, want \"\" so that the daemon is reached over TCP", got)
+		}
+	})
 
 	t.Run("a Darwin home of 60 bytes falls back to a short hashed directory", func(t *testing.T) {
 		t.Parallel()

@@ -86,15 +86,22 @@ func realSocketEnv() socketEnv {
 	}
 }
 
-// DefaultSocketPath returns the Unix socket path that the daemon and its clients use when none is configured. It is the
-// first of these that fits the longest socket path of the system (see MaxSocketPath):
+// DefaultSocketPath returns the Unix socket path that the daemon and its clients use when none is configured. When
+// XDG_RUNTIME_DIR is set, it is the first of these that fits the longest socket path of the system (see MaxSocketPath):
 //
 //  1. $XDG_RUNTIME_DIR/webtile/search/daemon.sock;
-//  2. on Linux, /run/user/<uid>/webtile/search/daemon.sock when that directory is private to the user, so a process that
+//  2. <temporary dir>/wts-<hash>/daemon.sock, where hash identifies the user and XDG_RUNTIME_DIR.
+//
+// When XDG_RUNTIME_DIR is unset, the candidates are these, in order:
+//
+//  1. on Linux, /run/user/<uid>/webtile/search/daemon.sock when that directory is private to the user, so a process that
 //     lost XDG_RUNTIME_DIR (a harness that scrubs the environment of an MCP server) still reaches the same daemon;
-//  3. <user cache dir>/webtile/search/run/daemon.sock;
-//  4. <temporary dir>/wts-<hash>/daemon.sock, where hash identifies the user and the cache directory: a short directory
-//     that the daemon creates with mode 0700 and refuses when someone else owns it.
+//  2. <user cache dir>/webtile/search/run/daemon.sock;
+//  3. <temporary dir>/wts-<hash>/daemon.sock, where hash identifies the user and the cache directory.
+//
+// The hashed paths are short directories that the daemon creates with mode 0700 and refuses when someone else owns them. A
+// set XDG_RUNTIME_DIR that is too long is never replaced by another runtime directory: a process must not reach a daemon
+// that a different environment started.
 //
 // It returns "" on Windows, where only TCP is served, and when no path fits.
 func DefaultSocketPath() string {
@@ -111,6 +118,7 @@ func defaultSocketPath(env socketEnv) string {
 		if path := brand.DirPath(dir, socketFileName); fits(path) {
 			return path
 		}
+		return hashedSocketPath(env, dir)
 	}
 	if env.goos == "linux" {
 		run := "/run/user/" + strconv.Itoa(env.uid)
@@ -124,9 +132,15 @@ func defaultSocketPath(env socketEnv) string {
 			return path
 		}
 	}
-	sum := sha256.Sum256([]byte(strconv.Itoa(env.uid) + "\x00" + cache))
+	return hashedSocketPath(env, cache)
+}
+
+// hashedSocketPath returns the socket path in a short directory of the temporary directory. The directory name hashes the
+// user ID and key, so that two different keys never share one daemon. It returns "" when that path is still too long.
+func hashedSocketPath(env socketEnv, key string) string {
+	sum := sha256.Sum256([]byte(strconv.Itoa(env.uid) + "\x00" + key))
 	short := filepath.Join(env.tempDir(), "wts-"+hex.EncodeToString(sum[:4]), socketFileName)
-	if fits(short) {
+	if len(short) <= MaxSocketPath(env.goos) {
 		return short
 	}
 	return ""
