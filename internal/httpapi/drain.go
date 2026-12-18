@@ -3,6 +3,7 @@ package httpapi
 import (
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -19,6 +20,9 @@ const drainTimeout = 250 * time.Millisecond
 // kernel. Windows then discards the refusal that is already buffered, so a client sees "connection reset" instead of a 415,
 // 403 or 413. A body the handler read to its end is not drained. A body larger than 1 MiB, or one still arriving after
 // 250 ms, can still end in a reset. The response is not flushed before the drain, and the read deadline is reset after it.
+//
+// A request with "Expect: 100-continue" whose body the handler never read is not drained: its client has not sent the
+// body, and a read would make net/http send "100 Continue" and invite the upload that the handler did not want.
 func DrainRefusedBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body == nil || r.Body == http.NoBody {
@@ -28,7 +32,7 @@ func DrainRefusedBody(next http.Handler) http.Handler {
 		body := &eofTrackingBody{ReadCloser: r.Body}
 		r.Body = body
 		next.ServeHTTP(w, r)
-		if body.atEOF {
+		if body.atEOF || (!body.read && strings.EqualFold(r.Header.Get("Expect"), "100-continue")) {
 			return
 		}
 		// A response writer without read deadlines (for example a test recorder) cannot set one: the drain is then bounded by
@@ -40,14 +44,16 @@ func DrainRefusedBody(next http.Handler) http.Handler {
 	})
 }
 
-// eofTrackingBody records whether a read of the request body reached io.EOF.
+// eofTrackingBody records whether the request body was read, and whether a read reached io.EOF.
 type eofTrackingBody struct {
 	io.ReadCloser
+	read  bool
 	atEOF bool
 }
 
-// Read reads from the request body and records the end of it.
+// Read reads from the request body and records the read and the end of the body.
 func (b *eofTrackingBody) Read(p []byte) (int, error) {
+	b.read = true
 	n, err := b.ReadCloser.Read(p)
 	if err == io.EOF {
 		b.atEOF = true

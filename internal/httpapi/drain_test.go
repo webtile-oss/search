@@ -86,3 +86,41 @@ func TestDrainRefusedBodyDeliversTheRefusal(t *testing.T) {
 		})
 	}
 }
+
+// TestDrainRefusedBodyLeavesAnUnsentExpectContinueBody sends a request with "Expect: 100-continue" and no body, as a client
+// does that waits for "100 Continue" before it uploads. The handler returns without reading the body or writing a status.
+// The drain must not read the body: a read would make net/http send "100 Continue" and invite the upload. The first status
+// line must therefore be the final 200.
+func TestDrainRefusedBodyLeavesAnUnsentExpectContinueBody(t *testing.T) {
+	t.Parallel()
+
+	ignore := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	srv := &http.Server{Handler: DrainRefusedBody(ignore), ReadHeaderTimeout: 10 * time.Second}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	headers := "POST /v1/search HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n" +
+		"Content-Length: 4096\r\nExpect: 100-continue\r\n\r\n"
+	if _, err := io.WriteString(conn, headers); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read the status line: %v", err)
+	}
+	if !strings.HasPrefix(status, "HTTP/1.1 200 ") {
+		t.Fatalf("first status line = %q, want the final 200 and no 100 Continue", status)
+	}
+}
