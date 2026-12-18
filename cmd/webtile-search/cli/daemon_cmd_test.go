@@ -264,3 +264,54 @@ func TestDoctorSurfacesActiveCooldownsAndDDGHintWithoutSpawningDaemon(t *testing
 		t.Fatalf("DaemonEngines called %d times when daemon not running, want 0", rtStopped.enginesCalls)
 	}
 }
+
+// TestEnginesAnswersInThisProcessWhenTheDaemonCannotBeSetUp checks the fallback for a daemon directory that cannot be
+// prepared: the static engine list needs no daemon, so the command answers in this process and names the cause on stderr.
+func TestEnginesAnswersInThisProcessWhenTheDaemonCannotBeSetUp(t *testing.T) {
+	t.Parallel()
+	setupErr := daemon.SetupError(errors.New("daemon: create directory /ro/run: read-only file system"))
+	rt := &fakeRuntime{getServiceFn: func(_ context.Context, _ config.Config, standalone bool) (engine.Service, func(), error) {
+		if !standalone {
+			return nil, nil, setupErr
+		}
+		return &fakeService{enginesFn: func(context.Context, engine.Vertical) (engine.EnginesResult, error) {
+			return engine.EnginesResult{Version: "v-fallback"}, nil
+		}}, func() {}, nil
+	}}
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"engines", "--json"}, nil, &out, &errOut, rt)
+	if code != ExitOK {
+		t.Fatalf("engines = %d, want 0; stderr=%s", code, errOut.String())
+	}
+	if !rt.lastStandalone {
+		t.Error("the fallback did not answer in this process")
+	}
+	if !strings.Contains(out.String(), `"version": "v-fallback"`) {
+		t.Errorf("stdout does not carry the fallback engine list: %s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "read-only file system") || !strings.Contains(errOut.String(), "XDG_RUNTIME_DIR/XDG_CACHE_HOME") {
+		t.Errorf("stderr does not name the cause and the fix: %s", errOut.String())
+	}
+}
+
+// TestEnginesDoesNotAnswerInProcessForOtherDaemonErrors checks that only a setup failure falls back: a daemon that is
+// unreachable or incompatible still fails the command.
+func TestEnginesDoesNotAnswerInProcessForOtherDaemonErrors(t *testing.T) {
+	t.Parallel()
+	rt := &fakeRuntime{getServiceFn: func(context.Context, config.Config, bool) (engine.Service, func(), error) {
+		return nil, nil, errors.New("daemon: running version 0.1.1 is not usable")
+	}}
+
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"engines"}, nil, &out, &errOut, rt)
+	if code != ExitFailure {
+		t.Fatalf("engines = %d, want 1", code)
+	}
+	if rt.lastStandalone {
+		t.Error("an incompatible daemon fell back to this process")
+	}
+	if strings.Contains(errOut.String(), "answering in this process") {
+		t.Errorf("a daemon error printed the setup notice: %s", errOut.String())
+	}
+}

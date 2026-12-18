@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/webtile-oss/search/internal/brand"
+	"github.com/webtile-oss/search/internal/daemon"
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/serr"
 )
@@ -465,6 +466,13 @@ func runEngines(ctx context.Context, args []string, _ io.Reader, stdout, stderr 
 		return ExitFailure
 	}
 	svc, cleanup, err := rt.GetService(ctx, cfg, *standalone)
+	if err != nil && !*standalone && daemon.IsSetupError(err) {
+		// The static engine list needs no daemon, so it is answered in this process.
+		_, _ = fmt.Fprintln(stderr, SetupFallbackNotice(err))
+		local := cfg
+		local.ListenAddr = "off"
+		svc, cleanup, err = rt.GetService(ctx, local, true)
+	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return exitForError(ctx, err)

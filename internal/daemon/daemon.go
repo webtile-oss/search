@@ -32,6 +32,30 @@ import (
 // ErrLocked reports that another process currently holds the daemon lock file.
 var ErrLocked = errors.New("daemon: lock is held by another process")
 
+// setupError reports that the daemon's directory, start lock or socket cannot be prepared on this machine. It is not a
+// daemon that is unreachable or slow to start, so a command can serve its request without a daemon.
+type setupError struct {
+	err error
+}
+
+// Error returns the message of the failure that the setup met.
+func (e *setupError) Error() string { return e.err.Error() }
+
+// Unwrap returns the failure that the setup met.
+func (e *setupError) Unwrap() error { return e.err }
+
+// SetupError marks err as a failure to prepare the daemon's directory, start lock or socket. It is exported so that a caller
+// that tests its fallback behavior can build the same error the daemon returns.
+func SetupError(err error) error {
+	return &setupError{err: err}
+}
+
+// IsSetupError reports whether err is, or wraps, a failure to prepare the daemon's directory, start lock or socket.
+func IsSetupError(err error) bool {
+	var se *setupError
+	return errors.As(err, &se)
+}
+
 const (
 	defaultDrainTimeout = 10 * time.Second
 	readHeaderTimeout   = 10 * time.Second
@@ -370,7 +394,7 @@ func AttachOrStart(ctx context.Context, cfg config.Config, exePath string) (*cli
 	if supportsUnixSockets && cfg.SocketPath != "" {
 		if vErr := client.VerifyUnixSocket(cfg.SocketPath); vErr != nil && !errors.Is(vErr, fs.ErrNotExist) {
 			c.CloseIdleConnections()
-			return nil, vErr
+			return nil, SetupError(vErr)
 		}
 	}
 
@@ -402,14 +426,14 @@ func AttachOrStart(ctx context.Context, cfg config.Config, exePath string) (*cli
 	}
 	if lockErr != nil {
 		c.CloseIdleConnections()
-		return nil, lockErr
+		return nil, SetupError(lockErr)
 	}
 	defer func() { _ = release() }()
 
 	if supportsUnixSockets && cfg.SocketPath != "" {
 		if vErr := client.VerifyUnixSocket(cfg.SocketPath); vErr != nil && !errors.Is(vErr, fs.ErrNotExist) {
 			c.CloseIdleConnections()
-			return nil, vErr
+			return nil, SetupError(vErr)
 		}
 	}
 

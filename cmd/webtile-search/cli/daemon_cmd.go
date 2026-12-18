@@ -115,6 +115,13 @@ func runDaemon(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 	return ExitOK
 }
 
+// SetupFallbackNotice returns the line that a command writes to stderr when it answers in its own process because the
+// shared daemon's directory, lock or socket cannot be prepared on this machine. It names the cause and the fix.
+func SetupFallbackNotice(cause error) string {
+	return fmt.Sprintf("%s: the shared daemon cannot be used on this machine (%v); answering in this process. "+
+		"To share the daemon, point XDG_RUNTIME_DIR/XDG_CACHE_HOME at a writable private directory.", brand.BinaryName, cause)
+}
+
 func writeJSONResult(stdout, stderr io.Writer, v any) int {
 	if err := writeJSON(stdout, v); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: encode json: %v\n", brand.BinaryName, err)

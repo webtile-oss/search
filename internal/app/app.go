@@ -364,8 +364,17 @@ func (r *Runtime) RunMCP(ctx context.Context, cfg config.Config, standalone bool
 	// The daemon is attached on the first tool call, not at startup. A client that only lists the tools
 	// (a harness probing its servers, or "doctor") starts no daemon, and a failed attach is reported in the
 	// tool result and retried by the next call.
+	// When the daemon's files cannot be prepared on this machine, the session answers in this process from then on.
+	var setupNotice sync.Once
 	svc := newLazyService(func(ctx context.Context) (engine.Service, func(), error) {
-		return r.GetService(ctx, cfg, false)
+		attached, cleanup, err := r.GetService(ctx, cfg, false)
+		if err == nil || !daemon.IsSetupError(err) {
+			return attached, cleanup, err
+		}
+		setupNotice.Do(func() { _, _ = fmt.Fprintln(r.logWriter(), cli.SetupFallbackNotice(err)) })
+		local := cfg
+		local.ListenAddr = "off"
+		return r.GetService(ctx, local, true)
 	}, logger)
 	defer svc.Close()
 
