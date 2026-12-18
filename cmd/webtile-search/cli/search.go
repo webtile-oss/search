@@ -63,6 +63,11 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 
 	explicit := visitedFlags(fs)
+	if err := validateMaxResultsFlag(explicit["max-results"], *maxResults); err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+		errorFailureJSON(stdout, *asJSON, serr.CodeInvalidRequest, err)
+		return ExitUsage
+	}
 	cfg, err := cfgFlags.resolve(fs, *standalone)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
@@ -251,6 +256,15 @@ func runSearch(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		return ExitPartial
 	}
 	return ExitOK
+}
+
+// validateMaxResultsFlag rejects an explicit --max-results outside 1 to 50. The engine reads 0 as "not set" and substitutes its
+// default, so a 0 given on the command line would otherwise be ignored without a word.
+func validateMaxResultsFlag(explicit bool, maxResults int) error {
+	if !explicit || (maxResults >= 1 && maxResults <= 50) {
+		return nil
+	}
+	return serr.New(serr.CodeInvalidRequest, "maxResults must be between 1 and 50")
 }
 
 func readStdinQuery(ctx context.Context, stdin io.Reader) (string, error) {

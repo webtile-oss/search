@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"unicode/utf16"
 
+	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
 	"github.com/webtile-oss/search/internal/serr"
 )
@@ -110,5 +112,46 @@ func TestReadBatchInputRefusesBytesThatAreNotText(t *testing.T) {
 				t.Errorf("error = %q, want it to contain %q", err.Error(), tt.wantErr)
 			}
 		})
+	}
+}
+
+// TestSearchRejectsMaxResultsOutsideTheRange checks that an explicit --max-results of 0, a negative value or more than 50
+// fails with INVALID_REQUEST before any engine is called, and that the edges 1 and 50 are accepted.
+func TestSearchRejectsMaxResultsOutsideTheRange(t *testing.T) {
+	t.Parallel()
+
+	var calls []int
+	rt := &fakeRuntime{getServiceFn: func(context.Context, config.Config, bool) (engine.Service, func(), error) {
+		return &fakeService{searchFn: func(_ context.Context, q engine.Query) (engine.SearchResult, error) {
+			calls = append(calls, q.MaxResults)
+			return engine.SearchResult{Status: engine.VerdictOK}, nil
+		}}, func() {}, nil
+	}}
+
+	for _, value := range []string{"0", "-1", "51"} {
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"search", "--json", "--max-results", value, "golang"}, nil, &out, &errOut, rt)
+		if code != ExitUsage {
+			t.Errorf("--max-results %s: exit %d, want 2; stderr=%s", value, code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "INVALID_REQUEST: maxResults must be between 1 and 50") {
+			t.Errorf("--max-results %s: stderr = %q", value, errOut.String())
+		}
+		if f := decodeOneFailure(t, out.String()); f.Code != "INVALID_REQUEST" || f.Error != "maxResults must be between 1 and 50" {
+			t.Errorf("--max-results %s: failure object = %+v", value, f)
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("an engine was called for a rejected --max-results: %v", calls)
+	}
+
+	for _, value := range []string{"1", "50"} {
+		var out, errOut bytes.Buffer
+		if code := Run(context.Background(), []string{"search", "--max-results", value, "golang"}, nil, &out, &errOut, rt); code != ExitOK {
+			t.Errorf("--max-results %s: exit %d, want 0; stderr=%s", value, code, errOut.String())
+		}
+	}
+	if !slices.Equal(calls, []int{1, 50}) {
+		t.Fatalf("MaxResults sent to the engine = %v, want [1 50]", calls)
 	}
 }
