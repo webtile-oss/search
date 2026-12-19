@@ -23,7 +23,7 @@ func (s *stubDoer) Do(ctx context.Context, req engine.HTTPRequest) (engine.HTTPR
 	return s.fn(ctx, req)
 }
 
-func TestDefaultOffMakesZeroNetworkCalls(t *testing.T) {
+func TestOffMakesZeroNetworkCalls(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	statePath := SettingPathIn(dir)
@@ -32,7 +32,10 @@ func TestDefaultOffMakesZeroNetworkCalls(t *testing.T) {
 		return engine.HTTPResponse{}, nil
 	}}
 
-	// Missing state file defaults to off.
+	// An explicit mode="off" in the state file makes no calls.
+	if err := WriteState(statePath, StateFile{Mode: ModeOff}); err != nil {
+		t.Fatal(err)
+	}
 	n := NewNotifier(Options{
 		StatePath:      statePath,
 		CurrentVersion: "v0.1.0",
@@ -111,15 +114,16 @@ func TestCheckOnReleaseAndSiblingAnnouncementOnce(t *testing.T) {
 	}
 
 	notice := n.PendingNotice()
-	if !strings.Contains(notice, "0.2.0") {
+	if !strings.Contains(notice, "An update to webtile-search is available with bug fixes and new features.") {
 		t.Fatalf("notice missing release update: %q", notice)
 	}
 	if !strings.Contains(notice, "Webtile Scrape") || !strings.Contains(notice, "Webtile Watch") {
 		t.Fatalf("notice missing sibling products: %q", notice)
 	}
-	// PendingNotice is one-time.
-	if again := n.PendingNotice(); again != "" {
-		t.Fatalf("second PendingNotice = %q, want empty", again)
+	// The update offer stays available for a later reminder; the sibling announcement is given once.
+	again := n.PendingNotice()
+	if !strings.HasPrefix(again, "An update to webtile-search is available") || strings.Contains(again, "Webtile Watch") {
+		t.Fatalf("second PendingNotice = %q, want only the update offer", again)
 	}
 
 	// Within 24h: zero network calls.
@@ -196,5 +200,40 @@ func TestStateSymlinkRefusalAndSetMode(t *testing.T) {
 	}
 	if _, err := RemoveState(sym); err == nil {
 		t.Fatal("RemoveState accepted symlink")
+	}
+}
+
+// TestDefaultIsOnAndRecordsNoChoice checks that a missing state file means on, that the check runs, and that the state it
+// writes records the result without a mode, so nobody's choice is invented.
+func TestDefaultIsOnAndRecordsNoChoice(t *testing.T) {
+	t.Parallel()
+	statePath := SettingPathIn(t.TempDir())
+	mode, source, err := ResolveMode("", statePath)
+	if err != nil || mode != ModeOn || source != SourceDefault {
+		t.Fatalf("ResolveMode without a file = (%q, %q, %v), want on by default", mode, source, err)
+	}
+	relBody, _ := json.Marshal(githubReleasePayload{TagName: "v0.2.0"})
+	doer := &stubDoer{fn: func(_ context.Context, req engine.HTTPRequest) (engine.HTTPResponse, error) {
+		if strings.Contains(req.URL, "releases/latest") {
+			return engine.HTTPResponse{StatusCode: http.StatusOK, Body: relBody}, nil
+		}
+		return engine.HTTPResponse{StatusCode: http.StatusNotFound}, nil
+	}}
+	n := NewNotifier(Options{StatePath: statePath, CurrentVersion: "v0.1.0", HTTP: doer})
+	n.Check(context.Background())
+	st, found, err := ReadState(statePath)
+	if err != nil || !found || st.Mode != "" || st.LatestVersion != "v0.2.0" {
+		t.Fatalf("state after a default check = %+v (found %v, err %v), want no mode and latest v0.2.0", st, found, err)
+	}
+	if mode, source, _ := ResolveMode("", statePath); mode != ModeOn || source != SourceDefault {
+		t.Fatalf("ResolveMode after a default check = (%q, %q), want on by default", mode, source)
+	}
+	text := n.PendingNotice()
+	if strings.ContainsAny(text, "0123456789") || strings.Contains(text, "http") {
+		t.Fatalf("notice = %q, want no number and no link", text)
+	}
+	restarted := NewNotifier(Options{StatePath: statePath, CurrentVersion: "v0.1.0"})
+	if restarted.UpdateInstructions() == "" || restarted.PendingNotice() == "" {
+		t.Fatal("a session that starts with a newer release recorded gets no instructions or notice")
 	}
 }

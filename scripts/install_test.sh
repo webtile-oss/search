@@ -562,15 +562,15 @@ env VERSION="$VER" BASE_URL="$BASE/flat" INSTALL_DIR="$WORK/bin_u_all" \
 [ -x "$WORK/bin_u_all/webtile-scrape" ] && [ -x "$WORK/bin_u_all/webtile-focus" ] && [ -x "$WORK/bin_u_all/webtile-search" ] && [ -x "$WORK/bin_u_all/webtile-track" ] \
   || fail "case 14 missing binary"
 
-# Multi-product setup + single PATH update (D6: --yes passes --update-check=off unless explicitly set)
+# Multi-product setup + single PATH update (--yes passes no --update-check: the check is on by default and only notifies)
 : > "$SETUP_CALLS"
 UNIFIED_PATH_LINE="export PATH=\"$WORK/bin_u_setup:\$PATH\" # added by webtile install"
 env VERSION="$VER" BASE_URL="$BASE/multi" HOME="$WORK/home_u_setup" SHELL=/bin/bash \
   sh "$UNIFIED_SCRIPT" --products scrape,search --dir "$WORK/bin_u_setup" --add-to-path --yes --harness claude > "$WORK/out.log" 2>&1 \
   || fail "case 15 multi setup failed: $(cat "$WORK/out.log")"
 [ "$(grep -cFx -- "$UNIFIED_PATH_LINE" "$WORK/home_u_setup/$BASH_PROFILE_NAME")" = 1 ] || fail "case 15 PATH line count != 1"
-grep -qFx 'webtile-scrape setup [--yes] [--harness] [claude] [--update-check=off]' "$SETUP_CALLS" || fail "case 15 missing scrape setup: $(cat "$SETUP_CALLS")"
-grep -qFx 'webtile-search setup [--yes] [--harness] [claude] [--update-check=off]' "$SETUP_CALLS" || fail "case 15 missing search setup: $(cat "$SETUP_CALLS")"
+grep -qFx 'webtile-scrape setup [--yes] [--harness] [claude]' "$SETUP_CALLS" || fail "case 15 missing scrape setup: $(cat "$SETUP_CALLS")"
+grep -qFx 'webtile-search setup [--yes] [--harness] [claude]' "$SETUP_CALLS" || fail "case 15 missing search setup: $(cat "$SETUP_CALLS")"
 
 # Per-product VERSION_SEARCH override
 env NO_SETUP=1 VERSION_SEARCH="$VER_V2" VERSION_SCRAPE="$VER" BASE_URL="$BASE/multi" INSTALL_DIR="$WORK/bin_u_ver" \
@@ -791,9 +791,17 @@ grep -qF -- '--hooks must be on or off' "$WORK/out.log" || fail "case 25 missing
 env VERSION="$VER" BASE_URL="$BASE/multi" HOME="$WORK/home_u_setup" SHELL=/bin/bash \
   sh "$UNIFIED_SCRIPT" --products search,track --dir "$WORK/bin_u_hooks" --no-modify-path --yes --hooks on --harness grok > "$WORK/out.log" 2>&1 \
   || fail "case 26 selective --hooks failed: $(cat "$WORK/out.log")"
-grep -qFx 'webtile-search setup [--yes] [--harness] [grok] [--update-check=off]' "$SETUP_CALLS" \
+grep -qFx 'webtile-search setup [--yes] [--harness] [grok]' "$SETUP_CALLS" \
   || fail "case 26 webtile-search should not receive --hooks: $(cat "$SETUP_CALLS")"
-grep -qFx 'webtile-track setup [--yes] [--harness] [grok] [--update-check=off] [--hooks=on]' "$SETUP_CALLS" \
+grep -qFx 'webtile-track setup [--yes] [--harness] [grok] [--hooks=on]' "$SETUP_CALLS" \
   || fail "case 26 webtile-track should receive --hooks=on: $(cat "$SETUP_CALLS")"
+
+# Case 27: an explicit --update-check reaches setup unchanged, and only then
+: > "$SETUP_CALLS"
+env VERSION="$VER" BASE_URL="$BASE/multi" HOME="$WORK/home_u_setup" SHELL=/bin/bash \
+  sh "$UNIFIED_SCRIPT" --products search --dir "$WORK/bin_u_uc" --no-modify-path --yes --update-check off --harness claude > "$WORK/out.log" 2>&1 \
+  || fail "case 27 --update-check off failed: $(cat "$WORK/out.log")"
+grep -qFx 'webtile-search setup [--yes] [--update-check=off] [--harness] [claude]' "$SETUP_CALLS" \
+  || fail "case 27 webtile-search should receive --update-check=off: $(cat "$SETUP_CALLS")"
 
 echo "install_test.sh: ALL CASES PASSED"

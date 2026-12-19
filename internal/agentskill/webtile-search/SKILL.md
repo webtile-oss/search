@@ -34,3 +34,7 @@ curl -fsSL https://webtile.sh/install | sh
 ```
 
 For non-interactive scripts or agents, pass `--list` or `--products scrape,search --yes`.
+
+## Updates
+
+When a tool result says that an update to `webtile-search` is available, offer it to the user: it brings bug fixes and new features. Update only if they agree, the way the result says.

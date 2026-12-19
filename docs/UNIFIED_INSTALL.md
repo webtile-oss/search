@@ -17,7 +17,7 @@ When run in a terminal without `--products` (`-Products`):
 2. The user selects one or more products by number, product ID (`search`, `scrape,search`), or `all`.
 3. Each selected release archive is downloaded over HTTPS and verified against its unique SHA-256 entry in `checksums.txt` before extraction.
 4. `PATH` is updated at most once after all selected binaries are installed into `INSTALL_DIR` (`~/.local/bin` on POSIX, `%LOCALAPPDATA%\Programs\webtile` on Windows).
-5. **Coordinated single preview + confirmation:** Across multiple installed products, the installer runs `<binary> setup --dry-run` for each binary to show one combined plan, asks **once** to apply setup, asks **once** about wiring silent agent hooks if any selected product supports `--hooks` (`[y/N]`), asks **once** about the opt-in daily release check (`[y/N]`, off by default), and then runs `<binary> setup --yes --update-check=<on|off>` (plus `--hooks=<on|off>` only for products whose `setup --help` advertises `--hooks`).
+5. **Coordinated single preview + confirmation:** Across multiple installed products, the installer runs `<binary> setup --dry-run` for each binary to show one combined plan, asks **once** to apply setup, asks **once** about wiring silent agent hooks if any selected product supports `--hooks` (`[y/N]`), and then runs `<binary> setup --yes` (plus `--update-check=<on|off>` only when it was given, and `--hooks=<on|off>` only for products whose `setup --help` advertises `--hooks`).
 
 ---
 
@@ -25,7 +25,7 @@ When run in a terminal without `--products` (`-Products`):
 
 When `--products` is omitted without a controlling terminal, the installer prints the product catalog and non-interactive examples, changes nothing, and exits `0`.
 
-Non-interactive examples for scripts and coding agents (update-check stays off unless `--update-check=on` is also passed):
+Non-interactive examples for scripts and coding agents (the daily release check is on by default and only notifies; pass `--update-check=off` to turn it off):
 
 - List products: `curl -fsSL https://webtile.sh/install | sh -s -- --list`
 - Install Search only: `curl -fsSL https://webtile.sh/install | sh -s -- --products search --yes`
@@ -46,9 +46,9 @@ Non-interactive examples for scripts and coding agents (update-check stays off u
 | `--dir <path>` | Overrides `INSTALL_DIR`. |
 | `--no-setup` | Installs binaries only; skips `<binary> setup`. |
 | `--dry-run` | Previews install, uninstall, or setup without modifying files or downloading archives. |
-| `--yes` | Applies changes without prompting. Does **not** silently enable daily update checks. |
+| `--yes` | Applies changes without prompting. |
 | `--hooks <on\|off>` | Selectively forwards `--hooks=<on\|off>` only to products whose `setup --help` advertises `-hooks`/`--hooks` (such as `webtile-track`), skipping products without hook support cleanly. |
-| `--update-check <on\|off>` | Explicitly enables or disables opt-in daily release checks. |
+| `--update-check <on\|off>` | Sets the daily release check, which is on by default. It only notifies: the agent offers an update and installs nothing without the user's consent. Without this flag the installer writes no setting. |
 | `--add-to-path` / `--no-modify-path` | Controls login shell profile `PATH` updates. |
 | `--harness <csv>` / `--allow-root` | Forwarded to `<binary> setup` (`webtile-search` accepts both `grok` and `cursor` for multi-product compatibility). |
 

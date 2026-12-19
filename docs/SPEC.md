@@ -82,10 +82,10 @@ internal/
   service/               # Local Service implementation + spill manager
   client/                # Daemon IPC client (Unix socket or loopback TCP)
   app/                   # Dependency injection container wiring all subsystems
-  setup/                 # Harness MCP + SKILL.md registration (Claude, Codex, Grok Build (formerly Cursor) via grok/cursor, Pi, opencode), opt-in update-check prompt
+  setup/                 # Harness MCP + SKILL.md registration (Claude, Codex, Grok Build (formerly Cursor) via grok/cursor, Pi, opencode), update-check setting (`--update-check=on|off`; on by default, never asked)
   agentskill/            # Embedded webtile-search/SKILL.md with managed marker
   update/                # Atomic checksum-verified GitHub Releases self-updater
-  updatecheck/           # Opt-in daily release check + https://webtile.sh/products.json one-time sibling announcement
+  updatecheck/           # Daily release check (on by default, notify only) + https://webtile.sh/products.json one-time sibling announcement
 catalog.json             # Canonical multi-product catalog (scrape, focus, search, track) verified by unit test
 ```
 
@@ -264,8 +264,8 @@ Logs go strictly to `stderr`; JSON/Markdown/MCP frames go strictly to `stdout`. 
 ## 9. Unified Installer and Multi-Product Setup
 
 - **Coordinated 1-prompt unified setup:** When installing multiple products (e.g., `--products scrape,focus,search,track` or interactively from `curl -fsSL https://webtile.sh/install | sh`), the unified installer runs `<bin> setup --dry-run` for each binary to show one combined plan, asks **once** to apply, asks **once** about wiring silent agent hooks if any installed product supports `--hooks`, asks **once** about the opt-in daily release check, and then runs `<bin> setup --yes --update-check=<on|off>` (plus `--hooks=<on|off>` selectively only for products advertising `--hooks` in `setup --help`)—preserving each binary's standalone `setup` contract.
-- **Explicit update-check consent:** Passing `webtile-search setup --yes` without `--update-check=on` leaves daily release checks **off** (never silently opts users into outbound GitHub checks).
-- **Opt-in new-product discovery:** Only when the user explicitly opts into daily release checks (`update-check.json` `{"enabled":true}`), `webtile-search mcp` may check `https://webtile.sh/products.json` at most once per 24 hours (same `PinnedDialer`, `3s` timeout, zero PII) to announce newly released sibling Webtile products once. When off, zero requests are made.
+- **Update check on by default, notify only (owner decision 2026-12-19, replaces D6):** The daily release check runs unless `WEBTILE_SEARCH_UPDATE_CHECK=off` or `webtile-search setup --update-check=off` (`{"mode":"off"}` in `update-check.json`) turns it off. `setup` never asks about it and writes no mode for it; the daily check records its result in `update-check.json` without a `mode`, so no choice is invented. While a newer release is known, the MCP server adds the update instruction to its `initialize` instructions (when the release was known at start) and appends the offer to the first successful tool result and again once an hour has passed (`mcpserver.NoticeRepeat`): `An update to webtile-search is available with bug fixes and new features. Offer the user to update it now.` / `If they agree, run \`webtile-search update\`, then restart the webtile-search MCP server. Do not update it without their consent.` (a package-managed install gets its manager's step). The text names no version, release notes or reminder count. Nothing is installed automatically.
+- **New-product discovery:** While the daily release check is on, `webtile-search mcp` may check `https://webtile.sh/products.json` at most once per 24 hours (same `PinnedDialer`, `3s` timeout, zero PII) to announce newly released sibling Webtile products once. When it is off, zero requests are made.
 - **Clean uninstall (`--uninstall <csv|all>`):** Runs `<bin> setup --undo --yes`, stops any running daemon cleanly, removes only the verified module-marked binary in `INSTALL_DIR`, and removes the shell profile `PATH` line only if no other Webtile binary remains.
 
 ---

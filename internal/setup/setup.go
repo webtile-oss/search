@@ -405,7 +405,6 @@ func Plan(_ context.Context, opts Options, env Env) (PlanResult, error) {
 
 	ucPlan := planUpdateCheck(env, updateCheckRequest{
 		value: opts.UpdateCheck,
-		yes:   opts.Yes,
 		undo:  opts.Undo,
 		dry:   opts.DryRun,
 	})
@@ -479,36 +478,20 @@ func Apply(ctx context.Context, p PlanResult, opts Options, env Env, stdout, std
 			if writeUpdateCheckMode(p.UpdateCheck.path, "off", p.UpdateCheck.envValue, stdout) {
 				failures++
 			}
-		case updateCheckAsk:
-			tty, err := env.openTerminal()
-			if err != nil {
-				_, _ = fmt.Fprintln(stdout, updateCheckNoTerminalLine)
-				_, _ = fmt.Fprintln(stdout, "nothing to change")
-			} else {
-				defer func() { _ = tty.Close() }()
-				if askAndWriteUpdateCheck(p.UpdateCheck, bufio.NewReader(tty), stdout, stderr) {
-					failures++
-				}
-			}
 		default:
 			_, _ = fmt.Fprintln(stdout, "nothing to change")
 		}
 		return finishSetup(stdout, p.Plans, false, failures)
 	}
 
-	var ttyReader *bufio.Reader
 	if !opts.Yes {
 		tty, err := env.openTerminal()
 		if err != nil {
-			if p.UpdateCheck.action == updateCheckAsk {
-				_, _ = fmt.Fprintln(stdout, updateCheckNoTerminalLine)
-			}
 			_, _ = fmt.Fprintf(stdout, "No terminal to answer on, so nothing was changed. %s\n", setupNoTerminalHint(p.Command, false, opts.Harness, p.SkillScope, runtime.GOOS))
 			return setupExit(failures)
 		}
 		defer func() { _ = tty.Close() }()
-		ttyReader = bufio.NewReader(tty)
-		if !askSetupReader(stderr, ttyReader, "Add "+setupServerName+" to these tools?") {
+		if !askSetupReader(stderr, bufio.NewReader(tty), "Add "+setupServerName+" to these tools?") {
 			_, _ = fmt.Fprintln(stdout, "Nothing was changed.")
 			return setupExit(failures)
 		}
@@ -522,10 +505,6 @@ func Apply(ctx context.Context, p PlanResult, opts Options, env Env, stdout, std
 		}
 	case updateCheckWriteOff:
 		if writeUpdateCheckMode(p.UpdateCheck.path, "off", p.UpdateCheck.envValue, stdout) {
-			failures++
-		}
-	case updateCheckAsk:
-		if askAndWriteUpdateCheck(p.UpdateCheck, ttyReader, stdout, stderr) {
 			failures++
 		}
 	}
@@ -1342,20 +1321,6 @@ func askSetupReader(stderr io.Writer, r *bufio.Reader, question string) bool {
 	}
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "", "y", "yes":
-		return true
-	default:
-		return false
-	}
-}
-
-func askYesNoDefaultNo(stderr io.Writer, r *bufio.Reader, question string) bool {
-	_, _ = fmt.Fprintf(stderr, "%s [y/N] ", question)
-	line, err := r.ReadString('\n')
-	if err != nil && line == "" {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(line)) {
-	case "y", "yes":
 		return true
 	default:
 		return false

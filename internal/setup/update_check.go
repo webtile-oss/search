@@ -1,7 +1,6 @@
 package setup
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -12,13 +11,12 @@ import (
 	"github.com/webtile-oss/search/internal/updatecheck"
 )
 
-const setupUpdateCheckQuestion = "Check GitHub once a day for new " + brand.BinaryName + " releases and sibling Webtile tools?"
-
-const updateCheckNoTerminalLine = "update check: off (no terminal to ask; enable with: " + brand.BinaryName + " setup --update-check=on)"
+// updateCheckDefaultLine is printed when nobody chose a mode, so the daily release check runs by default. It only
+// notifies: the agent offers an update and the user decides.
+const updateCheckDefaultLine = "update check: on (default): once a day " + brand.BinaryName + " asks GitHub for the latest release, and your agent offers you an update when one is out; nothing is installed without your consent. Turn it off with: " + brand.BinaryName + " setup --update-check=off"
 
 type updateCheckRequest struct {
 	value string
-	yes   bool
 	undo  bool
 	dry   bool
 }
@@ -30,7 +28,6 @@ const (
 	updateCheckDone
 	updateCheckWriteOn
 	updateCheckWriteOff
-	updateCheckAsk
 	updateCheckRemove
 )
 
@@ -130,35 +127,9 @@ func planUpdateCheck(env Env, req updateCheckRequest) updateCheckPlan {
 		}
 	}
 
-	// --yes answers the questions about the agent tools. It never answers this one: the daily release check contacts
-	// GitHub, so it stays off until --update-check=on or a "y" on the terminal turns it on.
-	if req.yes {
-		return updateCheckPlan{
-			action: updateCheckDone,
-			status: "update check: off (not set); --yes never turns the daily release check on. Turn it on with: " + brand.BinaryName + " setup --update-check=on",
-		}
-	}
-	if req.dry {
-		return updateCheckPlan{
-			action: updateCheckDone,
-			status: "update check: off (a real interactive run asks [y/N], or pass --update-check=on)",
-		}
-	}
-	return updateCheckPlan{
-		action:   updateCheckAsk,
-		path:     path,
-		envValue: envValue,
-		status:   "update check: off (will prompt interactively)",
-	}
-}
-
-func askAndWriteUpdateCheck(p updateCheckPlan, r *bufio.Reader, stdout, stderr io.Writer) (failed bool) {
-	// The default answer is no: only "y" or "yes" turns the update check on.
-	mode := updatecheck.ModeOff
-	if askYesNoDefaultNo(stderr, r, setupUpdateCheckQuestion) {
-		mode = updatecheck.ModeOn
-	}
-	return writeUpdateCheckMode(p.path, mode, p.envValue, stdout)
+	// Nobody chose a mode, so the check is on by default. Setup writes nothing for it, so --update-check=off stays the one
+	// explicit choice that turns it off.
+	return updateCheckPlan{action: updateCheckDone, status: updateCheckDefaultLine}
 }
 
 func writeUpdateCheckMode(path, mode, envValue string, stdout io.Writer) (failed bool) {
