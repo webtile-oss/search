@@ -100,7 +100,8 @@ type MetricsRecorder interface {
 	RecordCircuitState(engineID string, state string)
 }
 
-// UpdateNoticeProvider returns a one-time non-blocking update or sibling-release notice (D8).
+// UpdateNoticeProvider returns the update or sibling-release notice for a successful tool result. The MCP server
+// decides how often a session asks for it.
 type UpdateNoticeProvider interface {
 	PendingNotice() string
 }

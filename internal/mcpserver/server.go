@@ -15,7 +15,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -55,20 +55,43 @@ type enginesArgs struct {
 	Vertical engine.Vertical `json:"vertical,omitempty"`
 }
 
+// NoticeRepeat is how long a session waits after attaching the notice before it attaches it again. The notice text itself
+// never says how often it comes back. It is a variable so that a test can shorten it.
+var NoticeRepeat = time.Hour
+
+// sessionNotice hands out the notice of a server: with the first successful tool result, and again with a later one
+// whenever every has passed since it was last given, so an update offer that the user put off comes back.
 type sessionNotice struct {
 	provider engine.UpdateNoticeProvider
-	given    atomic.Bool
+	every    time.Duration
+	now      func() time.Time
+
+	mu    sync.Mutex
+	given bool
+	last  time.Time
 }
 
 func (n *sessionNotice) take() string {
-	if n == nil || n.provider == nil || n.given.Load() {
+	if n == nil || n.provider == nil {
+		return ""
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	now := n.now()
+	if n.given && (n.every <= 0 || now.Sub(n.last) < n.every) {
 		return ""
 	}
 	text := strings.TrimSpace(n.provider.PendingNotice())
-	if text == "" || !n.given.CompareAndSwap(false, true) {
+	if text == "" {
 		return ""
 	}
+	n.given, n.last = true, now
 	return text
+}
+
+// updateInstructions is implemented by a notice provider that knows of a newer release when the session starts.
+type updateInstructions interface {
+	UpdateInstructions() string
 }
 
 // New constructs an MCP server named "webtile-search" with the 4 strict closed-schema tools.
@@ -83,6 +106,17 @@ const DefaultInstructions = "Use search or search_batch to find web pages, docs,
 	"use lookup for an exact package, GitHub repo, DOI/arXiv ID, Wikipedia page or llms.txt; engines shows health." +
 	" Every result carries a verdict: ok, partial or unavailable. Read a known URL with webtile-scrape."
 
+// serverInstructions returns DefaultInstructions, followed by the update instruction when notice knows of a newer release
+// at start.
+func serverInstructions(notice engine.UpdateNoticeProvider) string {
+	if ui, ok := notice.(updateInstructions); ok {
+		if extra := strings.TrimSpace(ui.UpdateInstructions()); extra != "" {
+			return DefaultInstructions + "\n" + extra
+		}
+	}
+	return DefaultInstructions
+}
+
 // NewWithLogger constructs an MCP server using the provided logger (or slog.Default when nil).
 func NewWithLogger(svc engine.Service, notice engine.UpdateNoticeProvider, logger *slog.Logger) *mcp.Server {
 	if logger == nil {
@@ -94,9 +128,9 @@ func NewWithLogger(svc engine.Service, notice engine.UpdateNoticeProvider, logge
 		Description: brand.Tagline,
 		Version:     version.Version,
 		WebsiteURL:  brand.SiteURL,
-	}, &mcp.ServerOptions{Instructions: DefaultInstructions})
+	}, &mcp.ServerOptions{Instructions: serverInstructions(notice)})
 
-	sn := &sessionNotice{provider: notice}
+	sn := &sessionNotice{provider: notice, every: NoticeRepeat, now: time.Now}
 	srv.AddTool(searchTool(), wrapTool(ToolSearch, logger, sn, searchHandler(svc)))
 	srv.AddTool(searchBatchTool(), wrapTool(ToolSearchBatch, logger, sn, searchBatchHandler(svc)))
 	srv.AddTool(lookupTool(), wrapTool(ToolLookup, logger, sn, lookupHandler(svc)))

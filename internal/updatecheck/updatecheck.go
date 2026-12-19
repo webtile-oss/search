@@ -1,6 +1,7 @@
-// Package updatecheck runs the opt-in daily check for newer webtile-search releases and
-// newly published sibling Webtile products (D6 & D8). It is off by default and makes zero
-// network calls unless explicitly enabled.
+// Package updatecheck runs the daily check for newer webtile-search releases and newly published
+// sibling Webtile products. It is on by default (owner decision 2026-12-19, replacing D6) and only
+// notifies: nothing is installed without the user's consent. WEBTILE_SEARCH_UPDATE_CHECK=off or
+// setup --update-check=off turns it off, and then it makes zero network calls.
 package updatecheck
 
 import (
@@ -56,9 +57,11 @@ var (
 	productsAllowedHosts = []string{"webtile.sh"}
 )
 
-// StateFile is the JSON document persisted at <userConfigDir>/webtile/search/update-check.json.
+// StateFile is the JSON document persisted at <userConfigDir>/webtile/search/update-check.json. Mode is
+// "on" or "off" when the user chose one with setup --update-check, and empty when nobody chose: the
+// default applies then, and the daily check only records its result in the file.
 type StateFile struct {
-	Mode          string    `json:"mode"`
+	Mode          string    `json:"mode,omitempty"`
 	LastChecked   time.Time `json:"last_checked,omitempty"`
 	LatestVersion string    `json:"latest_version,omitempty"`
 	SeenProducts  []string  `json:"seen_products,omitempty"`
@@ -95,8 +98,8 @@ func ResolveMode(envValue, statePath string) (mode, source string, err error) {
 	if err != nil {
 		return ModeOff, SourceDefault, err
 	}
-	if !found {
-		return ModeOff, SourceDefault, nil
+	if !found || st.Mode == "" {
+		return ModeOn, SourceDefault, nil
 	}
 	return st.Mode, SourceFile, nil
 }
@@ -136,7 +139,7 @@ func ReadState(statePath string) (st StateFile, found bool, err error) {
 		return StateFile{Mode: ModeOff}, false, fmt.Errorf("update check state %s has trailing data", statePath)
 	}
 	switch st.Mode {
-	case ModeOn, ModeOff:
+	case ModeOn, ModeOff, "":
 	default:
 		return StateFile{Mode: ModeOff}, false, fmt.Errorf("update check state %s has invalid mode %q", statePath, st.Mode)
 	}
@@ -148,7 +151,7 @@ func WriteState(statePath string, st StateFile) error {
 	if strings.TrimSpace(statePath) == "" {
 		return errors.New("update check state path is empty")
 	}
-	if st.Mode != ModeOn && st.Mode != ModeOff {
+	if st.Mode != ModeOn && st.Mode != ModeOff && st.Mode != "" {
 		return fmt.Errorf("invalid update check mode %q", st.Mode)
 	}
 	if info, err := os.Lstat(statePath); err == nil {
@@ -234,8 +237,14 @@ type Notifier struct {
 	logger      *slog.Logger
 	now         func() time.Time
 
-	mu     sync.Mutex
-	notice string
+	// instructions is set once, from the state file at start. Later checks never set it.
+	instructions string
+
+	mu sync.Mutex
+	// versionNotice is the update offer. It stays set while a newer release is known, so a session can offer it again.
+	versionNotice string
+	// siblingNotice announces newly published sibling products. It is handed out once.
+	siblingNotice string
 }
 
 // NewNotifier constructs a Notifier. If update checks are enabled and the persisted state already
@@ -279,22 +288,43 @@ func NewNotifier(opts Options) *Notifier {
 	}
 	st, found, err := ReadState(n.statePath)
 	if err == nil && found && st.LatestVersion != "" && isNewer(n.current, st.LatestVersion) {
-		n.notice = n.formatVersionNotice(st.LatestVersion)
+		n.versionNotice = n.formatVersionNotice()
+		n.instructions = instructionText
 	}
 	return n
 }
 
-// PendingNotice returns the one-time non-blocking update or sibling-release notice, clearing it once read.
+// instructionText is the server instruction of a session that starts with a newer release known. It names no version
+// and no count on purpose: the agent offers the update for its fixes and features, and the user decides.
+const instructionText = "An update to " + brand.BinaryName + " is available with bug fixes and new features. At a natural point, offer the user to update it, and update it only if they agree."
+
+// UpdateInstructions returns the server instruction when the state file already named a newer release at start, or "".
+func (n *Notifier) UpdateInstructions() string {
+	if n == nil {
+		return ""
+	}
+	return n.instructions
+}
+
+// PendingNotice returns the notice for a successful tool result: the update offer, which stays available while a newer
+// release is known, followed by a sibling-release announcement, which is handed out only once. The MCP server decides
+// when a session asks for it again.
 func (n *Notifier) PendingNotice() string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	out := n.notice
-	n.notice = ""
-	return out
+	parts := make([]string, 0, 2)
+	if n.versionNotice != "" {
+		parts = append(parts, n.versionNotice)
+	}
+	if n.siblingNotice != "" {
+		parts = append(parts, n.siblingNotice)
+		n.siblingNotice = ""
+	}
+	return strings.Join(parts, "\n\n")
 }
 
-// Check runs at most one GitHub release check and one webtile.sh/products.json check per 24h when
-// update checks are explicitly enabled. When off (default) or within 24h, it makes zero network calls.
+// Check runs at most one GitHub release check and one webtile.sh/products.json check per 24h while
+// update checks are on (the default). When off or within 24h, it makes zero network calls.
 func (n *Notifier) Check(ctx context.Context) {
 	mode, _, err := ResolveMode(n.envValue, n.statePath)
 	if err != nil {
@@ -305,14 +335,14 @@ func (n *Notifier) Check(ctx context.Context) {
 		return
 	}
 
+	// The mode in the file stays what it was: a check that runs by default never records a choice.
 	st, found, err := ReadState(n.statePath)
 	if err != nil {
 		n.logger.Debug("update check state unreadable", "err", err)
-		st = StateFile{Mode: ModeOn}
-	} else if !found {
-		st = StateFile{Mode: ModeOn}
 	}
-	st.Mode = ModeOn
+	if err != nil || !found {
+		st = StateFile{}
+	}
 
 	now := n.now().UTC()
 	if !st.LastChecked.IsZero() {
@@ -322,7 +352,7 @@ func (n *Notifier) Check(ctx context.Context) {
 		}
 	}
 
-	var parts []string
+	versionNotice, siblingNotice := "", ""
 	anyOK := false
 
 	if latestTag, ok := n.fetchLatestTag(ctx); ok {
@@ -330,7 +360,7 @@ func (n *Notifier) Check(ctx context.Context) {
 		if update.IsReleaseVersion(latestTag) {
 			st.LatestVersion = latestTag
 			if isNewer(n.current, latestTag) {
-				parts = append(parts, n.formatVersionNotice(latestTag))
+				versionNotice = n.formatVersionNotice()
 			}
 		}
 	}
@@ -343,7 +373,7 @@ func (n *Notifier) Check(ctx context.Context) {
 					st.SeenProducts = append(st.SeenProducts, p.ID)
 				}
 			}
-			parts = append(parts, formatSiblingsNotice(newSiblings))
+			siblingNotice = formatSiblingsNotice(newSiblings)
 		}
 	}
 
@@ -357,11 +387,14 @@ func (n *Notifier) Check(ctx context.Context) {
 			n.logger.Debug("failed to persist update check state", "err", err)
 		}
 	}
-	if len(parts) > 0 {
-		n.mu.Lock()
-		n.notice = strings.Join(parts, "\n\n")
-		n.mu.Unlock()
+	n.mu.Lock()
+	if versionNotice != "" {
+		n.versionNotice = versionNotice
 	}
+	if siblingNotice != "" {
+		n.siblingNotice = siblingNotice
+	}
+	n.mu.Unlock()
 }
 
 type githubReleasePayload struct {
@@ -457,17 +490,25 @@ func (n *Notifier) fetchNewSiblings(ctx context.Context, seen []string) ([]brand
 	return newlySeen, true
 }
 
-func (n *Notifier) formatVersionNotice(latest string) string {
-	upgradeCmd := "`" + brand.BinaryName + " update`"
+// formatVersionNotice returns the update offer. The lines are the exact wording that the agent relays. They name no
+// version, no release notes and no reminder count on purpose: the agent offers the update for its fixes and features, and
+// the user decides.
+func (n *Notifier) formatVersionNotice() string {
+	step := "run `" + brand.BinaryName + " update`"
 	if n.exePath != "" {
-		if mgr, hint := update.Managed(n.exePath, ""); mgr != "" {
-			upgradeCmd = hint
+		switch mgr, hint := update.Managed(n.exePath, ""); mgr {
+		case "":
+		case "homebrew", "scoop", "snap", "go install":
+			step = "run `" + hint + "`"
+		default:
+			// The hints of the system package manager and nix are sentences, not commands.
+			step = hint
 		}
 	}
-	pageURL := "https://github.com/" + n.repo + "/releases/tag/" + latest
 	return fmt.Sprintf(
-		"Update available: %s %s (installed: %s). Ask the user whether they want to update now (%s).\nRelease notes: %s",
-		brand.BinaryName, strings.TrimPrefix(latest, "v"), strings.TrimPrefix(n.current, "v"), upgradeCmd, pageURL,
+		"An update to %s is available with bug fixes and new features. Offer the user to update it now.\n"+
+			"If they agree, %s, then restart the %s MCP server. Do not update it without their consent.",
+		brand.BinaryName, step, brand.BinaryName,
 	)
 }
 

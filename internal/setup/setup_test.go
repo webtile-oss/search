@@ -316,7 +316,7 @@ func (h *fakeHost) runOpencode(bin string, args []string) (CommandResult, error)
 	return CommandResult{ExitCode: 1, Stderr: "unexpected command"}, nil
 }
 
-func TestSetupYesDoesNotEnableUpdateCheck(t *testing.T) {
+func TestSetupYesLeavesUpdateCheckOnByDefault(t *testing.T) {
 	t.Parallel()
 	h := newFakeHost(t, "claude", "agy", "codex", "cursor", "pi", "opencode")
 	var out, errOut bytes.Buffer
@@ -326,14 +326,20 @@ func TestSetupYesDoesNotEnableUpdateCheck(t *testing.T) {
 		t.Fatalf("Run = %d, stderr=%s\nstdout=%s", code, errOut.String(), out.String())
 	}
 
-	// update-check.json must NOT be created with mode="on".
+	// Setup writes no update-check.json: the check is on by default, and only --update-check=off records a choice.
 	ucPath := updatecheck.SettingPathIn(h.configDir)
-	mode, _, err := updatecheck.ResolveMode("", ucPath)
+	if _, found, err := updatecheck.ReadState(ucPath); err != nil || found {
+		t.Fatalf("update-check state after --yes: found=%v err=%v, want no file", found, err)
+	}
+	mode, source, err := updatecheck.ResolveMode("", ucPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode != updatecheck.ModeOff {
-		t.Fatalf("update-check mode after --yes = %q, want off", mode)
+	if mode != updatecheck.ModeOn || source != updatecheck.SourceDefault {
+		t.Fatalf("update-check after --yes = %q from %q, want on by default", mode, source)
+	}
+	if !strings.Contains(out.String(), updateCheckDefaultLine) {
+		t.Fatalf("stdout does not report the default:\n%s", out.String())
 	}
 
 	for _, name := range []string{"claude", "agy", "codex", "pi", "opencode"} {
@@ -371,7 +377,7 @@ func TestSetupYesDoesNotEnableUpdateCheck(t *testing.T) {
 	}
 }
 
-func TestSetupExplicitUpdateCheckAndInteractivePrompt(t *testing.T) {
+func TestSetupExplicitUpdateCheckAndNoPrompt(t *testing.T) {
 	t.Parallel()
 	// 1. Explicit --update-check=on with --yes enables mode="on".
 	h1 := newFakeHost(t, "claude")
@@ -384,30 +390,30 @@ func TestSetupExplicitUpdateCheckAndInteractivePrompt(t *testing.T) {
 		t.Fatalf("expected mode=on, got found=%v st=%+v err=%v", found, st1, err)
 	}
 
-	// 2. Interactive TTY answering "y" to tools and "" (default) to update-check keeps mode="off"!
+	// 2. An interactive run asks only about the tools, never about the update check, and writes no setting.
 	h2 := newFakeHost(t, "claude")
-	answers := "y\n\n"
+	answers := "y\n"
 	h2.terminalInput = &answers
 	var out2, err2 bytes.Buffer
 	if code := Run(context.Background(), Options{Harness: "claude"}, h2.env(), &out2, &err2); code != ExitOK {
-		t.Fatalf("Run interactive default = %d: %s", code, err2.String())
+		t.Fatalf("Run interactive = %d: %s", code, err2.String())
 	}
-	st2, found, err := updatecheck.ReadState(updatecheck.SettingPathIn(h2.configDir))
-	if err != nil || !found || st2.Mode != updatecheck.ModeOff {
-		t.Fatalf("expected mode=off on empty enter, got found=%v st=%+v err=%v", found, st2, err)
+	if strings.Contains(err2.String(), "Check GitHub once a day") {
+		t.Fatalf("interactive run asked about the update check: %q", err2.String())
+	}
+	if _, found, err := updatecheck.ReadState(updatecheck.SettingPathIn(h2.configDir)); err != nil || found {
+		t.Fatalf("interactive run wrote the update-check state: found=%v err=%v", found, err)
 	}
 
-	// 3. Interactive TTY answering "y" to tools and "y" to update-check sets mode="on".
+	// 3. Explicit --update-check=off records the choice.
 	h3 := newFakeHost(t, "claude")
-	answersYes := "y\ny\n"
-	h3.terminalInput = &answersYes
 	var out3, err3 bytes.Buffer
-	if code := Run(context.Background(), Options{Harness: "claude"}, h3.env(), &out3, &err3); code != ExitOK {
-		t.Fatalf("Run interactive y = %d: %s", code, err3.String())
+	if code := Run(context.Background(), Options{Yes: true, Harness: "claude", UpdateCheck: "off"}, h3.env(), &out3, &err3); code != ExitOK {
+		t.Fatalf("Run --update-check=off = %d: %s", code, err3.String())
 	}
 	st3, found, err := updatecheck.ReadState(updatecheck.SettingPathIn(h3.configDir))
-	if err != nil || !found || st3.Mode != updatecheck.ModeOn {
-		t.Fatalf("expected mode=on on explicit y, got found=%v st=%+v err=%v", found, st3, err)
+	if err != nil || !found || st3.Mode != updatecheck.ModeOff {
+		t.Fatalf("expected mode=off, got found=%v st=%+v err=%v", found, st3, err)
 	}
 }
 
