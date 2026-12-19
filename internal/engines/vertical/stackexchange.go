@@ -34,6 +34,9 @@ func NewStackExchange(doer engine.HTTPDoer, cfg config.Config) *StackExchange {
 // ID returns "stackexchange".
 func (s *StackExchange) ID() string { return "stackexchange" }
 
+// ConjunctiveMatch reports that the upstream requires every query term (see engine.ConjunctiveEngine).
+func (*StackExchange) ConjunctiveMatch() bool { return true }
+
 // Tier returns TierA.
 func (s *StackExchange) Tier() engine.Tier { return engine.TierA }
 

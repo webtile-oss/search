@@ -801,6 +801,7 @@ func (p *Pipeline) runSingleEngineWithTail(queryCtx, parentCtx, engCtx context.C
 	}
 
 	resp := e.Search(searchCtx, q)
+	resp = p.retryCoreKeywords(searchCtx, q, e, resp)
 	dur := resp.Duration
 	if dur <= 0 {
 		dur = p.now().Sub(start)
@@ -1644,6 +1645,58 @@ func lookupToEngineStatus(st engine.LookupStatus) engine.Status {
 		return engine.StatusEmpty
 	default:
 		return engine.StatusError
+	}
+}
+
+// rateWaiter is optionally implemented by schedulers that can hand out one rate-limit token
+// without a concurrency slot (scheduler.Scheduler.WaitRate).
+type rateWaiter interface {
+	WaitRate(ctx context.Context, engineID string) error
+}
+
+// retryCoreKeywords re-runs an empty response from a conjunctive engine once with the
+// query's core keywords. GitHub, Stack Exchange, HN and Mwmbl require every term, so a
+// natural-language query such as "liquid fill scroll animation react component mobile"
+// matches nothing while "liquid fill scroll" matches. Any non-empty retry outcome,
+// including a failure, replaces the original so circuits learn real upstream state.
+func (p *Pipeline) retryCoreKeywords(ctx context.Context, q engine.Query, e engine.Engine, resp engine.Response) engine.Response {
+	if resp.Status != engine.StatusEmpty || ctx.Err() != nil {
+		return resp
+	}
+	ce, ok := e.(engine.ConjunctiveEngine)
+	if !ok || !ce.ConjunctiveMatch() {
+		return resp
+	}
+	core, ok := coreKeywords(q.Query)
+	if !ok {
+		return resp
+	}
+	if rw, ok := p.sched.(rateWaiter); ok {
+		if err := rw.WaitRate(ctx, e.ID()); err != nil {
+			return resp
+		}
+	}
+	retryQ := q
+	retryQ.Query = core
+	retry := e.Search(ctx, retryQ)
+	if retry.Status == engine.StatusEmpty {
+		resp.Reason = joinReason(resp.Reason, "also empty with core keywords \""+core+"\"")
+		resp.Duration += retry.Duration
+		return resp
+	}
+	retry.Duration += resp.Duration
+	retry.Reason = joinReason("retried with core keywords \""+core+"\"", retry.Reason)
+	return retry
+}
+
+func joinReason(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return a + "; " + b
 	}
 }
 

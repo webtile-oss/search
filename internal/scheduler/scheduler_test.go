@@ -430,8 +430,8 @@ func TestStatusBlockedProgressiveCooldownAndReset(t *testing.T) {
 		t.Fatalf("circuit after duplicate wave block = %+v, want open 3m", c)
 	}
 
-	// Half-open probe fails -> escalates to 10m -> 30m -> capped at 30m.
-	for _, want := range []time.Duration{10 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+	// Half-open probe fails -> escalates to 30m -> 2h -> 6h -> capped at 6h.
+	for _, want := range []time.Duration{30 * time.Minute, 2 * time.Hour, 6 * time.Hour, 6 * time.Hour} {
 		prev := s.Circuit("ddg").CooldownRemaining
 		now = now.Add(prev)
 		if ok, _ := s.Allow("ddg"); !ok {
@@ -444,7 +444,7 @@ func TestStatusBlockedProgressiveCooldownAndReset(t *testing.T) {
 	}
 
 	// Successful probe resets progressive blocked level back to 3m on next block.
-	now = now.Add(30 * time.Minute)
+	now = now.Add(6 * time.Hour)
 	if ok, _ := s.Allow("ddg"); !ok {
 		t.Fatal("expected probe allowed after 30m")
 	}

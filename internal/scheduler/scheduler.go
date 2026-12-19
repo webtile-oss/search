@@ -37,11 +37,18 @@ var backoffLadder = []time.Duration{
 	1800 * time.Second,
 }
 
+// blockedBackoffLadder escalates cooldowns for engines answering with bot challenges.
+// Challenges such as DuckDuckGo's HTTP 202 anomaly page last hours, so the ladder climbs
+// to maxBlockedBackoff instead of stopping at the generic 30-minute cap.
 var blockedBackoffLadder = []time.Duration{
 	3 * time.Minute,
-	10 * time.Minute,
 	30 * time.Minute,
+	2 * time.Hour,
+	maxBlockedBackoff,
 }
+
+// maxBlockedBackoff caps blocked-engine cooldowns (StatusBlocked only).
+const maxBlockedBackoff = 6 * time.Hour
 
 // CooldownError is returned by Acquire when an engine is already in circuit-breaker
 // or Retry-After cooldown (for example after tripping while a caller was queued).
@@ -270,6 +277,7 @@ type Scheduler struct {
 	now                 func() time.Time
 	jitter              func(base time.Duration) time.Duration
 	metrics             engine.MetricsRecorder
+	blockStatePath      string
 
 	mu      sync.Mutex
 	engines map[string]*engineState
@@ -308,6 +316,7 @@ func New(maxWeb, maxVertical, defaultMaxPerEngine int, opts ...Option) *Schedule
 			opt(s)
 		}
 	}
+	s.loadBlockStateLocked()
 	return s
 }
 
@@ -319,10 +328,9 @@ func defaultJitter(base time.Duration) time.Duration {
 	if base <= 0 {
 		return 0
 	}
-	// +/- 15% jitter around base, capped at maxBackoff.
+	// +/- 15% jitter around base. Callers apply their own caps (maxBackoff or maxBlockedBackoff).
 	factor := 0.85 + 0.30*rand.Float64() //nolint:gosec // Non-cryptographic backoff jitter.
-	d := min(time.Duration(float64(base)*factor), maxBackoff)
-	return d
+	return time.Duration(float64(base) * factor)
 }
 
 // RegisterPolicy sets the per-engine concurrency limit, token-bucket rate limit,
@@ -437,6 +445,13 @@ func (s *Scheduler) cooldownRemaining(engineID string) (time.Duration, bool) {
 	return 0, false
 }
 
+// WaitRate waits for one token from engineID's rate limiter without taking a concurrency
+// slot. Callers already holding a slot from Acquire use it before a follow-up request to
+// the same upstream (for example a keyword-reduced retry).
+func (s *Scheduler) WaitRate(ctx context.Context, engineID string) error {
+	return s.waitRateLimit(ctx, engineID)
+}
+
 func (s *Scheduler) waitRateLimit(ctx context.Context, engineID string) error {
 	s.mu.Lock()
 	es := s.engineLocked(engineID)
@@ -546,9 +561,13 @@ func (s *Scheduler) RecordOutcome(engineID string, status engine.Status, retryAf
 
 	switch status {
 	case engine.StatusOK, engine.StatusEmpty:
+		wasBlocked := es.blockedLevel > 0
 		es.consecutiveFailures = 0
 		es.backoffLevel = 0
 		es.blockedLevel = 0
+		if wasBlocked {
+			defer s.saveBlockStateLocked(engineID, es)
+		}
 		es.probeInFlight = false
 		es.probeStartedAt = time.Time{}
 		es.openUntil = time.Time{}
@@ -617,14 +636,15 @@ func (s *Scheduler) tripBlockedLocked(engineID string, es *engineState, now time
 		return
 	}
 	idx := min(es.blockedLevel, len(blockedBackoffLadder)-1)
-	cooldown := s.jitter(blockedBackoffLadder[idx])
+	cooldown := min(s.jitter(blockedBackoffLadder[idx]), maxBlockedBackoff)
 	if retryAfter > cooldown {
-		cooldown = min(retryAfter, maxBackoff)
+		cooldown = min(retryAfter, maxBlockedBackoff)
 	}
 	if es.blockedLevel < len(blockedBackoffLadder)-1 {
 		es.blockedLevel++
 	}
 	s.openCircuitLocked(engineID, es, now, cooldown)
+	s.saveBlockStateLocked(engineID, es)
 }
 
 func (s *Scheduler) tripOpenLocked(engineID string, es *engineState, now time.Time, retryAfter, minCooldown time.Duration) {
@@ -645,7 +665,7 @@ func (s *Scheduler) tripOpenLocked(engineID string, es *engineState, now time.Ti
 				}
 			}
 		}
-		cooldown = s.jitter(base)
+		cooldown = min(s.jitter(base), maxBackoff)
 		if retryAfter > cooldown {
 			cooldown = min(retryAfter, maxBackoff)
 		}

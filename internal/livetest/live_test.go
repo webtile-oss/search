@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -91,7 +92,7 @@ func newLiveStack(t *testing.T, customize func(*config.Config)) (*app.Stack, con
 	if customize != nil {
 		customize(&cfg)
 	}
-	st, err := app.BuildLocalStack(t.Context(), cfg, app.WithLogWriter(os.Stderr))
+	st, err := app.BuildLocalStack(t.Context(), cfg, app.WithLogWriter(os.Stderr), app.WithBlockStatePath(filepath.Join(t.TempDir(), "engine-blocks.json")))
 	if err != nil {
 		t.Fatalf("app.BuildLocalStack: %v", err)
 	}

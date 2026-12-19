@@ -540,6 +540,15 @@ type Engine interface {
 	Search(ctx context.Context, q Query) Response
 }
 
+// ConjunctiveEngine is optionally implemented by engines whose upstream matches only results
+// containing every query term (GitHub, Stack Exchange, HN Algolia, Mwmbl). Long
+// natural-language queries return nothing from them, so the pipeline retries an empty
+// response once with the query's core keywords.
+type ConjunctiveEngine interface {
+	Engine
+	ConjunctiveMatch() bool
+}
+
 // LookupEngine is optionally implemented by engines supporting direct primary-source entity lookups.
 type LookupEngine interface {
 	Engine

@@ -72,6 +72,8 @@ type stackOptions struct {
 	logOut     io.Writer
 	statePath  string
 	lookPathFn func(string) (string, error)
+
+	blockStatePath string
 }
 
 // WithHTTPDoer injects a custom engine.HTTPDoer (for offline tests or custom transports).
@@ -87,6 +89,11 @@ func WithReranker(r engine.Reranker) StackOption {
 // WithLogWriter directs structured logs to w (defaults to os.Stderr).
 func WithLogWriter(w io.Writer) StackOption {
 	return func(o *stackOptions) { o.logOut = w }
+}
+
+// WithBlockStatePath overrides where blocked-engine cooldowns are persisted.
+func WithBlockStatePath(path string) StackOption {
+	return func(o *stackOptions) { o.blockStatePath = path }
 }
 
 // WithUpdateStatePath overrides the persisted update-check state path.
@@ -137,11 +144,20 @@ func BuildLocalStack(ctx context.Context, cfg config.Config, opts ...StackOption
 	reg := metrics.New()
 	norm := urlnorm.New()
 	memCache := cache.New(int64(cfg.CacheMB) * 1024 * 1024)
+	blockStatePath := o.blockStatePath
+	if blockStatePath == "" && o.httpDoer == nil {
+		// Real network stacks share blocked-engine cooldowns across processes; injected
+		// test doers stay in memory unless a test sets the path explicitly.
+		if cacheDir, err := os.UserCacheDir(); err == nil {
+			blockStatePath = brand.DirPath(cacheDir, "engine-blocks.json")
+		}
+	}
 	sched := scheduler.New(
 		cfg.MaxWeb,
 		cfg.MaxVertical,
 		cfg.MaxPerEngine,
 		scheduler.WithMetrics(reg),
+		scheduler.WithBlockStatePath(blockStatePath),
 	)
 
 	var allEngines []engine.Engine

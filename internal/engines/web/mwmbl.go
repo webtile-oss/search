@@ -32,6 +32,9 @@ func NewMwmbl(doer engine.HTTPDoer, cfg config.Config) *Mwmbl {
 // ID returns the canonical engine identifier.
 func (m *Mwmbl) ID() string { return "mwmbl" }
 
+// ConjunctiveMatch reports that the upstream requires every query term (see engine.ConjunctiveEngine).
+func (*Mwmbl) ConjunctiveMatch() bool { return true }
+
 // Tier returns TierB.
 func (m *Mwmbl) Tier() engine.Tier { return engine.TierB }
 

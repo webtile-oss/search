@@ -33,6 +33,9 @@ func NewHN(doer engine.HTTPDoer, cfg config.Config) *HN {
 // ID returns "hn".
 func (h *HN) ID() string { return "hn" }
 
+// ConjunctiveMatch reports that the upstream requires every query term (see engine.ConjunctiveEngine).
+func (*HN) ConjunctiveMatch() bool { return true }
+
 // Tier returns TierA.
 func (h *HN) Tier() engine.Tier { return engine.TierA }
 

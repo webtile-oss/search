@@ -38,6 +38,9 @@ func NewGitHub(doer engine.HTTPDoer, cfg config.Config) *GitHub {
 // ID returns the engine identifier.
 func (g *GitHub) ID() string { return "github" }
 
+// ConjunctiveMatch reports that the upstream requires every query term (see engine.ConjunctiveEngine).
+func (*GitHub) ConjunctiveMatch() bool { return true }
+
 // Tier returns TierA.
 func (g *GitHub) Tier() engine.Tier { return engine.TierA }
 
