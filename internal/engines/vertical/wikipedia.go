@@ -30,6 +30,9 @@ func NewWikipedia(doer engine.HTTPDoer, cfg config.Config) *Wikipedia {
 // ID returns "wikipedia".
 func (w *Wikipedia) ID() string { return "wikipedia" }
 
+// PrefersCoreKeywords reports that long questions should reach Wikipedia as core keywords (see engine.KeywordFocusedEngine).
+func (*Wikipedia) PrefersCoreKeywords() bool { return true }
+
 // Tier returns TierA.
 func (w *Wikipedia) Tier() engine.Tier { return engine.TierA }
 

@@ -549,6 +549,22 @@ type ConjunctiveEngine interface {
 	ConjunctiveMatch() bool
 }
 
+// FallbackEngine is optionally implemented by engines that only stand in for another engine
+// (FallbackFor) while that engine is in cooldown (no shipped engine uses it yet). Automatic
+// routing never selects them directly; explicit includeEngines still can.
+type FallbackEngine interface {
+	Engine
+	FallbackFor() string
+}
+
+// KeywordFocusedEngine is optionally implemented by fuzzy engines (Wikipedia) that answer a
+// long natural-language question with loosely related pages. The pipeline sends them the
+// question's core keywords and drops hits whose title shares no content word with it.
+type KeywordFocusedEngine interface {
+	Engine
+	PrefersCoreKeywords() bool
+}
+
 // LookupEngine is optionally implemented by engines supporting direct primary-source entity lookups.
 type LookupEngine interface {
 	Engine

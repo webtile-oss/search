@@ -1437,3 +1437,42 @@ vertical = "web"
 		t.Fatalf("expected StatusOK for loopback feed with AllowPrivate=true, got %+v", privRes)
 	}
 }
+
+func TestStackExchangeCarriesQuestionAndAnswerText(t *testing.T) {
+	t.Parallel()
+	doer := newMockDoer(map[string]stubResponse{
+		"https://api.stackexchange.com/2.3/search/advanced": {
+			resp: engine.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body: []byte(`{"items": [{
+					"title": "Cancel an errgroup",
+					"link": "https://stackoverflow.com/questions/9/cancel-errgroup",
+					"score": 5, "answer_count": 2, "is_answered": true, "tags": ["go"],
+					"body": "<p>How do I stop <code>errgroup</code> workers &amp; return early?</p>",
+					"answers": [
+						{"body": "<p>Higher score but not accepted</p>", "score": 9, "is_accepted": false},
+						{"body": "<p>Use <code>errgroup.WithContext</code> and return an error.</p>", "score": 3, "is_accepted": true}
+					]
+				}]}`),
+			},
+		},
+	})
+	sr := vertical.NewStackExchange(doer, baseTestConfig()).Search(context.Background(), engine.Query{Query: "cancel errgroup"})
+	if sr.Status != engine.StatusOK || len(sr.Hits) != 1 {
+		t.Fatalf("search = %+v", sr)
+	}
+	h := sr.Hits[0]
+	if !strings.HasPrefix(h.Snippet, "How do I stop errgroup workers & return early?") {
+		t.Errorf("snippet = %q, want question text first", h.Snippet)
+	}
+	if h.Structured["questionText"] != "How do I stop errgroup workers & return early?" {
+		t.Errorf("questionText = %v", h.Structured["questionText"])
+	}
+	if h.Structured["topAnswerText"] != "Use errgroup.WithContext and return an error." || h.Structured["topAnswerAccepted"] != true {
+		t.Errorf("top answer = %v / %v, want the accepted answer", h.Structured["topAnswerText"], h.Structured["topAnswerAccepted"])
+	}
+	reqs := doer.Requests()
+	if len(reqs) == 0 || !strings.Contains(reqs[len(reqs)-1].URL, "filter=") {
+		t.Errorf("requests %+v do not ask for bodies (filter)", reqs)
+	}
+}

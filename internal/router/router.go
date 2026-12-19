@@ -157,6 +157,14 @@ func RoutePlan(q engine.Query, all []engine.Engine) RouteResult {
 		tierA := selectHeuristicTierA(detected, q.Query, searchable, byID, excluded)
 		selected = appendUniqueEngines(selected, tierA...)
 	}
+	// Recency intent on a topic routed elsewhere (code, docs…): also ask the dated news engines.
+	if detected != engine.VerticalNews && hasRecencyIntent(q.Query) {
+		for _, e := range selectVerticalTierA(engine.VerticalNews, searchable, 2) {
+			if !excluded[strings.ToLower(e.ID())] {
+				selected = appendUniqueEngines(selected, e)
+			}
+		}
+	}
 
 	reason := "auto web metasearch"
 	if detected != engine.VerticalWeb {
@@ -235,6 +243,10 @@ func selectWebEngines(searchable []engine.Engine) []engine.Engine {
 	var selected []engine.Engine
 	for _, e := range searchable {
 		if !e.Enabled() {
+			continue
+		}
+		if _, fallback := e.(engine.FallbackEngine); fallback {
+			// Fallback engines run only as cooldown substitutes (pipeline.findHealthySubstitute).
 			continue
 		}
 		if e.Tier() == engine.TierB || e.Tier() == engine.TierC || hasVertical(e, engine.VerticalWeb) {
@@ -465,7 +477,7 @@ func detectHeuristicVertical(query string) engine.Vertical {
 
 	if containsAny(lower, []string{
 		" breaking news ", " latest news ", " news ", " announced today ",
-	}) {
+	}) || hasRecencyIntent(query) {
 		return engine.VerticalNews
 	}
 
@@ -728,4 +740,15 @@ func isOwnerRepoSlug(tok string) bool {
 		return false
 	}
 	return hasASCIILetter(left) && hasASCIILetter(right) && isValidPkgToken(left) && isValidPkgToken(right)
+}
+
+// recencyPhrases mark time-sensitive questions. Auto routing adds the dated news engines
+// (hn by date, wikinews) for them while keeping every web engine.
+var recencyPhrases = []string{
+	" latest ", " recent ", " recently ", " this week ", " this month ", " today ", " yesterday ",
+	" outage ", " outages ", " just released ", " newly released ", " announced ",
+}
+
+func hasRecencyIntent(query string) bool {
+	return containsAny(" "+strings.ToLower(strings.TrimSpace(query))+" ", recencyPhrases)
 }

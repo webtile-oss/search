@@ -34,11 +34,18 @@ func TestRegisterAllExcludesRemovedEngines(t *testing.T) {
 }
 
 func TestMarginalia(t *testing.T) {
-	t.Run("disabled by default (D3)", func(t *testing.T) {
+	t.Run("enabled by default with the shared public key", func(t *testing.T) {
+		if !NewMarginalia(&fakeDoer{}, config.Default()).Enabled() {
+			t.Fatalf("expected marginalia enabled by default (owner 2026-12-19)")
+		}
+	})
+
+	t.Run("disabled when the public key is turned off", func(t *testing.T) {
 		cfg := config.Default()
+		cfg.MarginaliaPublic = false
 		m := NewMarginalia(&fakeDoer{}, cfg)
 		if m.Enabled() {
-			t.Fatalf("expected marginalia disabled by default")
+			t.Fatalf("expected marginalia disabled when MarginaliaPublic=false")
 		}
 		resp := m.Search(context.Background(), engine.Query{Query: "go"})
 		if resp.Status != engine.StatusDisabled {

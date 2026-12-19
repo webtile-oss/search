@@ -49,6 +49,9 @@ func NewMarginalia(doer engine.HTTPDoer, cfg config.Config) *Marginalia {
 // ID returns the canonical engine identifier.
 func (m *Marginalia) ID() string { return "marginalia" }
 
+// ConjunctiveMatch reports that Marginalia is a keyword index that needs every term (see engine.ConjunctiveEngine).
+func (*Marginalia) ConjunctiveMatch() bool { return true }
+
 // Tier returns TierB.
 func (m *Marginalia) Tier() engine.Tier { return engine.TierB }
 

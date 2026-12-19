@@ -46,6 +46,9 @@ var (
 		"announcement": true, "announcements": true, "blog": true, "blogs": true,
 		"changelog": true, "changelogs": true, "deprecated": true, "deprecation": true,
 		"history": true, "news": true, "release": true, "releases": true,
+		// Recency intent: rank dated results by the news freshness curve.
+		"latest": true, "recent": true, "recently": true, "newest": true, "today": true,
+		"yesterday": true, "outage": true, "outages": true, "breaking": true, "announced": true,
 	}
 
 	tutorialIntentTokens = map[string]bool{

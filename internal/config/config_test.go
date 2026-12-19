@@ -16,8 +16,8 @@ func TestDefaultAndValidate(t *testing.T) {
 	if cfg.TLSProfile != TLSProfileChrome {
 		t.Fatalf("expected D2 default TLSProfileChrome, got %q", cfg.TLSProfile)
 	}
-	if cfg.MarginaliaPublic {
-		t.Fatalf("expected D3 MarginaliaPublic false by default")
+	if !cfg.MarginaliaPublic {
+		t.Fatalf("expected MarginaliaPublic true by default (owner 2026-12-19)")
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("default config should validate: %v", err)

@@ -61,6 +61,8 @@ const (
 	defaultRescueTimeout    = 1500 * time.Millisecond
 	defaultSoftTailAfterHit = 1500 * time.Millisecond
 	defaultSoftTailMaxStart = 2500 * time.Millisecond
+	// softTailFallbackMinHits is the hit count at which the soft tail may also cut fallback engines.
+	softTailFallbackMinHits = 5
 	ddgCooldownHint         = `DuckDuckGo is in cooldown; run "webtile-search searxng init" and set WEBTILE_SEARCH_SEARXNG_URL for reliable self-hosted web search.`
 )
 
@@ -484,6 +486,17 @@ func (p *Pipeline) dispatchEngines(queryCtx, ctx context.Context, q engine.Query
 	ch := make(chan indexedOutcome, len(active))
 
 	var softCancels []context.CancelFunc
+	// Fallback engines (engine.FallbackEngine) are slow by design: they are
+	// soft-cut only once the query already holds softTailFallbackMinHits hits.
+	var fallbackCancels []context.CancelFunc
+	hitsSoFar := 0
+	cancelFallbacksIfEnough := func() {
+		if hitsSoFar >= softTailFallbackMinHits {
+			for _, cancelFn := range fallbackCancels {
+				cancelFn()
+			}
+		}
+	}
 	var softTailFired atomic.Bool
 	canSoftTail := len(active) > 1 && p.tailCfg.softAfterHit > 0 && p.tailCfg.softMaxStart > 0
 
@@ -493,7 +506,11 @@ func (p *Pipeline) dispatchEngines(queryCtx, ctx context.Context, q engine.Query
 		if bestEffort {
 			var cancelFn context.CancelFunc
 			runCtx, cancelFn = context.WithCancel(ctx)
-			softCancels = append(softCancels, cancelFn)
+			if _, fallback := eng.(engine.FallbackEngine); fallback {
+				fallbackCancels = append(fallbackCancels, cancelFn)
+			} else {
+				softCancels = append(softCancels, cancelFn)
+			}
 		}
 		go func(idx int, e engine.Engine, engCtx context.Context, isBestEffort bool) {
 			eq := q
@@ -517,6 +534,9 @@ func (p *Pipeline) dispatchEngines(queryCtx, ctx context.Context, q engine.Query
 		for _, cancelFn := range softCancels {
 			cancelFn()
 		}
+		for _, cancelFn := range fallbackCancels {
+			cancelFn()
+		}
 	}()
 
 	for remaining := len(active); remaining > 0; {
@@ -524,7 +544,13 @@ func (p *Pipeline) dispatchEngines(queryCtx, ctx context.Context, q engine.Query
 		case item := <-ch:
 			outcomes[item.idx] = item.out
 			remaining--
-			if remaining > 0 && !softArmed && len(softCancels) > 0 && item.out.hs != nil && len(item.out.hs.Hits) > 0 {
+			if item.out.hs != nil {
+				hitsSoFar += len(item.out.hs.Hits)
+			}
+			if softTailFired.Load() {
+				cancelFallbacksIfEnough()
+			}
+			if remaining > 0 && !softArmed && len(softCancels)+len(fallbackCancels) > 0 && item.out.hs != nil && len(item.out.hs.Hits) > 0 {
 				softArmed = true
 				elapsed := p.now().Sub(dispatchStart)
 				afterHit := p.tailCfg.softAfterHit
@@ -540,6 +566,7 @@ func (p *Pipeline) dispatchEngines(queryCtx, ctx context.Context, q engine.Query
 					for _, cancelFn := range softCancels {
 						cancelFn()
 					}
+					cancelFallbacksIfEnough()
 				} else {
 					softTimer = time.NewTimer(wait)
 					softTimerCh = softTimer.C
@@ -551,6 +578,7 @@ func (p *Pipeline) dispatchEngines(queryCtx, ctx context.Context, q engine.Query
 			for _, cancelFn := range softCancels {
 				cancelFn()
 			}
+			cancelFallbacksIfEnough()
 		}
 	}
 
@@ -687,9 +715,30 @@ func (p *Pipeline) findHealthySubstitute(q engine.Query, skipped engine.Engine, 
 	if len(q.IncludeEngines) > 0 {
 		return nil
 	}
+	// A dedicated fallback (engine.FallbackEngine) for the skipped engine wins over any
+	// other substitute; fallbacks for other engines are never used as generic substitutes.
+	for _, cand := range p.engines {
+		fb, ok := cand.(engine.FallbackEngine)
+		if !ok || !strings.EqualFold(fb.FallbackFor(), skipped.ID()) || !cand.SupportsSearch() || !cand.Enabled() {
+			continue
+		}
+		id := strings.ToLower(cand.ID())
+		if selectedIDs[id] || excludedIDs[id] {
+			continue
+		}
+		if p.sched != nil {
+			if ok, _ := p.sched.Allow(cand.ID()); !ok {
+				continue
+			}
+		}
+		return cand
+	}
 	tier := skipped.Tier()
 	for _, cand := range p.engines {
 		if cand == nil || !cand.SupportsSearch() || !cand.Enabled() || cand.Tier() != tier {
+			continue
+		}
+		if _, fallback := cand.(engine.FallbackEngine); fallback {
 			continue
 		}
 		id := strings.ToLower(cand.ID())
@@ -800,8 +849,23 @@ func (p *Pipeline) runSingleEngineWithTail(queryCtx, parentCtx, engCtx context.C
 		defer batchCancel()
 	}
 
-	resp := e.Search(searchCtx, q)
-	resp = p.retryCoreKeywords(searchCtx, q, e, resp)
+	sq, focusNote, titleWords := focusQuery(q, e)
+	resp := e.Search(searchCtx, sq)
+	resp = p.retryCoreKeywords(searchCtx, sq, e, resp)
+	if focusNote != "" {
+		if len(titleWords) > 0 && len(resp.Hits) > 0 {
+			var dropped int
+			resp.Hits, dropped = filterByTitleWords(resp.Hits, titleWords)
+			if dropped > 0 {
+				focusNote += fmt.Sprintf("; dropped %d hits whose title shares no query word", dropped)
+			}
+			if len(resp.Hits) == 0 && resp.Status == engine.StatusOK {
+				resp.Status = engine.StatusEmpty
+			}
+		}
+		resp.Reason = joinReason(focusNote, resp.Reason)
+	}
+	fillURLDates(resp.Hits, p.now())
 	dur := resp.Duration
 	if dur <= 0 {
 		dur = p.now().Sub(start)

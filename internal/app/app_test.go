@@ -89,6 +89,7 @@ func TestEndToEndSearchCacheLookupAndMCP(t *testing.T) {
 	cfg := config.Default()
 	cfg.SpillDir = filepath.Join(dir, "spill")
 	cfg.UpdateCheckEnv = "off"
+	cfg.MarginaliaPublic = false // the mock upstream does not serve Marginalia
 	cfg.ListenAddr = "off"
 	cfg.SocketPath = filepath.Join(dir, "daemon.sock")
 
@@ -264,6 +265,7 @@ func TestE2EDaemon(t *testing.T) {
 	cfg := config.Default()
 	cfg.SpillDir = filepath.Join(dir, "spill")
 	cfg.UpdateCheckEnv = "off"
+	cfg.MarginaliaPublic = false // the mock upstream does not serve Marginalia
 	cfg.AuthToken = "test-secret-token"
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.SocketPath = filepath.Join(shortSocketDir(t), "s.sock")
@@ -413,6 +415,7 @@ func TestRunServeReapsExpiredSpillDirOnStartup(t *testing.T) {
 	cfg.SpillDir = spillRoot
 	cfg.SpillRetention = 24 * time.Hour
 	cfg.UpdateCheckEnv = "off"
+	cfg.MarginaliaPublic = false // the mock upstream does not serve Marginalia
 
 	rt := &app.Runtime{LogOut: &bytes.Buffer{}}
 	errCh := make(chan error, 1)

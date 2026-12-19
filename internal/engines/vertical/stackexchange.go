@@ -15,6 +15,16 @@ import (
 
 const stackExchangeHost = "api.stackexchange.com"
 
+// stackExchangeFilter is a public, immutable API filter (created 2026-12-19 with
+// /2.3/filters/create?base=default&include=question.body;question.answers;answer.body;answer.score;answer.is_accepted)
+// so one search request also returns each question's text and its answers. Stack Overflow pages
+// usually answer scrapers with a Cloudflare challenge, so the text in the result is what agents
+// can actually read.
+const stackExchangeFilter = "!20aKG._8Oscv*6djs8Pgm"
+
+// stackExchangeTextChars bounds the question and answer text carried in each hit.
+const stackExchangeTextChars = 2000
+
 // StackExchange implements the Tier A Stack Exchange / Stack Overflow search engine.
 type StackExchange struct {
 	base      baseConfig
@@ -92,6 +102,7 @@ func (s *StackExchange) Search(ctx context.Context, q engine.Query) engine.Respo
 	params.Set("site", "stackoverflow")
 	params.Set("q", queryStr)
 	params.Set("pagesize", strconv.Itoa(maxRes))
+	params.Set("filter", stackExchangeFilter)
 	if s.appKey != "" {
 		params.Set("key", s.appKey)
 	}
@@ -115,6 +126,12 @@ func (s *StackExchange) Search(ctx context.Context, q engine.Query) engine.Respo
 			Tags             []string `json:"tags"`
 			CreationDate     int64    `json:"creation_date"`
 			LastActivityDate int64    `json:"last_activity_date"`
+			Body             string   `json:"body"`
+			Answers          []struct {
+				Body       string `json:"body"`
+				Score      int    `json:"score"`
+				IsAccepted bool   `json:"is_accepted"`
+			} `json:"answers"`
 		} `json:"items"`
 		Backoff      int    `json:"backoff"`
 		ErrorID      int    `json:"error_id"`
@@ -180,9 +197,22 @@ func (s *StackExchange) Search(ctx context.Context, q engine.Query) engine.Respo
 		if item.IsAnswered {
 			answered = "answered"
 		}
-		snippet := fmt.Sprintf("score %d · %d answers (%s)", item.Score, item.AnswerCount, answered)
+		stats := fmt.Sprintf("score %d · %d answers (%s)", item.Score, item.AnswerCount, answered)
 		if len(item.Tags) > 0 {
-			snippet += " · tags: " + strings.Join(item.Tags, ", ")
+			stats += " · tags: " + strings.Join(item.Tags, ", ")
+		}
+		questionText := seText(item.Body)
+		snippet := stats
+		if questionText != "" {
+			snippet = questionText + " — " + stats
+		}
+		// Prefer the accepted answer, then the highest-scored one.
+		best := -1
+		for i, a := range item.Answers {
+			if best < 0 || (a.IsAccepted && !item.Answers[best].IsAccepted) ||
+				(a.IsAccepted == item.Answers[best].IsAccepted && a.Score > item.Answers[best].Score) {
+				best = i
+			}
 		}
 		var pubAt string
 		if item.LastActivityDate > 0 {
@@ -198,16 +228,40 @@ func (s *StackExchange) Search(ctx context.Context, q engine.Query) engine.Respo
 			Vertical:    engine.VerticalDiscussions,
 			License:     "CC-BY-SA-4.0",
 			Attribution: "Stack Overflow (CC-BY-SA-4.0)",
-			Structured: map[string]any{
-				"score":       item.Score,
-				"answerCount": item.AnswerCount,
-				"isAnswered":  item.IsAnswered,
-				"tags":        item.Tags,
-			},
+			Structured: seStructured(item.Score, item.AnswerCount, item.IsAnswered, item.Tags, questionText, best, func(i int) (string, int, bool) {
+				a := item.Answers[i]
+				return a.Body, a.Score, a.IsAccepted
+			}),
 		})
 	}
 	if len(hits) == 0 {
 		return engine.Response{Status: engine.StatusParseDrift, RetryAfter: backoffDur, Reason: "stackexchange items missing required fields", Duration: dur}
 	}
 	return engine.Response{Status: engine.StatusOK, Hits: hits, RetryAfter: backoffDur, Duration: dur}
+}
+
+// seText converts Stack Exchange HTML to bounded plain text.
+func seText(body string) string {
+	return truncateText(collapseWhitespace(html.UnescapeString(stripHTMLTags(body))), stackExchangeTextChars)
+}
+
+func seStructured(score, answerCount int, isAnswered bool, tags []string, questionText string, best int, answer func(int) (string, int, bool)) map[string]any {
+	m := map[string]any{
+		"score":       score,
+		"answerCount": answerCount,
+		"isAnswered":  isAnswered,
+		"tags":        tags,
+	}
+	if questionText != "" {
+		m["questionText"] = questionText
+	}
+	if best >= 0 {
+		body, aScore, accepted := answer(best)
+		if text := seText(body); text != "" {
+			m["topAnswerText"] = text
+			m["topAnswerScore"] = aScore
+			m["topAnswerAccepted"] = accepted
+		}
+	}
+	return m
 }

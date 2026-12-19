@@ -187,7 +187,7 @@ func Default() Config {
 		WGConfigPath:     safeDirPath(cfgDir, "wg.conf"),
 		ConfigPath:       safeDirPath(cfgDir, "config.toml"),
 		CredentialsPath:  safeDirPath(cfgDir, "credentials.toml"),
-		MarginaliaPublic: false, // Settled owner decision D3 (opt-in only).
+		MarginaliaPublic: true,  // Owner 2026-12-19: on by default (was D3 opt-in); WEBTILE_SEARCH_MARGINALIA_PUBLIC=0 turns it off.
 		EnableGDELT:      false, // M1: off by default unless requested or enabled.
 		EnableMwmbl:      true,  // Best-effort secondary Tier B index.
 		FeedsPath:        safeDirPath(cfgDir, "feeds.toml"),

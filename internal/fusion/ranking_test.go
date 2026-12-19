@@ -829,3 +829,23 @@ func TestFuseBoundedFreshnessScoring(t *testing.T) {
 		}
 	})
 }
+
+func TestFuseRecencyWordsPromoteFreshResults(t *testing.T) {
+	norm := urlnorm.New()
+	opts := Options{ReferenceTime: time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)}
+	sets := []EngineHitSet{{
+		EngineID: "mwmbl",
+		Tier:     engine.TierB,
+		Hits: []engine.RawHit{
+			{URL: "https://status.example.org/2023/outage", Title: "Mythos cloud outage", Snippet: "Mythos cloud outage report.", PublishedAt: "2023-06-10T09:00:00Z", Vertical: engine.VerticalWeb},
+			{URL: "https://status.example.org/2026/outage", Title: "Mythos cloud outage", Snippet: "Mythos cloud outage report.", PublishedAt: "2026-12-18T09:00:00Z", Vertical: engine.VerticalWeb},
+		},
+	}}
+	res, err := FuseWithOptions(context.Background(), engine.Query{Query: "latest mythos cloud outage", MaxResults: 5}, sets, norm, nil, opts)
+	if err != nil {
+		t.Fatalf("FuseWithOptions: %v", err)
+	}
+	if len(res.Results) != 2 || res.Results[0].URL != "https://status.example.org/2026/outage" {
+		t.Fatalf("recency query should rank the 2026 report first, got %v", topURLs(res.Results, 2))
+	}
+}

@@ -2,11 +2,14 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/webtile-oss/search/internal/config"
 	"github.com/webtile-oss/search/internal/engine"
+	"github.com/webtile-oss/search/internal/fusion"
 )
 
 func TestCoreKeywords(t *testing.T) {
@@ -105,4 +108,89 @@ func TestRetryCoreKeywords(t *testing.T) {
 			t.Fatalf("unexpected upstream calls %q", seen)
 		}
 	})
+}
+
+type focusedFake struct{ fakeEngine }
+
+func (*focusedFake) PrefersCoreKeywords() bool { return true }
+
+func TestFocusQuery(t *testing.T) {
+	const long = "liquid fill scroll animation react component mobile"
+	conj := &conjunctiveFake{fakeEngine{id: "github"}}
+	wiki := &focusedFake{fakeEngine{id: "wikipedia"}}
+	plain := &fakeEngine{id: "ddg"}
+
+	q, note, words := focusQuery(engine.Query{Query: long}, conj)
+	if q.Query != "liquid fill scroll" || !strings.Contains(note, `core keywords "liquid fill scroll"`) || words != nil {
+		t.Fatalf("conjunctive long = %q %q %v", q.Query, note, words)
+	}
+	q, _, words = focusQuery(engine.Query{Query: long}, wiki)
+	if q.Query != "liquid fill scroll" || len(words) != 7 {
+		t.Fatalf("focused long = %q %v", q.Query, words)
+	}
+	if q, note, _ := focusQuery(engine.Query{Query: long}, plain); q.Query != long || note != "" {
+		t.Fatalf("plain engine rewritten: %q %q", q.Query, note)
+	}
+	// 4-6 words keep the full query (retryCoreKeywords handles empties).
+	if q, note, _ := focusQuery(engine.Query{Query: "golang errgroup context cancel example"}, conj); q.Query != "golang errgroup context cancel example" || note != "" {
+		t.Fatalf("short query rewritten: %q %q", q.Query, note)
+	}
+}
+
+func TestFilterByTitleWords(t *testing.T) {
+	hits := []engine.RawHit{{Title: "Sculpture"}, {Title: "3D film"}, {Title: "Liquid-fill gauge"}, {Title: "React (software)"}}
+	kept, dropped := filterByTitleWords(hits, contentWords("liquid fill scroll animation react component mobile"))
+	if dropped != 2 || len(kept) != 2 || kept[0].Title != "Liquid-fill gauge" || kept[1].Title != "React (software)" {
+		t.Fatalf("kept %+v dropped %d", kept, dropped)
+	}
+}
+
+type slowFallback struct {
+	fakeEngine
+	delay time.Duration
+}
+
+func (*slowFallback) FallbackFor() string { return "ddg" }
+
+func (f *slowFallback) Search(ctx context.Context, _ engine.Query) engine.Response {
+	select {
+	case <-time.After(f.delay):
+		return engine.Response{Status: engine.StatusOK, Hits: []engine.RawHit{{URL: "https://fallback.example/a", Title: "A"}, {URL: "https://fallback.example/b", Title: "B"}}}
+	case <-ctx.Done():
+		return engine.Response{Status: engine.StatusTimeout, Reason: ctx.Err().Error()}
+	}
+}
+
+func TestSoftTailSparesFallbackUntilEnoughHits(t *testing.T) {
+	fast := func(n int) *fakeEngine {
+		return &fakeEngine{id: "mwmbl", tier: engine.TierB, searchOK: true, enabled: true, searchFn: func(context.Context, engine.Query) engine.Response {
+			hits := make([]engine.RawHit, n)
+			for i := range hits {
+				hits[i] = engine.RawHit{URL: fmt.Sprintf("https://fast.example/%d", i), Title: "F"}
+			}
+			return engine.Response{Status: engine.StatusOK, Hits: hits}
+		}}
+	}
+	run := func(fastHits int) []fusion.EngineHitSet {
+		fb := &slowFallback{fakeEngine: fakeEngine{id: "ddg_browser", tier: engine.TierB, searchOK: true, enabled: true}, delay: 300 * time.Millisecond}
+		p := New(config.Default(), nil, fakeNorm{}, nil, newFakeScheduler(), &fakeMetrics{}, nil)
+		p.tailCfg.softAfterHit = 20 * time.Millisecond
+		p.tailCfg.softMaxStart = 20 * time.Millisecond
+		_, sets := p.dispatchEngines(t.Context(), t.Context(), engine.Query{Query: "q"}, []engine.Engine{fast(fastHits), fb}, nil, false, false)
+		return sets
+	}
+	has := func(sets []fusion.EngineHitSet, id string) bool {
+		for _, s := range sets {
+			if s.EngineID == id {
+				return true
+			}
+		}
+		return false
+	}
+	if sets := run(1); !has(sets, "ddg_browser") {
+		t.Fatalf("with 1 fast hit the fallback must finish; sets = %+v", sets)
+	}
+	if sets := run(6); has(sets, "ddg_browser") {
+		t.Fatalf("with 6 fast hits the fallback should be soft-cut; sets = %+v", sets)
+	}
 }

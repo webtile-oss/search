@@ -286,3 +286,19 @@ func TestSelectTierARescue(t *testing.T) {
 		}
 	})
 }
+
+func TestRecencyPhrasesRouteToNews(t *testing.T) {
+	for _, q := range []string{"kubernetes outage today", "rust compiler latest changes", "postgres 18 recently announced features"} {
+		if !hasRecencyIntent(q) {
+			t.Errorf("hasRecencyIntent(%q) = false", q)
+		}
+	}
+	for _, q := range []string{"golang errgroup cancel", "latestness of caches"} {
+		if hasRecencyIntent(q) {
+			t.Errorf("hasRecencyIntent(%q) = true", q)
+		}
+	}
+	if got := detectHeuristicVertical("anything new from the team announced"); got != engine.VerticalNews {
+		t.Errorf("plain recency query = %s, want news", got)
+	}
+}
