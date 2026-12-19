@@ -65,7 +65,14 @@ type StateFile struct {
 	LastChecked   time.Time `json:"last_checked,omitempty"`
 	LatestVersion string    `json:"latest_version,omitempty"`
 	SeenProducts  []string  `json:"seen_products,omitempty"`
+	// ModeVersion 2 marks a mode chosen with 0.1.5 or later. Installers before 0.1.5 wrote mode "off" for every
+	// user; that legacy "off" is ignored once (the default, on, applies) so those users see update notices. A user
+	// who turns the check off again writes ModeVersion 2, which is honored.
+	ModeVersion int `json:"mode_version,omitempty"`
 }
+
+// modeVersion is the ModeVersion written by SetMode.
+const modeVersion = 2
 
 // SettingPath returns <userConfigDir>/webtile/search/update-check.json.
 func SettingPath() (string, error) {
@@ -98,7 +105,7 @@ func ResolveMode(envValue, statePath string) (mode, source string, err error) {
 	if err != nil {
 		return ModeOff, SourceDefault, err
 	}
-	if !found || st.Mode == "" {
+	if !found || st.Mode == "" || (st.Mode == ModeOff && st.ModeVersion < modeVersion) {
 		return ModeOn, SourceDefault, nil
 	}
 	return st.Mode, SourceFile, nil
@@ -182,6 +189,7 @@ func SetMode(statePath, mode string) error {
 	} else {
 		st.Mode = mode
 	}
+	st.ModeVersion = modeVersion
 	return WriteState(statePath, st)
 }
 

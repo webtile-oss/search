@@ -268,6 +268,8 @@ Logs go strictly to `stderr`; JSON/Markdown/MCP frames go strictly to `stdout`. 
 - **New-product discovery:** While the daily release check is on, `webtile-search mcp` may check `https://webtile.sh/products.json` at most once per 24 hours (same `PinnedDialer`, `3s` timeout, zero PII) to announce newly released sibling Webtile products once. When it is off, zero requests are made.
 - **Clean uninstall (`--uninstall <csv|all>`):** Runs `<bin> setup --undo --yes`, stops any running daemon cleanly, removes only the verified module-marked binary in `INSTALL_DIR`, and removes the shell profile `PATH` line only if no other Webtile binary remains.
 
+One-time reset in 0.1.5: installers before 0.1.5 wrote an "off" setting for every user, so an "off" saved without the 0.1.5 version marker is ignored once and the default (on) applies; an "off" saved again with `setup --update-check=off` (0.1.5 or later) is honored.
+
 ---
 
 ## 10. Verification & Quality Gates

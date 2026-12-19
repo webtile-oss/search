@@ -33,7 +33,7 @@ func TestOffMakesZeroNetworkCalls(t *testing.T) {
 	}}
 
 	// An explicit mode="off" in the state file makes no calls.
-	if err := WriteState(statePath, StateFile{Mode: ModeOff}); err != nil {
+	if err := WriteState(statePath, StateFile{Mode: ModeOff, ModeVersion: modeVersion}); err != nil {
 		t.Fatal(err)
 	}
 	n := NewNotifier(Options{
